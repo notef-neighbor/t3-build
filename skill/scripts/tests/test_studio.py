@@ -35,7 +35,8 @@ from open3dbuilds import easyeda, pipeline, sculta_bridge, server, studio_server
 from open3dbuilds.live import Live  # noqa: E402
 from open3dbuilds.t3_preview import export_preview, render_html  # noqa: E402
 
-GEARS = SCRIPTS.parent / "assets" / "examples" / "gears.py"
+EXAMPLES = SCRIPTS.parent / "assets" / "examples"
+GEARS = EXAMPLES / "gears.py"
 
 
 def box(size, at):
@@ -919,7 +920,7 @@ const lines = require('readline').createInterface({ input: process.stdin });
     : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'];
   const browser = await chromium.launch({ args: glArgs });
   const page = await browser.newPage({ viewport: { width: 1100, height: 720 } });
-  let requests = [], errors = [], logged = [];
+  let requests = [], errors = [], logged = [], finger = null;
   page.on('console', m => { if (m.type() === 'error') logged.push(m.text()); });
   page.on('request', r => requests.push(r.method() + ' ' + r.url()));
   page.on('pageerror', e => errors.push(String(e)));
@@ -930,6 +931,10 @@ const lines = require('readline').createInterface({ input: process.stdin });
     mouse: async a => { await page.mouse[a.do](...a.args); },
     hover: a => page.hover(a.sel), click: a => page.click(a.sel), press: a => page.keyboard.press(a.key),
     focus: a => page.focus(a.sel), size: a => page.setViewportSize(a), media: a => page.emulateMedia(a.media),
+    touch: async a => {
+      finger ??= await page.context().newCDPSession(page);
+      await finger.send('Input.dispatchTouchEvent', { type: a.type, touchPoints: a.points.map(([x, y], id) => ({ x, y, id })) });
+    },
     shot: a => page.screenshot({ path: a.path }).then(() => null),
     files: a => page.setInputFiles(a.sel, a.paths), fill: a => page.fill(a.sel, a.text),
     requests: () => requests, errors: () => errors, logged: () => logged, clear: () => { requests = []; errors = []; logged = []; },
@@ -1381,8 +1386,11 @@ class CarrierTest(BrowserCase):
                 self.assertEqual(page.js("document.querySelectorAll('#pcb-issues li b').length"), 0)
                 self.assertFalse(page.js("document.getElementById('pcb-regen').open"))
                 self.assertFalse(page.js("document.getElementById('pcb-gen-btn').checkVisibility()"))
-                order = [self.top(s) for s in ("#pcb-card h3", "#pcb-issues", "#pcb-svg-shot", "#pcb-mfg-links a", "#pcb-regen")]
+                order = [self.top(s) for s in ("#pcb-card h3", "#pcb-issues", "#pcb-svg-shot", "#pcb-mfg-links a", "#ee-start", "#pcb-import", "#pcb-enclose", "#pcb-outline", "#pcb-regen")]
                 self.assertEqual(order, sorted(order))
+                heads = page.js("[...document.querySelectorAll('#drawer .tool-sec > h3')].map(h => h.firstChild.textContent.trim())")
+                self.assertEqual(heads[1:3], ["Board Summary", "EasyEDA Pro"])
+                self.assertTrue(page.js("[...document.querySelectorAll('#drawer .tool-sec')].at(-1).contains(document.getElementById('pcb-regen'))"))
                 self.assertEqual(page.js("document.querySelector('#pcb-mfg-links a').download"), "jlcpcb_order_pack.zip")
         self.assertTrue(page.js("document.getElementById('pcb-svg-shot').href.includes('pcb_layout.svg')"))
 
@@ -1531,6 +1539,96 @@ class PhoneTest(BrowserCase):
         advice = self.page.js("""[{ text: 'Print the five parts', parts: ['case', 'crank'] }, { text: '5 つの部品を印刷する', parts: ['crank'] },
           { text: 'Drop the pad into the cup', parts: ['case'] }, { text: 'Print the crank and slide it onto the axle', parts: ['crank'] }].map(stepAdvice)""")
         self.assertEqual(["rotation" in a for a in advice], [False, False, False, True])
+
+
+class CutOnlyTest(BrowserCase):
+    """Build it of the rack example: four sheet parts and nothing to print."""
+
+    SIZES = ((390, 844), (720, 520), (1440, 900))
+
+    def prepare(self):
+        shutil.copyfile(EXAMPLES / "rack.py", self.project / "design.py")
+        build(self.project)
+
+    def view(self):
+        """The camera, the free part of the stage, where the parts are on it, and how much of the stage is not background."""
+        return self.page.js("""new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => {
+          const w = canvas.clientWidth, h = canvas.clientHeight, { left, top, right, bottom } = freeArea();
+          const vp = M4.mul(M4.persp(FOV, w / h, 0.5, 99999), M4.lookAt(getEye(), cam.target, [0,0,1]));
+          const at = DATA.parts.flatMap(p => { const [a, b] = p.bounds; return [0,1,2,3,4,5,6,7].map(i => project2D(vp, [i & 1 ? a[0] : b[0], i & 2 ? a[1] : b[1], i & 4 ? a[2] : b[2]], w, h)); });
+          const px = new Uint8Array(4 * canvas.width * canvas.height);
+          gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+          let wood = 0; // the boards are light brown, the mat and the background are dark
+          for (let i = 0; i < px.length; i += 4) if (px[i] > 110 && px[i] > px[i + 2] + 30) wood++;
+          done({ cam: [cam.dist, ...cam.target], area: [left, top, right, bottom], hidden: at.some(p => !p), wood: wood / (px.length / 4),
+            box: [Math.min(...at.map(p => p?.[0])), Math.min(...at.map(p => p?.[1])), Math.max(...at.map(p => p?.[0])), Math.max(...at.map(p => p?.[1]))] });
+        })))""")
+
+    def assert_framed(self):
+        seen = self.view()
+        self.assertTrue(all(isinstance(x, (int, float)) and abs(x) < 2000 for x in seen["cam"]), seen)
+        self.assertFalse(seen["hidden"], seen)
+        (left, top, right, bottom), (x0, y0, x1, y1) = seen["area"], seen["box"]
+        self.assertTrue(left - 2 <= x0 and top - 2 <= y0 and x1 <= right + 2 and y1 <= bottom + 2, seen)
+        self.assertGreater(x1 - x0, 0.3 * (right - left), seen)
+        self.assertGreater(seen["wood"], 0.02, seen)
+
+    def test_parts_are_in_view(self):
+        page = self.page
+        self.addCleanup(page, "size", width=1100, height=720)
+        for width, height in self.SIZES:
+            with self.subTest(width):
+                page("size", width=width, height=height)
+                self.open("build")
+                self.assertEqual(page.js("[printParts.length, cutParts.length, buildMode]"), [0, 4, "assembly"])
+                self.assert_framed()
+                for view in ("top", "front", "iso"):
+                    page.js("(() => { cam.target = [900, -900, 700]; cam.dist = 6000; })()")
+                    page("click", sel="#btn-reset-view")
+                    page("click", sel=f"[data-view={view}]")
+                    self.assert_framed()
+                page("click", sel="#b-next")
+                self.assert_framed()
+
+    def test_empty_print_bed_keeps_a_finite_camera(self):
+        self.addCleanup(self.page, "size", width=1100, height=720)
+        for width, height in self.SIZES:
+            with self.subTest(width):
+                self.page("size", width=width, height=height)
+                self.open("build")
+                self.page.js("(() => { buildMode = 'bed'; setView('iso'); })()")
+                seen = self.view()["cam"]
+                self.assertTrue(all(isinstance(x, (int, float)) and abs(x) < 2000 for x in seen), seen)
+                # The middle of the bed, not a point far beside it.
+                self.assertTrue(self.page.js("cam.target[0] > 0 && cam.target[0] < bedW && cam.target[1] > 0 && cam.target[1] < bedD"), seen)
+
+    def test_cut_files_instead_of_plates(self):
+        page = self.page
+        self.open("build")
+        files = [d for d in page.js("DATA.downloads") if d["group"] == "cut"]
+        self.assertEqual({(d["part"], d["format"]) for d in files},
+                         {(p, f) for p in ("rail0", "rail1", "panel0", "panel1") for f in ("DXF", "SVG", "PDF")})  # fmt: skip
+        self.assertIn("Cut Profile · Front long board (DXF)", [d["label"] for d in files])
+        starts = {"DXF": b"  0\nSECTION", "SVG": b"<svg", "PDF": b"%PDF"}
+        for d in files:
+            code, body = self.ask("GET", d["url"])
+            self.assertEqual(code, 200, d)
+            self.assertTrue(body.replace(b"\r\n", b"\n").startswith(starts[d["format"]]), (d, body[:20]))
+        kit = next(d for d in page.js("DATA.downloads") if d["path"] == "kit.zip")
+        self.assertEqual(kit["desc"], "4 cut parts, STEP, BOM & guide")
+
+        text = page.js("document.getElementById('drawer').textContent + document.getElementById('dock-wrap').textContent")
+        self.assertIn("Laser / CNC cut", text)
+        self.assertIn("4 cut parts", text)
+        self.assertNotRegex(text, r"\bplates?\b|Print bed|0 parts")
+        page("click", sel="#btn-dl-menu")
+        self.assertEqual(page.js("[...document.querySelectorAll('#dl-menu .cut-files')].map(q => [...q.children].map(a => a.textContent).join())"), ["DXF,SVG,PDF"] * 4)
+        page("click", sel="#btn-dl-menu")
+        page("click", sel="[data-phase=cut]")
+        self.assertEqual(page.js("document.querySelectorAll('#drawer [data-jump-step] .cut-files a').length"), 12)
+        self.assertTrue(page.js("document.querySelector('[data-phase=cut]').classList.contains('active')"))
+        page("click", sel="[data-phase=assembly]")
+        self.assertEqual(page.js("document.querySelectorAll('.step-card').length"), 3)
 
 
 class FakeFirmware:
@@ -1694,6 +1792,61 @@ class FirmwareTest(BrowserCase):
         page("click", sel="#fw-enc-r")
         page.wait(f"{say}.includes('Runtime error · C')")
         self.assertIn(FakeFirmware.CRASHED, page.js(say))
+
+    def test_pinch_is_no_tap_on_the_3d_screen(self):
+        page = self.page
+        publish(self.project, "v002", {**PARTS, "tft_screen": (box((44, 29, 2), (0, 0, 24)), part("tft_screen", bed=1))})
+        self.ready()
+        self.assertEqual(page.js("screenPart?.id"), "tft_screen")
+        sent = lambda: [s["touch"]["down"] for s in self.chip.steps]  # noqa: E731
+
+        def fingers(kind, *points):
+            page("touch", type=kind, points=points)
+
+        def quiet():
+            time.sleep(0.4)  # longer than the page waits for a second finger
+            self.idle()
+
+        def middle():
+            """Looks at the screen from above. The next frame still moves the model beside the panel."""
+            page.js("new Promise(done => { setView('top'); requestAnimationFrame(() => requestAnimationFrame(() => done(null))); })")
+            x, y = self.screen([0, 0, 25])
+            for at in (x - 30, x, x + 30):
+                self.assertEqual(page.js(f"pickSurface({{ clientX: {at}, clientY: {y} }})?.part.id"), "tft_screen")
+            self.idle()
+            self.chip.steps.clear()
+            return x, y
+
+        x, y = middle()
+        before = page.js("cam.dist")
+        fingers("touchStart", [x - 30, y])
+        fingers("touchStart", [x - 30, y], [x + 30, y])
+        for d in (40, 55, 70):
+            fingers("touchMove", [x - d, y], [x + d, y])
+        fingers("touchEnd", [x - 70, y])
+        fingers("touchMove", [x - 60, y + 10])
+        fingers("touchEnd")
+        quiet()
+        self.assertLess(page.js("cam.dist"), before * 0.7, "the pinch zooms in")
+        self.assertNotIn(1, sent())
+
+        # A finger that already pressed lets go when the second one arrives, and nothing jumps to the second one.
+        x, y = middle()
+        fingers("touchStart", [x - 30, y])
+        page.wait("fwLive.touchDown")
+        place = page.js("[fwLive.touchX, fwLive.touchY]")
+        fingers("touchStart", [x - 30, y], [x + 30, y])
+        fingers("touchEnd")
+        quiet()
+        self.assertEqual([b for a, b in zip([0, *sent()], sent()) if a != b], [1, 0])
+        self.assertEqual({(s["touch"]["x"], s["touch"]["y"]) for s in self.chip.steps if s["touch"]["down"]}, {tuple(place)})
+
+        # One short tap still counts.
+        self.chip.steps.clear()
+        fingers("touchStart", [x, y])
+        fingers("touchEnd")
+        quiet()
+        self.assertEqual([b for a, b in zip([0, *sent()], sent()) if a != b], [1, 0])
 
     def test_only_a_display_is_a_touchscreen(self):
         self.ready()

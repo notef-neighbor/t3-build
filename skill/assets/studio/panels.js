@@ -532,7 +532,7 @@ function renderPcbPanel(el) {
       </section>`;
   el.innerHTML = `
     <div class="drawer-scroll">
-      ${exists ? pcbCardHtml() + (IS_STUDIO ? pcbGeneratorHtml(true) + summary : summary + offlineNote() + pcbGeneratorHtml(true))
+      ${exists ? pcbCardHtml() + summary + (IS_STUDIO ? '' : offlineNote())
         : (IS_STUDIO ? '' : summary + offlineNote()) + pcbGeneratorHtml(false)}
       <section class="tool-sec">
         <h3>EasyEDA Pro <span class="state-pill" id="ee-state"></span></h3>
@@ -576,6 +576,7 @@ function renderPcbPanel(el) {
         <button class="action-btn" id="pcb-outline" data-live style="margin:0">Export Outline (DXF / JSON / JS)</button>
         <div class="tool-links" id="pcb-links"></div>
       </section>
+      ${exists ? pcbGeneratorHtml(true) : ''}
     </div>${SAY_BOX}`;
 
   // A file input cannot be filled again after the panel was drawn anew.

@@ -168,10 +168,10 @@ def load_result(project: Path) -> dict | None:
         return None
 
 
-def _save_result(project: Path, result: dict) -> Path:
+def _save_result(project: Path, result: dict, *, filename="circuit_sim.json") -> Path:
     proj = Path(project)
     proj.mkdir(parents=True, exist_ok=True)
-    out = proj / "circuit_sim.json"
+    out = proj / filename
     out.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     return out
 
@@ -609,7 +609,8 @@ quit
         ],
     }
     if project is not None:
-        _save_result(project, result)
+        # Live MCU feedback uses a synthetic supply, independent of the Circuit tab's netlist.
+        _save_result(project, result, filename="firmware_circuit.json")
     return result
 
 

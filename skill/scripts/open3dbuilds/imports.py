@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 from collections import Counter
 from io import BytesIO
 from pathlib import Path
@@ -15,15 +16,11 @@ import trimesh
 from defusedxml import ElementTree as SafeXML
 
 MOST = 40  # entries per list, enough for a part and still readable for an assembly
+_step_lock = threading.Lock()
 
 
-def _svg_physical_width_mm(path: Path) -> float | None:
-    try:
-        root = SafeXML.parse(path, forbid_dtd=True).getroot()
-    except Exception:
-        return None
-    raw = (root.attrib.get("width") or "").strip()
-    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*(mm|cm|in)", raw, re.I)
+def _svg_length_mm(raw):
+    m = re.fullmatch(r"((?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)\s*(mm|cm|in)", (raw or "").strip(), re.I)
     if not m:
         return None
     val = float(m.group(1))
@@ -32,6 +29,23 @@ def _svg_physical_width_mm(path: Path) -> float | None:
         return None
     factor = {"mm": 1.0, "cm": 10.0, "in": 25.4}[unit]
     return val * factor
+
+
+def _step_solids(path):
+    # OpenCASCADE reports parse errors directly on its native console printer.
+    # Mute only that printer, leaving Python stdout (including CLI JSON) alone.
+    from OCP.Message import Message, Message_PrinterOStream
+
+    with _step_lock:
+        messenger = Message.DefaultMessenger_s()
+        printers = [p for p in messenger.Printers() if isinstance(p, Message_PrinterOStream)]
+        try:
+            for printer in printers:
+                messenger.RemovePrinter(printer)
+            return cq.importers.importStep(str(path)).solids().vals()
+        finally:
+            for printer in printers:
+                messenger.AddPrinter(printer)
 
 
 def _dxf_units_warning(path: Path, scale: float) -> str | None:
@@ -57,15 +71,14 @@ def read_shapes(path, *, scale=1.0, thickness=None, width=None, chord=0.15):
     if scale <= 0 or not math.isfinite(scale):
         raise ValueError("Use a positive unit scale")
     if typ in (".step", ".stp"):
-        shapes = cq.importers.importStep(str(path)).solids().vals()
+        shapes = _step_solids(path)
     elif typ in (".svg", ".dxf"):
+        if typ == ".svg" and thickness is not None and thickness < 1e-3:
+            raise ValueError(f"SVG thickness {thickness:g} mm is too small. Set --thickness to at least 0.001 mm")
         if thickness is None or not math.isfinite(thickness) or thickness <= 0:
             raise ValueError("Provide a positive extrusion thickness for planar input")
         if typ == ".svg":
-            eff_width = width if width is not None else _svg_physical_width_mm(path)
-            if not eff_width or not math.isfinite(eff_width) or eff_width <= 0:
-                raise ValueError("Set width in mm to calibrate the SVG artwork bounding box")
-            shapes = svg_solids(path, eff_width, thickness, chord)
+            shapes = svg_solids(path, width, thickness, chord)
         else:
             shapes = (
                 cq.importers.importDXF(str(path)).wires().toPending().extrude(thickness).solids().vals()
@@ -127,7 +140,26 @@ def svg_solids(path, width, thickness, chord):
             "pattern",
         ):
             raise ValueError(f"Flatten/outline SVG {tag} before extrusion")
-    svg = SVG.parse(str(path), reify=True)
+    root = doc.getroot()
+    mm_w, mm_h = (_svg_length_mm(root.get(key)) for key in ("width", "height"))
+    if width is None and mm_w is None and mm_h is None:
+        raise ValueError("Set --width in mm to calibrate the SVG artwork bounding box")
+    if width is not None and (not math.isfinite(width) or width <= 0):
+        raise ValueError("Set --width to a positive width in mm")
+    if root.get("viewBox") and (mm_w or mm_h):
+        # Keep svgelements in viewBox units. Otherwise it already maps outlines
+        # to the viewport, applying a second, rounded physical-to-pixel scale.
+        root.attrib.pop("width", None)
+        root.attrib.pop("height", None)
+    svg = SVG.parse(BytesIO(SafeXML.tostring(root)), reify=True)
+    if svg.viewbox and (mm_w or mm_h):
+        if not (svg.viewbox.width > 0 and svg.viewbox.height > 0):
+            raise ValueError("SVG viewBox must have positive width and height")
+        kx = mm_w / svg.viewbox.width if mm_w else mm_h / svg.viewbox.height
+        ky = mm_h / svg.viewbox.height if mm_h else kx
+    else:
+        # Without a viewBox one SVG user unit is one CSS pixel.
+        kx = ky = 25.4 / 96
     curves = []
     for shape in svg.elements():
         if isinstance(shape, Shape):
@@ -139,7 +171,12 @@ def svg_solids(path, width, thickness, chord):
     x1, y1 = boxes[:, 2:].max(0)
     if not np.isfinite(boxes).all() or not x1 > x0 or not y1 > y0:
         raise ValueError("SVG artwork must have nonzero width and height")
-    k = width / (x1 - x0)
+    if width is not None:
+        factor = width / ((x1 - x0) * kx)
+        kx, ky = kx * factor, ky * factor
+    size = (x1 - x0) * kx, (y1 - y0) * ky
+    if min(size) < 1e-3:
+        raise ValueError(f"SVG artwork is too small ({size[0]:g} × {size[1]:g} mm). Increase --width")
     area = Polygon()
     for c in curves:
         # For a compound path, Move.start can still be the previous contour's endpoint.
@@ -150,15 +187,17 @@ def svg_solids(path, width, thickness, chord):
         for seg in c:
             if isinstance(seg, Move) or seg.length() <= 1e-12:
                 continue
-            n = 1 if isinstance(seg, (Line, Close)) else max(4, math.ceil(seg.length() * k / chord))
+            n = 1 if isinstance(seg, (Line, Close)) else max(4, math.ceil(seg.length() * max(kx, ky) / chord))
             if n > 5000:
                 raise ValueError("Excessive SVG complexity. Simplify paths or increase chord")
             for j in range(n):
                 x, y = seg.point(j / n)
-                pts.append(((x - x0) * k, (y1 - y) * k))
+                pts.append(((x - x0) * kx, (y1 - y) * ky))
         poly = Polygon(pts)
-        if not poly.is_valid or poly.area < 1e-6:
+        if not poly.is_valid:
             raise ValueError("Invalid SVG contour or self-intersection")
+        if poly.area < 1e-6:
+            raise ValueError(f"SVG contour area {poly.area:g} mm² is too small. Increase --width")
         area = area.symmetric_difference(poly)
     if area.is_empty or not area.is_valid or area.geom_type not in ("Polygon", "MultiPolygon"):
         raise ValueError("SVG outlines cancel out or do not form valid regions")
@@ -264,10 +303,12 @@ def init_file(project, path, *, scale=1.0, thickness=None, width=None):
         raise ValueError("Calibrate SVG using --width and --thickness in mm")
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("Use a positive scale")
-    eff_width = width if (suffix != ".svg" or width is not None) else _svg_physical_width_mm(path)
     data = inspect_file(
-        path, scale=scale, thickness=thickness / scale if thickness else None, width=eff_width
+        path, scale=scale, thickness=thickness / scale if thickness is not None else None, width=width
     )
+    if suffix == ".svg" and width is None:
+        # The editable recipe's width slider controls the artwork, not its canvas.
+        width = max(p["bounds"][1][0] for p in data) - min(p["bounds"][0][0] for p in data)
     warnings = []
     bad_meshes = [p["index"] for p in data if p.get("type") == "mesh" and (not p.get("watertight") or not p.get("valid_volume"))]
     if bad_meshes:
@@ -283,7 +324,7 @@ def init_file(project, path, *, scale=1.0, thickness=None, width=None):
     name = "original" + suffix
     shutil.copyfile(path, target / name)
     write_json(
-        target / "import.json", {"file": name, "scale": scale, "thickness": thickness, "width": eff_width}
+        target / "import.json", {"file": name, "scale": scale, "thickness": thickness, "width": width}
     )
     shutil.copyfile(ROOT / "assets/imported.py", project / "design.py")
     out = {"project": str(project), "input": name, "parts": data}

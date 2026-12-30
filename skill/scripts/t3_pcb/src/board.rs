@@ -750,6 +750,14 @@ impl Board {
             ));
         }
         let kind = c.string("type", "")?;
+        if c.get("holeMm").is_some() {
+            let key = if kind == "hole" {
+                "diameter"
+            } else {
+                "drillMm"
+            };
+            return Err(format!("{name}: unknown key holeMm, use {key}"));
+        }
         let at = (
             self.w / 2. + c.number("pcbX", 0.)?,
             self.h / 2. + c.number("pcbY", 0.)?,
@@ -1142,6 +1150,16 @@ impl Board {
                 angle: part.rot,
                 ..Pad::default()
             };
+            // A mounting drill can miss every land and still cut through the package.
+            for hole in self.parts.iter().filter(|p| p.hole() && !p.allow_overlap) {
+                let radius = self.pads[hole.pads.start].drill / 2.;
+                if rect.point_distance(hole.at) < radius - 1e-9 {
+                    self.warnings.push(format!(
+                        "component body overlap: {} and mounting hole {}",
+                        part.name, hole.name
+                    ));
+                }
+            }
             for (name, other) in &bodies {
                 // Edge contact alone is not an overlap.
                 if !rect.separates(other, 1e-9) && !other.separates(&rect, 1e-9) {
@@ -1459,6 +1477,30 @@ mod tests {
         }
         let large=Board::read(crate::json::parse(r#"{"components":[{"type":"lga","name":"U"}],"widthMm":500,"heightMm":500,"gridMm":0.1}"#).unwrap()).unwrap();
         assert_eq!(large.grid_step, 0.5);
+    }
+
+    #[test]
+    fn mounting_hole_uses_round_drill_and_rotated_body() {
+        for (x, y, overlap) in [
+            (2., 0., false), // tangent to the rotated edge
+            (1.99, 0., true),
+            (1.8, 3.8, false), // bounding boxes overlap, circle misses the corner
+            (1.6, 3.6, true),
+        ] {
+            let spec = format!(
+                r#"{{"components":[
+                    {{"name":"U1","type":"soic","pinCount":8,"pcbRotation":90,
+                      "bodyWidthMm":6,"bodyHeightMm":2}},
+                    {{"name":"H1","type":"hole","diameter":2,"pcbX":{x},"pcbY":{y}}}
+                ]}}"#
+            );
+            let b = Board::read(crate::json::parse(&spec).unwrap()).unwrap();
+            assert_eq!(
+                b.warnings.iter().any(|w| w.contains("body overlap")),
+                overlap,
+                "hole at {x}, {y}"
+            );
+        }
     }
 
     #[test]

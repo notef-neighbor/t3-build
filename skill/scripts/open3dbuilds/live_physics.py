@@ -699,7 +699,10 @@ class LivePhysicsEngine:
             if direction not in (-1, 1) or not 0.1 <= scale <= 5:
                 raise ValueError("Expected dir ±1 and scale 0.1–5")
             if mechanism:
-                self._impulse += direction * scale * self.sim.driver["impulse"]
+                # Refresh bias for the current pose, including a just-changed tilt.
+                physics.update_couplings(self.sim)
+                self._mj.mj_forward(self.model, self.data)
+                self._impulse += scale * physics._flick_impulse(self.sim, direction)
             else:
                 for adr in self.model.jnt_dofadr:
                     self.data.qvel[adr:adr+6] += direction * scale * np.array([.38, 0, .25, 0, 5., 0])
@@ -761,11 +764,16 @@ class LivePhysicsEngine:
         velocity = jac @ self.data.qvel
         mass = self.model.body_mass[bid]
         force = mass * (180 * (self._grab["target"] - anchor) - 22 * velocity)
-        magnitude = math.hypot(*force)
+        # Support the weight at the COM so an off-centre grab adds no spurious torque.
+        support = np.array([0., 0., -mass * self.model.opt.gravity[2]])
+        magnitude = math.hypot(*(force + support))
         self._grab_n = min(magnitude, float(mass) * 9.81 * 15)
         if magnitude > self._grab_n:
             force *= self._grab_n / magnitude
+            support *= self._grab_n / magnitude
         self.data.qfrc_applied[:] = jac.T @ force
+        self._mj.mj_applyFT(self.model, self.data, support, np.zeros(3), self.data.xipos[bid], bid,
+                            self.data.qfrc_applied)
 
     def _step(self):
         self.data.qfrc_applied[:] = 0
@@ -775,7 +783,10 @@ class LivePhysicsEngine:
             self._spring()
         if self.mode == "mechanism":
             self._torque = physics._drive_force(self.sim, self._rpm) if self._driving else 0.
-            self._torque += self._impulse / self.model.opt.timestep
+            if self._impulse:
+                if not self._driving:
+                    self._torque = physics._driver_bias(self.sim)
+                self._torque += self._impulse / self.model.opt.timestep
             self._impulse = 0.
             physics._step_mechanism(self.sim, self._torque)
         else:

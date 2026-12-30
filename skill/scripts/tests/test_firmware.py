@@ -91,6 +91,26 @@ class StarterTest(FirmwareTest):
         super().setUp()
         self.boot = self.flash()
 
+    def test_firmware_rail_check_preserves_pcb_spice_result(self):
+        from open3dbuilds import circuit, pcb_gen
+        from open3dbuilds.studio_tools import Tools
+
+        if not circuit.find_ngspice():
+            self.skipTest("ngspice is not installed")
+        pcb_gen.generate_pcb(self.project, template="sensor_breakout", enclosure=False, simulate=False)
+        pcb = circuit.simulate_pcb_power_tree(self.project)
+        self.assertEqual(pcb["kind"], "pcb_power")
+        paths = [self.project / name for name in ("circuit_sim.json", "inputs/circuit.cir")]
+        original = [p.read_bytes() for p in paths]
+        studio = Tools(self.project, None)
+        flash = studio.firmware_flash({"language": "c"})
+        self.assertEqual(flash["electrical"]["kind"], "gadget_electrical")
+        step = studio.firmware_step({"buttons": {"btn_b": 1}, "checkElectrical": True})
+        self.assertEqual(step["electrical"]["kind"], "gadget_electrical")
+        self.assertEqual(json.loads((self.project / "firmware_circuit.json").read_text()), step["electrical"])
+        self.assertEqual([p.read_bytes() for p in paths], original)
+        self.assertEqual(circuit.status(self.project)["lastSim"], pcb)
+
     def test_starter_compiles_without_warnings_and_boots(self):
         self.assertTrue(self.boot["compiled"])
         self.assertEqual(self.boot["warnings"], "")

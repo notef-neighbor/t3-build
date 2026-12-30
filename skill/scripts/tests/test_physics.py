@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,9 +12,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import mujoco
+import trimesh
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from open3dbuilds import live_physics, physics
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+from open3dbuilds import imports, live_physics, physics
 
 
 BENCH = """
@@ -76,6 +79,119 @@ class Physics(unittest.TestCase):
         for a, b in zip(negative, positive):
             # q and -q encode the same orientation.
             self.assertAlmostEqual(abs(sum(x * y for x, y in zip(a, b))), 1.)
+
+    def live_example(self, name):
+        example = SCRIPTS.parent / "assets" / "examples" / (name + ".py")
+        (self.root / "design.py").write_bytes(example.read_bytes())
+        engine = live_physics.LivePhysicsEngine(self.root)
+        self.addCleanup(engine.close)
+        return engine
+
+    def flick_positions(self, engine, steps=600):
+        self.assertEqual(engine.command(dict(cmd="flick", dir=1))[0], 200)
+        joint = engine.sim.driver
+        positions = []
+        for _ in range(steps):
+            engine._step()
+            positions.append(float(engine.data.qpos[joint["qadr"]]) * joint["scale"])
+        return positions
+
+    def test_live_negative_hinge_and_second_slide_flick(self):
+        design = BENCH.replace("360, seconds=1, loop=True", "110, seconds=1, loop=False")
+        design = design.replace("pivot=(0, 0, 0), degrees=360", "pivot=(0, 24, 0), degrees=-110")
+        (self.root / "design.py").write_text(design)
+        lid = live_physics.LivePhysicsEngine(self.root)
+        self.addCleanup(lid.close)
+        self.assertLess(min(self.flick_positions(lid)), -30)
+        slide = self.live_example("slide")
+        self.assertAlmostEqual(self.flick_positions(slide)[-1], 89.28)
+        self.assertAlmostEqual(self.flick_positions(slide)[-1], 0.)
+
+    def test_vertical_flick_and_replay_peak(self):
+        rack = self.live_example("rack")
+        live = self.flick_positions(rack)
+        self.assertGreater(max(live), 15.)
+        self.assertLessEqual(max(live), 68.)
+        self.assertAlmostEqual(live[-1], 0.)
+        result = self.simulate(flick=True)
+        frames = json.loads(self.path.read_text())["frames"]
+        start = frames[0]["poses"]["panel0"]["com"]
+        peak = max(math.dist(start, f["poses"]["panel0"]["com"]) for f in frames)
+        self.assertGreater(peak, 15.)
+        self.assertAlmostEqual(peak, max(live), delta=.5)
+        self.assertEqual(result["max_displacement_mm"], round(peak, 2))
+        self.assertEqual(max(p["displacement_mm"] for p in result["parts"]), 0.)
+
+    def test_short_grab_lifts_rack_and_free_part(self):
+        for name, part, point in (("rack", "panel0", [-50, 0, 40]), ("flexure", "spring", [0, 0, 5])):
+            with self.subTest(name=name):
+                engine = self.live_example(name)
+                for _ in range(600):
+                    engine._step()
+                origin = engine._state()["poses"][part]["origin"]
+                start = [x + y for x, y in zip(origin, point)]
+                self.assertEqual(engine.command(dict(cmd="grab_start", part=part, world_mm=start))[0], 200)
+                target = [start[0], start[1], start[2] + 10]
+                self.assertEqual(engine.command(dict(cmd="grab_move", target_mm=target))[0], 200)
+                for _ in range(400):
+                    engine._step()
+                state = engine._state()
+                self.assertGreater(state["poses"][part]["origin"][2] - origin[2], 5.)
+                self.assertAlmostEqual(state["tether"][0][2], target[2], delta=.5)
+
+    def test_tiny_stl_identifies_part_and_unit_fix(self):
+        path = self.root / "metres.stl"
+        trimesh.creation.box([.04, .03, .02]).export(path)
+        imports.init_file(self.root, path)
+        for run in (physics.simulate, live_physics.LivePhysicsEngine):
+            with self.subTest(run=run), self.assertRaisesRegex(
+                    ValueError, r"part001.*0\.04 × 0\.03 × 0\.02 mm.*--scale 1000"):
+                run(self.root)
+
+    def test_svg_inset_physical_size_and_width_override(self):
+        path = self.root / "inset.svg"
+        for w, h, override, size in (("60mm", "40mm", None, (40., 20.)),
+                                     ("6cm", "4cm", 80, (80., 40.)),
+                                     ("3in", "2in", None, (50.8, 25.4)),
+                                     ("6cm", "2cm", None, (40., 10.))):
+            with self.subTest(w=w, h=h, override=override):
+                path.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" '
+                                'viewBox="0 0 120 80"><path d="M20 20H100V60H20Z"/></svg>')
+                part = imports.init_file(self.root, path, thickness=4, width=override)["parts"][0]
+                self.assertAlmostEqual(part["volume"], size[0] * size[1] * 4)
+                rebuilt = physics.load_scene(self.root)["parts"][0]["mesh"]
+                for actual in (part["size"], rebuilt.extents):
+                    for a, b in zip(actual, (*size, 4.)):
+                        self.assertAlmostEqual(a, b, places=4)
+
+    def test_svg_without_viewbox_and_tiny_dimensions(self):
+        path = self.root / "shape.svg"
+        path.write_text('<svg width="2in" height="1in"><rect x="20" width="96" height="48"/></svg>')
+        part = imports.inspect_file(path, thickness=1)[0]
+        self.assertAlmostEqual(part["size"][0], 25.4)
+        with self.assertRaisesRegex(ValueError, r"1e-08 mm.*--thickness"):
+            imports.read_shapes(path, thickness=1e-8)
+        path.write_text('<svg width="0.000001mm" height="0.000001mm" viewBox="0 0 120 80">'
+                        '<path d="M0 0H120V80H0Z"/></svg>')
+        with self.assertRaisesRegex(ValueError, r"1e-06.*mm.*--width"):
+            imports.read_shapes(path, thickness=3)
+        path.write_text('<svg width="6cm" height="4cm" viewBox="-10 -20 120 80">'
+                        '<path d="M0 0H80V40H0Z M10 10h0.001v0.001h-0.001Z"/></svg>')
+        with self.assertRaisesRegex(ValueError, "area .*mm².*--width"):
+            imports.read_shapes(path, thickness=3)
+        path.write_text('<svg><path d="M0 0L50 50H0L50 0Z"/></svg>')
+        with self.assertRaisesRegex(ValueError, "self-intersection"):
+            imports.read_shapes(path, thickness=3, width=50)
+
+    def test_bad_step_does_not_pollute_native_stdout(self):
+        path = self.root / "bad.step"
+        path.write_bytes(b"not a STEP file\n")
+        code = ("import sys\nfrom open3dbuilds.imports import read_shapes\n"
+                "try: read_shapes(sys.argv[1])\n"
+                "except ValueError: print('{}')\n")
+        proc = subprocess.run([sys.executable, "-c", code, path], cwd=SCRIPTS, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), b"{}")
 
     def test_unknown_target(self):
         with self.assertRaisesRegex(ValueError, "Unknown part: missing"):

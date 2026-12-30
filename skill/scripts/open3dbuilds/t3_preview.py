@@ -16,7 +16,8 @@ Tabs & UX:
 - Stress FEA tabs: Von Mises heatmap + 3D Peak callout + Results card (Safety factor, margin bar,
   Find weak point camera jump, Exaggerate bending toggle, Details).
 - Build it: Print bed (exact 3MF plate layout with a layer illustration) or Assembly (parts of each
-  step move in) + numbered assembly steps + file download links.
+  step move in) + numbered assembly steps + file download links. A project without printed parts has
+  no Print bed; its first phase lists the cut parts with their DXF, SVG and PDF.
 - PCB: board, connectors and cutouts inside a translucent case + EasyEDA bridge, board import,
   component heights, enclosure and outline export.
 - Sculta: script editor, 4-view render, blueprint and format converter.
@@ -66,6 +67,34 @@ MAX_INLINE_SVG = 300_000
 
 def _count(number: int, noun: str) -> str:
     return f"{number} {noun}{'' if number == 1 else 's'}"
+
+
+CUT_FILES = (
+    ("dxf", "Cut Profile", "Outline for a laser cutter or CNC in mm, without kerf allowance"),
+    ("svg", "Cut Profile", "Outline in real size for a laser cutter or drawing program, without kerf allowance"),
+    ("pdf", "Cut Sheet", "Paper template in real size on A4. Print it at 100%"),
+)
+
+
+def _cut_downloads(files_dir: Path, parts) -> list[dict]:
+    """The files of every sheet part, next to each other so that the page can show one row per part."""
+    cut = [p for p in parts if p.get("process") == "cut"]
+    found = []
+    for p in cut:
+        name = "" if len(cut) == 1 else f" · {p.get('label') or p['id']}"
+        for ext, label, desc in CUT_FILES:
+            rel = f"parts/{p['id']}.{ext}"
+            if (files_dir / rel).is_file():
+                found.append({
+                    "path": f"files/{rel}",
+                    "url": f"/download/files/{rel}",
+                    "label": f"{label}{name} ({ext.upper()})",
+                    "group": "cut",
+                    "part": p["id"],
+                    "format": ext.upper(),
+                    "desc": desc,
+                })
+    return found
 
 
 def _plate_hint(print_warnings) -> str:
@@ -360,14 +389,25 @@ def _collect_scene_data(
                 "group": "print",
                 "desc": _plate_hint(print_warnings),
             })
+        cut_files = _cut_downloads(files_dir, report.get("parts", []))
         if (ver / "kit.zip").is_file():
+            made = [
+                _count(number, noun)
+                for number, noun in (
+                    (len(plates_found), "plate"),
+                    (len(stl_parts), "STL"),
+                    (len({d["part"] for d in cut_files}), "cut part"),
+                )
+                if number
+            ]
             downloads.append({
                 "path": "kit.zip",
                 "url": "/download/kit.zip",
                 "label": "Complete Kit (ZIP)",
                 "group": "print",
-                "desc": f"{_count(max(1, len(plates_found)), 'plate')}, {_count(len(stl_parts), 'STL')}, STEP, BOM & guide",
+                "desc": ", ".join([*made, "STEP, BOM & guide"]),
             })
+        downloads += cut_files
         for rel, label, group, desc in (
             ("assembly.step", "CAD Assembly (STEP)", "cad", "Exact B-Rep solids for Fusion, FreeCAD & SolidWorks"),
             ("model.glb", "3D Mesh (GLB)", "cad", "Web, Blender & AR viewer mesh"),
@@ -883,6 +923,16 @@ HTML_TEMPLATE = """<!doctype html>
   .dl-item span { font: 400 11px/1.3 var(--font-sans, sans-serif); color: var(--c-muted); }
   .dl-item.primary { background: rgba(217,119,87,0.15); border: 1px solid rgba(217,119,87,0.35); }
   .dl-item.disabled { opacity: 0.6; cursor: default; }
+  .dl-item.cut { flex-direction: row; align-items: center; gap: 6px; cursor: default; }
+  .dl-item.cut b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dl-item.cut:hover { background: transparent; }
+  .cut-files { display: inline-flex; gap: 4px; }
+  .cut-files :is(a, i) {
+    padding: 5px 6px; border-radius: 6px; border: 1px solid var(--c-border); background: rgba(255,255,255,0.05);
+    font: 600 11px/1 var(--font-sans, sans-serif); color: var(--c-text); text-decoration: none;
+  }
+  .cut-files a:hover { background: rgba(217,119,87,0.22); }
+  .cut-files i { opacity: 0.6; }
   .phase-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 10px; }
   .phase-card {
     padding: 8px 9px; border-radius: 9px; border: 1px solid var(--c-border); background: rgba(255,255,255,0.03);
@@ -1916,7 +1966,10 @@ let selectedPartId = DATA.parts[0]?.id || null;
 let openParts = new Set([DATA.parts[0]?.id]);
 let measurePts = [];
 let activeBuildStep = 0;
-let buildMode = 'bed'; // 'bed' | 'assembly'
+const printParts = DATA.parts.filter(p => p.process === 'print');
+const cutParts = DATA.parts.filter(p => p.process === 'cut');
+const hasBed = printParts.length > 0;
+let buildMode = hasBed ? 'bed' : 'assembly'; // 'bed' | 'assembly'
 const PRINT_SECONDS = 4, MOVE_IN_MS = 900;
 const bedRun = { t: 1, play: false };
 let moveInStart = 0;
@@ -2129,7 +2182,10 @@ function grabTarget(e, g) {
 }
 
 // What each tab shows ------------------------------------------------------------------------
-const buildSteps = () => (DATA.steps && DATA.steps.length ? DATA.steps : [{ text: T(`${DATA.machine.name} で ${printParts.length} 部品を印刷する`, `Print ${count(printParts.length, 'part')} on ${DATA.machine.name}`) }]);
+const cutCount = () => T(`切り出し ${cutParts.length} 部品`, count(cutParts.length, 'cut part'));
+const onlyStep = () => hasBed ? T(`${DATA.machine.name} で ${printParts.length} 部品を印刷する`, `Print ${count(printParts.length, 'part')} on ${DATA.machine.name}`)
+  : cutParts.length ? T(`${cutParts.length} 部品をレーザーか CNC で切り出す`, `Cut ${count(cutParts.length, 'part')} with a laser or CNC`) : T('部品を組み立てる', 'Put the parts together');
+const buildSteps = () => (DATA.steps && DATA.steps.length ? DATA.steps : [{ text: onlyStep() }]);
 // A step without parts is about all of them.
 const inStep = (s, p) => !s?.parts?.length || s.parts.includes(p.id);
 function assemblyRole(p) {
@@ -2176,7 +2232,6 @@ function partStyle(p) {
 
 // Print bed: plates side by side, in the exact layout of the 3MF files -------------------------
 const PLATE_GAP = 56;
-const printParts = DATA.parts.filter(p => p.process === 'print');
 const plateCount = Math.max(1, ...printParts.map(p => Number(p.bed) || 1));
 const bedSpan = plateCount * bedW + (plateCount - 1) * PLATE_GAP;
 const plateX = i => i * (bedW + PLATE_GAP);
@@ -2412,14 +2467,15 @@ function setView(v, targetOverride = null, distOverride = null) {
   if (!targetOverride) fitWidth();
   framed = { cam: camKey(), area: '', width: 0 };
 }
+// Every solid part where it belongs, whatever the current step shows, so that the view stays still from step to step.
+const assembledBodies = () => DATA.parts.filter(p => !p.layer || (p.layer !== 'cut' && layerOn[p.layer])).map(p => [p.v, M4.ident()]);
 // On a portrait screen a wide model would run out on both sides. Moves away until it fits, never closer.
 const FIT_WIDTH = 0.9;
 function fitWidth() {
   const cssW = canvas.clientWidth || window.innerWidth || 1000, cssH = canvas.clientHeight || window.innerHeight || 640;
   if (cssW >= cssH || (activeTab === 'build' && buildMode === 'bed')) return;
   const st = activeStudy(), rest = M4.ident();
-  const bodies = st ? [[st.v, rest]] : activeTab === 'build'
-    ? DATA.parts.filter(p => !p.layer || (p.layer !== 'cut' && layerOn[p.layer])).map(p => [p.v, rest])
+  const bodies = st ? [[st.v, rest]] : activeTab === 'build' ? assembledBodies()
     : DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).map(p => [p.v, partMatrix(p)]);
   const span = () => {
     const vp = M4.mul(M4.persp(FOV, cssW / cssH, 0.5, Math.max(radius * 50, cam.dist * 4)), M4.lookAt(getEye(), cam.target, [0,0,1]));
@@ -2458,7 +2514,7 @@ const camKey = () => [cam.dist, ...cam.target].map(x => x.toFixed(3)).join();
 function shownBodies() {
   const st = activeStudy(), rest = M4.ident();
   if (st) return [[st.v, rest]];
-  if (activeTab === 'build') return printParts.map(p => [p.v, buildMode === 'bed' ? bedMatrix(p) : rest]);
+  if (activeTab === 'build') return buildMode === 'bed' ? printParts.map(p => [p.v, bedMatrix(p)]) : assembledBodies();
   const bodies = DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).map(p => [p.v, partMatrix(p)]);
   if (activeTab === 'try') for (const p of DATA.parts) if (slideLen(p.motion) > 0)
     bodies.push([p.v, M4.mul(M4.translate(0, 0, deskShift), motionTransform(p.motion, 1))]);
@@ -2483,12 +2539,13 @@ function frameAroundPanel(only = null) {
         if (s) { x0 = Math.min(x0, s[0]); y0 = Math.min(y0, s[1]); x1 = Math.max(x1, s[0]); y1 = Math.max(y1, s[1]); }
       }
     }
-    return { x0, y0, x1, y1 };
+    return x1 < x0 ? null : { x0, y0, x1, y1 };
   };
   for (let k = 0; k < 4; k++) {
     let b = box();
+    if (!b) break; // Nothing to look at. The camera stays where setView() put it.
     const over = Math.max((b.y1 - b.y0) / (bottom - top), (b.x1 - b.x0) / (right - left));
-    if (over > 1.001) { cam.dist *= over; b = box(); }
+    if (over > 1.001) { cam.dist *= over; b = box() || b; }
     const fwd = V3.norm(V3.sub(cam.target, getEye())), rt = V3.norm(V3.cross(fwd, [0,0,1])), up = V3.cross(rt, fwd);
     const unit = 2 * cam.dist * Math.tan(FOV / 2) / cssH;
     const dx = (b.x0 + b.x1) / 2 - (left + right) / 2, dy = (b.y0 + b.y1) / 2 - (top + bottom) / 2;
@@ -2857,6 +2914,34 @@ let drag = null;
 let tryHintDismissed = false;
 let fw3dTouch = false;
 let fw3dBtnId = null;
+// A finger on the 3D gadget may be the first one of a pinch. Its press waits until the finger stays, moves or lifts.
+// 80-150 ms: shorter lets slow pinches through, longer makes a held button feel late.
+const PINCH_WAIT_MS = 120, PINCH_SLOP_PX = 6;
+let fw3dWaiting = null;
+function press3d(e, press) {
+  if (e.pointerType !== 'touch') return press();
+  fw3dWaiting = { press, x: e.clientX, y: e.clientY, timer: setTimeout(pressWaiting, PINCH_WAIT_MS) };
+}
+function dropWaiting() {
+  const waiting = fw3dWaiting;
+  clearTimeout(waiting?.timer);
+  fw3dWaiting = null;
+  return waiting;
+}
+function pressWaiting() { dropWaiting()?.press(); }
+// Lets go of what the 3D gadget has pressed. False when nothing was.
+function release3d() {
+  if (fw3dTouch) {
+    fw3dTouch = false; fwLive.touchDown = false;
+    stepFirmwareLive({ touch: { x: fwLive.touchX, y: fwLive.touchY, down: 0 }, checkElectrical: true });
+    return true;
+  }
+  if (!fw3dBtnId) return false;
+  const bid = fw3dBtnId; fw3dBtnId = null;
+  fwLive.pressedBtns[bid] = 0;
+  stepFirmwareLive({ buttons: { [bid]: 0 }, checkElectrical: true });
+  return true;
+}
 function map3dScreenHit(hit) {
   if (!screenQuad || !hit) return null;
   const u = (hit.hitCad[0] - screenQuad.ax) / Math.max(screenQuad.bx - screenQuad.ax, 1e-3);
@@ -2871,18 +2956,8 @@ canvas.addEventListener('pointerdown', e => {
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (pointers.size === 2) {
     drag = null; clearSketch();
-    if (fw3dTouch && screenPart) {
-    const hit = pickSurface(e);
-    if (hit && hit.part.id === screenPart.id) {
-      const pt = map3dScreenHit(hit);
-      if (pt) {
-        fwLive.touchX = pt.x; fwLive.touchY = pt.y;
-        stepFirmwareLive({ touch: { x: pt.x, y: pt.y, down: 1 }, checkElectrical: false });
-      }
-    }
-    return;
-  }
-  if (mj.grab) { sendCmd({ cmd: 'grab_end' }); dropGrab(); }
+    dropWaiting(); release3d();
+    if (mj.grab) { sendCmd({ cmd: 'grab_end' }); dropGrab(); }
     if (mech.grab) { mech.grab = null; canvas.classList.remove('grabbing-part'); }
     if (sim.grab) { sim.grab = null; canvas.classList.remove('grabbing-part'); }
     const [a, b] = [...pointers.values()];
@@ -2922,17 +2997,21 @@ canvas.addEventListener('pointerdown', e => {
     if (hit && screenPart && hit.part.id === screenPart.id) {
       const pt = map3dScreenHit(hit);
       if (pt) {
-        fw3dTouch = true;
-        fwLive.touchX = pt.x; fwLive.touchY = pt.y; fwLive.touchDown = true;
-        stepFirmwareLive({ touch: { x: pt.x, y: pt.y, down: 1 }, checkElectrical: true });
+        press3d(e, () => {
+          fw3dTouch = true;
+          fwLive.touchX = pt.x; fwLive.touchY = pt.y; fwLive.touchDown = true;
+          stepFirmwareLive({ touch: { x: pt.x, y: pt.y, down: 1 }, checkElectrical: true });
+        });
         return;
       }
     }
     if (hit && /^btn_/i.test(hit.part.id)) {
-      fw3dBtnId = hit.part.id;
-      fwLive.pressedBtns[fw3dBtnId] = 1;
-      playClick();
-      stepFirmwareLive({ buttons: { [fw3dBtnId]: 1 }, checkElectrical: true });
+      press3d(e, () => {
+        fw3dBtnId = hit.part.id;
+        fwLive.pressedBtns[fw3dBtnId] = 1;
+        playClick();
+        stepFirmwareLive({ buttons: { [fw3dBtnId]: 1 }, checkElectrical: true });
+      });
       return;
     }
   }
@@ -3015,6 +3094,10 @@ canvas.addEventListener('pointermove', e => {
       }
     }
     return;
+  }
+  if (fw3dWaiting) {
+    if (Math.hypot(e.clientX - fw3dWaiting.x, e.clientY - fw3dWaiting.y) <= PINCH_SLOP_PX) return;
+    pressWaiting();
   }
   if (fw3dTouch && screenPart) {
     const hit = pickSurface(e);
@@ -3101,17 +3184,8 @@ canvas.addEventListener('pointerleave', endHover);
 function endPointer(e) {
   pointers.delete(e.pointerId);
   endHover();
-  if (fw3dTouch) {
-    fw3dTouch = false; fwLive.touchDown = false;
-    stepFirmwareLive({ touch: { x: fwLive.touchX, y: fwLive.touchY, down: 0 }, checkElectrical: true });
-    return;
-  }
-  if (fw3dBtnId) {
-    const bid = fw3dBtnId; fw3dBtnId = null;
-    fwLive.pressedBtns[bid] = 0;
-    stepFirmwareLive({ buttons: { [bid]: 0 }, checkElectrical: true });
-    return;
-  }
+  if (e.type === 'pointercancel') dropWaiting(); else pressWaiting();
+  if (release3d()) return;
   if (sketchDrag) {
     const sd = sketchDrag; sketchDrag = null;
     if (sd.drawn && sketchPts.length > 2) {
@@ -3134,17 +3208,6 @@ function endPointer(e) {
     if (hit) { selectedPartId = hit.part.id; openParts.add(hit.part.id); renderDrawer(); }
   }
   drag = null;
-  if (fw3dTouch && screenPart) {
-    const hit = pickSurface(e);
-    if (hit && hit.part.id === screenPart.id) {
-      const pt = map3dScreenHit(hit);
-      if (pt) {
-        fwLive.touchX = pt.x; fwLive.touchY = pt.y;
-        stepFirmwareLive({ touch: { x: pt.x, y: pt.y, down: 1 }, checkElectrical: false });
-      }
-    }
-    return;
-  }
   if (mj.grab) { sendCmd({ cmd: 'grab_end' }); dropGrab(); }
   if (mech.grab) {
     mech.vel = Math.max(-4.5, Math.min(4.5, mech.grab.smoothVel));
@@ -3266,7 +3329,7 @@ function renderPlusMenu() {
     { id: 'pm-firmware', title: 'Flash & test live C / Rust firmware (HIL)', desc: `Interactive ${screenPart ? '3D touchscreen' : 'screen'}, buttons & ngspice check`, fn: () => switchTab('firmware') },
     { id: 'pm-pcb', title: 'Generate JLCPCB PCB & Enclosure', desc: 'Code → Gerbers, LCSC BOM, CPL & KiCad', fn: () => switchTab('pcb') },
     { id: 'pm-sculta', title: 'Model with a Sculta script', desc: 'Script editor, 4-view render, blueprint & converter', fn: () => switchTab('sculta') },
-    { id: 'pm-build', title: 'Prepare 3D print & assembly plan', desc: 'Print bed plates, cutting-mat steps & downloads', fn: () => switchTab('build') },
+    { id: 'pm-build', ...(hasBed ? { title: 'Prepare 3D print & assembly plan', desc: 'Print bed plates, cutting-mat steps & downloads' } : { title: 'Prepare parts & assembly plan', desc: 'Assembly steps & downloads' }), fn: () => switchTab('build') },
     { id: 'pm-change', title: 'Pin or sketch a design change', desc: 'Click to pin a part or drag to draw', fn: () => { setAnnotateMode(true); renderDock(); } },
   ];
   menu.innerHTML = items.map(it => `<button class="plus-item" id="${it.id}"><b>${esc(it.title)}</b><span>${esc(it.desc)}</span></button>`).join('');
@@ -3625,8 +3688,15 @@ function renderDrawer() {
     // Offline only the kit can be saved, so it comes before what needs the Studio.
     const isKit = d => hasOfflineKit && d.path === 'kit.zip', all = DATA.downloads || [];
     const dls = [...all.filter(isKit), ...all.filter(d => !isKit(d))];
+    const cutFilesHtml = id => `<span class="cut-files">${all.filter(d => d.part === id).map(d => DATA.liveServer
+      ? `<a href="${esc(d.url)}" download title="${esc(d.desc)}" aria-label="${esc(d.label)}">${esc(d.format)}</a>` : `<i title="${esc(d.label)}">${esc(d.format)}</i>`).join('')}</span>`;
     const dlMenuItems = dls.length
       ? dls.map((d, i) => {
+          if (d.group === 'cut') {
+            if (dls.findIndex(q => q.part === d.part) !== i) return '';
+            const name = esc(cutParts.find(p => p.id === d.part)?.label || d.part);
+            return `<div class="dl-item cut"><b title="${name}">${name}</b>${cutFilesHtml(d.part)}</div>`;
+          }
           const href = d.url || `/download/${d.path}`;
           if (DATA.liveServer) {
             return `<a class="dl-item ${i === 0 || d.group === 'pcb' ? 'primary' : ''}" href="${esc(href)}" download><b>${esc(d.label)}</b><span>${esc(d.desc || '')}</span></a>`;
@@ -3640,7 +3710,7 @@ function renderDrawer() {
           : hasOfflineKit
             ? `<div class="caption" style="padding:4px 8px;margin:0">${T('Complete Kit (ZIP) はオフラインでもそのまま保存できます。個別ファイルは <code>t3build studio</code> で開いてください。', 'Complete Kit (ZIP) downloads directly offline. Run <code>t3build studio</code> for individual files.')}</div>`
             : '<div class="caption" style="padding:4px 8px;margin:0">Run <code>t3build studio</code> to enable direct file downloads.</div>')
-      : '<div class="caption" style="padding:6px 8px;margin:0">Build once (`t3build build`) to generate 3MF, STEP &amp; kit files.</div>';
+      : `<div class="caption" style="padding:6px 8px;margin:0">Build once (<code>t3build build</code>) to generate ${hasBed ? '3MF' : 'DXF'}, STEP &amp; kit files.</div>`;
 
     const buyItems = [
       ...(DATA.supplies || []).map(s => typeof s === 'string' ? { label: s, qty: '' } : { label: s.label || s.name || String(s), qty: s.qty || '' }),
@@ -3649,7 +3719,7 @@ function renderDrawer() {
     const shopHtml = `<div class="shop-box"><h4>Shopping list</h4>${
       buyItems.length
         ? buyItems.map(b => `<div class="kv"><span>${esc(b.label)}</span><b>${esc(b.qty || '1')}</b></div>`).join('')
-        : '<div class="caption" style="margin:0">No purchased hardware declared — 100% 3D printed parts.</div>'
+        : `<div class="caption" style="margin:0">No purchased hardware declared${cutParts.length ? '' : ' — 100% 3D printed parts'}.</div>`
     }</div>`;
 
     const partsInvHtml = printParts.map(p => {
@@ -3659,7 +3729,21 @@ function renderDrawer() {
         <span class="pname">${esc(p.label)}</span>
         <span class="pmat">P${p.bed || 1} · ${p.mass_g}g</span>
       </div>`;
-    }).join('');
+    }).join('') + cutParts.map(p => `<div class="part-row" data-jump-step="${stepList.findIndex(s => inStep(s, p))}" style="margin-bottom:3px">
+        <span class="swatch" style="background:${p.color}"></span>
+        <span class="pname">${esc(p.label)}</span>
+        ${all.some(d => d.part === p.id) ? cutFilesHtml(p.id) : `<span class="pmat">${p.mass_g}g</span>`}
+      </div>`).join('');
+    const phase = (id, on, kind, value) => `
+          <button class="phase-card ${on ? 'active' : ''}" data-phase="${id}">
+            <div class="ph-k">${kind}</div>
+            <div class="ph-v">${value}</div>
+          </button>`;
+    const plates = count(plateCount, 'plate', 'プレート'), alsoCut = cutParts.length ? ` + ${cutCount()}` : '';
+    const makePhase = hasBed ? phase('bed', buildMode === 'bed', T('工程 1 · 印刷', 'Phase 1 · Print'), `${count(printParts.length, 'part', '部品')} (${plates})${alsoCut}`)
+      : cutParts.length ? phase('cut', buildSubTab === 'parts', T('工程 1 · レーザー / CNC 切断', 'Phase 1 · Laser / CNC cut'), cutCount()) : '';
+    const made = hasBed ? `${esc(DATA.machine.name)} · ${count(printParts.length, 'part', '部品')} · ${plates}${alsoCut}`
+      : cutParts.length ? `${T('レーザー / CNC 切断', 'Laser / CNC cut')} · ${cutCount()}` : count(DATA.parts.filter(p => !p.layer).length, 'part', '部品');
 
     const stepsBody = stepList.map((s, i) => {
       const txt = typeof s === 'string' ? s : (s.text || s.instruction || '');
@@ -3683,26 +3767,19 @@ function renderDrawer() {
         <div class="build-head">
           <div>
             <div class="build-title">${esc(DATA.title)}</div>
-            <div class="build-meta">${esc(DATA.machine.name)} · ${count(printParts.length, 'part', '部品')} · ${count(plateCount, 'plate', 'プレート')}</div>
+            <div class="build-meta">${made}</div>
           </div>
           <div class="dl-wrap">
             <button class="dl-trigger" id="btn-dl-menu" type="button" aria-expanded="false">${T('ダウンロード', 'Download')} ▾</button>
             <div class="dl-menu" id="dl-menu">${dlMenuItems}</div>
           </div>
         </div>
-        <div class="phase-cards">
-          <button class="phase-card ${buildMode==='bed'?'active':''}" data-phase="bed">
-            <div class="ph-k">${T('工程 1 · 印刷', 'Phase 1 · Print')}</div>
-            <div class="ph-v">${count(printParts.length, 'part', '部品')} (${count(plateCount, 'plate', 'プレート')})</div>
-          </button>
-          <button class="phase-card ${buildMode==='assembly'?'active':''}" data-phase="assembly">
-            <div class="ph-k">${T('工程 2 · 組み立て', 'Phase 2 · Assemble')}</div>
-            <div class="ph-v">${T('組み立てる', 'Put together')} (${count(stepList.length, 'step', '手順')})</div>
-          </button>
+        <div class="phase-cards">${makePhase}${phase('assembly', buildMode === 'assembly' && (hasBed || !makePhase || buildSubTab === 'steps'),
+          makePhase ? T('工程 2 · 組み立て', 'Phase 2 · Assemble') : T('組み立て', 'Assemble'), `${T('組み立てる', 'Put together')} (${count(stepList.length, 'step', '手順')})`)}
         </div>
         <div class="build-subtabs" role="tablist">
           <button data-bsub="steps" class="${buildSubTab==='steps'?'on':''}">${T('手順', 'Steps')} (${stepList.length})</button>
-          <button data-bsub="parts" class="${buildSubTab==='parts'?'on':''}">${T('部品', 'Parts')} (${printParts.length})</button>
+          <button data-bsub="parts" class="${buildSubTab==='parts'?'on':''}">${T('部品', 'Parts')} (${printParts.length + cutParts.length})</button>
         </div>
         ${buildSubTab === 'steps' ? stepsBody + quickStripHtml() : partsInvHtml + shopHtml}
       </div>${DATA.liveServer ? SAY_BOX : ''}`;
@@ -3737,6 +3814,8 @@ function renderDrawer() {
     });
     el.querySelectorAll('[data-phase]').forEach(b => b.addEventListener('click', () => {
       const next = b.dataset.phase;
+      // Without a print bed there is one view of the model, so the cards only choose between the lists.
+      if (!hasBed) { buildSubTab = next === 'cut' ? 'parts' : 'steps'; renderDrawer(); return; }
       if (buildMode !== next) {
         buildMode = next; bedRun.play = false; asmRun.scrub = null; moveInStart = performance.now();
         setView('iso'); renderDrawer(); renderDock(); renderMobStepStrip();
@@ -3749,7 +3828,8 @@ function renderDrawer() {
       if (buildMode !== 'assembly') { buildMode = 'assembly'; setView('iso'); }
       setBuildStep(Number(c.dataset.step));
     }));
-    el.querySelectorAll('[data-jump-step]').forEach(r => r.addEventListener('click', () => {
+    el.querySelectorAll('[data-jump-step]').forEach(r => r.addEventListener('click', e => {
+      if (e.target.closest('.cut-files')) return;
       const idx = Number(r.dataset.jumpStep);
       if (idx >= 0) { buildMode = 'assembly'; buildSubTab = 'steps'; setView('iso'); setBuildStep(idx); }
     }));
@@ -3922,10 +4002,10 @@ function renderBuildDock(wrap) {
       ${note}
     </div>
     <div class="dock">
-      <span class="seg" role="group" aria-label="Build view">
+      ${hasBed ? `<span class="seg" role="group" aria-label="Build view">
         <button data-build="bed" class="${bed?'on':''}" aria-pressed="${bed}">Print bed</button>
         <button data-build="assembly" class="${bed?'':'on'}" aria-pressed="${!bed}">Assembly</button>
-      </span>
+      </span>` : ''}
       <span class="dock-count" style="font-size:12px;color:var(--c-muted);padding:0 4px 0 8px;white-space:nowrap">${bed ? count(plateCount, 'plate', 'プレート') : T(`手順 ${activeBuildStep+1} / ${nSteps}`, `Step ${activeBuildStep+1} of ${nSteps}`)}</span>
       <button class="dock-btn" id="b-prev" aria-label="Previous step" ${activeBuildStep <= 0 ? 'disabled' : ''}>◀</button>
       <button class="dock-btn" id="b-next" aria-label="Next step" ${activeBuildStep >= nSteps - 1 ? 'disabled' : ''}>▶</button>

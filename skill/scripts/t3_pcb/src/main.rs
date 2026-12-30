@@ -10,7 +10,7 @@ use json::quote as q;
 use json::Json;
 use std::{env, fs, path::Path, time::Instant};
 // Also compiled directly with rustc by the Python first-run installer.
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.2.1";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn list(items: impl Iterator<Item = String>) -> String {
     format!("[{}]", items.collect::<Vec<_>>().join(","))

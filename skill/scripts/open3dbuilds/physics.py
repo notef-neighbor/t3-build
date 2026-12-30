@@ -218,12 +218,29 @@ def _vec(v):
     return " ".join(str(float(x)) for x in v)
 
 
-def _compile_mechanism(xml, warnings):
+def _compile_model(xml, parts):
     import mujoco
 
+    try:
+        return mujoco.MjModel.from_xml_string(ET.tostring(xml, encoding="unicode"))
+    except ValueError as exc:
+        message = str(exc)
+        if "mjMINVAL" in message or "inertia of moving bodies" in message:
+            for part in parts:
+                pid = part["id"]
+                if f"'b_{pid}'" in message or f"'m_{pid}'" in message:
+                    size = " × ".join(f"{v:.6g}" for v in part["mesh"].extents)
+                    raise ValueError(
+                        f"Part {pid} ({size} mm) has too little mass or inertia for MuJoCo. "
+                        "Check the units. If the STL was exported in meters, re-import with --scale 1000."
+                    ) from exc
+        raise
+
+
+def _compile_mechanism(xml, parts, warnings):
     while True:
         try:
-            return mujoco.MjModel.from_xml_string(ET.tostring(xml, encoding="unicode"))
+            return _compile_model(xml, parts)
         except ValueError as exc:
             # Only retry the named mesh. Never silently downgrade unrelated assets.
             message = str(exc)
@@ -307,7 +324,7 @@ def build_mechanism(scene: dict, tmp_dir: Path, *, friction=0.6, free_base=False
                 polycoef=f'0 {j["ratio"]} 0 0 0', solref="0.004 1", solimp="0.99 0.9999 0.0001")
 
     warnings = []
-    model = _compile_mechanism(xml, warnings)
+    model = _compile_mechanism(xml, parts, warnings)
     data = mujoco.MjData(model)
     m = MechanismModel(model, data, links, joints, driver, z, warnings)
     for j in joints:
@@ -328,7 +345,9 @@ def build_mechanism(scene: dict, tmp_dir: Path, *, friction=0.6, free_base=False
         s = math.degrees(driver["Q"]) / spec["span"]
         damping, impulse = spin["damping"] / s**2, spin["impulse"] / s
     else:
-        damping, impulse = inertia, inertia * (7.33 if driver["type"] == "hinge" else 0.15)
+        # A slide's nominal launch speed scales with its stroke (in metres).
+        speed = 7.33 if driver["type"] == "hinge" else abs(driver["Q"]) / 0.6
+        damping, impulse = inertia, inertia * speed
     driver.update(limited=not spec["loop"], free_base=free_base, inertiaEff=inertia, damping=damping, impulse=impulse,
                   speed=driver["Q"] / spec["seconds"])
     model.dof_damping[driver["dof"]] = damping
@@ -349,14 +368,33 @@ def update_couplings(m: MechanismModel) -> None:
             )
 
 
+def _driver_bias(m):
+    """Reflect gravity and velocity-dependent loads through the joint ratios."""
+    return sum(float(m.data.qfrc_bias[k["dof"]]) *
+               (1 if k is m.driver else float(m.model.eq_data[k["eq"], 1])) for k in m.joints)
+
+
+def _flick_impulse(m, direction=1):
+    """Launch toward the farther stop. Looping drivers keep the requested direction."""
+    j = m.driver
+    if not j["limited"]:
+        return direction * j["impulse"]
+    lo, hi = m.model.joint(j["name"]).range
+    q = m.data.qpos[j["qadr"]]
+    if q - lo != hi - q:
+        direction = -1 if q - lo > hi - q else 1
+    travel = max(q - lo, hi - q)
+    # Add the work needed to coast half the remaining stroke against the load:
+    # impulse² = 2 * effective inertia * work. Gravity acts normally after launch.
+    load = max(0., direction * _driver_bias(m))
+    return direction * math.sqrt(j["impulse"]**2 + j["inertiaEff"] * load * travel)
+
+
 def _drive_force(m, rpm=None):
     j = m.driver
     target = j["speed"] if rpm is None else rpm * (math.tau / 60)
     error = target - float(m.data.qvel[j["dof"]])
-    # Carry the weight as well, or a vertical slide would never leave its lower stop.
-    load = sum(float(m.data.qfrc_bias[k["dof"]]) * (1 if k is j else float(m.model.eq_data[k["eq"], 1]))
-               for k in m.joints)
-    return load + j["inertiaEff"] * max(-400., min(400., 40 * error))
+    return _driver_bias(m) + j["inertiaEff"] * max(-400., min(400., 40 * error))
 
 
 def _joint_state(m):
@@ -473,7 +511,7 @@ def _build_free(scene, tmp_dir, *, friction, assembled, height_mm):
             rel = np.round((props[pid][0] - center) / 1000, 6)
             add(body, "geom", name="g_" + pid, type="mesh", mesh="m_" + pid, pos=_vec(rel),
                 density=f'{p["density"] * 1000:.1f}', friction=friction_vec, solref="0.01 0.8")
-    model = mujoco.MjModel.from_xml_string(ET.tostring(xml, encoding="unicode"))
+    model = _compile_model(xml, dynamic)
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
     bodies = {pid: (model.body(name).id, center) for pid, (name, center) in origins.items()}
@@ -626,7 +664,7 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         reference_centers = {p["id"]: p["mesh"].center_mass for p in parts if p["process"] == "reference"}
         part_max_speed = dict.fromkeys(centers, 0.)
         part_init_pos = {}
-        max_tilt = max_contact_f = torque = peak_rpm = max_error = 0.
+        max_disp = max_tilt = max_contact_f = torque = peak_rpm = max_error = 0.
         instability = []
         # Automatic resets can clear warning counts before the last frame.
         warning_counts = data.warning.number.copy()
@@ -636,14 +674,7 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
             # Include the applied input at t=0, even for a 2 ms flick shorter
             # than the interval between two replay frames.
             if input_kind == "flick":
-                # Push toward the farther stop, even when opening decreases the joint coordinate.
-                direction = 1
-                if driver["limited"]:
-                    lo, hi = model.joint(driver["name"]).range
-                    q0 = data.qpos[driver["qadr"]]
-                    if q0 - lo > hi - q0:
-                        direction = -1
-                torque = direction * abs(driver["impulse"]) / dt
+                torque = _driver_bias(sim) + _flick_impulse(sim) / dt
             elif input_kind == "rpm":
                 torque = _drive_force(sim, rpm)
             else:
@@ -695,7 +726,8 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
                 if bid is not None:
                     rot = data.xmat[bid].reshape(3, 3)
                     com = pose["origin"] + rot @ centers[pid]
-                    part_init_pos.setdefault(pid, com)
+                    start = part_init_pos.setdefault(pid, com)
+                    max_disp = max(max_disp, float(np.linalg.norm(com - start)))
                     speed = float(np.linalg.norm(data.cvel[bid, 3:6]) * 1000)
                     part_max_speed[pid] = max(part_max_speed[pid], speed)
                 else:
@@ -727,15 +759,12 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         warnings = sim.warnings + instability
         last_poses = frames[-1]["poses"]
         part_results = []
-        max_disp = 0.0
         total_mass_g = sum(pm["mass_g"] for pm in dyn_meta)
         weighted_com = np.zeros(3)
         for pm in dyn_meta:
             p0 = part_init_pos[pm["id"]]
             p1 = np.array(last_poses[pm["id"]]["com"])
             disp = float(np.linalg.norm(p1 - p0))
-            if disp > max_disp:
-                max_disp = disp
             weighted_com += np.array(pm["com_orig_mm"]) * pm["mass_g"]
             part_results.append(
                 {

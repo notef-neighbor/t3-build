@@ -24,7 +24,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "t3_pcb"
 EXE = "t3-pcb.exe" if os.name == "nt" else "t3-pcb"
 LOCAL_BIN = Path.home() / ".local" / "bin" / EXE
 CACHE_BIN = Path.home() / ".cache" / "open3dbuilds" / "t3-pcb" / EXE
-VERSION = "t3-pcb 0.2.0 (pure-rust)"
+VERSION = "t3-pcb 0.2.1 (pure-rust)"
 ENGINE = "t3-pcb (rust)"
 
 
@@ -851,6 +851,11 @@ def _check_spec_keys(spec):
     if not isinstance(spec, dict):
         raise ValueError("PCB generation failed: expected a JSON object")
     check(spec, "board", ("widthMm", "heightMm", "gridMm", "traceWidthMm", "powerWidthMm", "clearanceMm"))
+    if isinstance(spec.get("components"), list):
+        for index, part in enumerate(spec["components"]):
+            if isinstance(part, dict) and "holeMm" in part:
+                key = "diameter" if part.get("type") == "hole" else "drillMm"
+                raise ValueError(f"PCB generation failed: components[{index}].holeMm is not supported, use {key}")
     if isinstance(spec.get("traces"), list):
         for index, item in enumerate(spec["traces"]):
             check(item, f"traces[{index}]", ("widthMm",))

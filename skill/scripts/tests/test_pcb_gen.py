@@ -79,7 +79,7 @@ class TestPcbGen(unittest.TestCase):
         self.assertTrue(st["ok"])
         self.assertTrue(st["available"])
         self.assertEqual(st["binary"], str(self.binary))
-        self.assertEqual(st["version"], "t3-pcb 0.2.0 (pure-rust)")
+        self.assertEqual(st["version"], "t3-pcb 0.2.1 (pure-rust)")
         self.assertGreaterEqual(len(st["templates"]), 2)
         ids = {t["id"] for t in st["templates"]}
         self.assertIn("pwm_motor_controller", ids)
@@ -533,7 +533,7 @@ class TestPcbGen(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             proj = Path(tmp)
             result = pcb_gen.generate_pcb(proj, template="imu_servo_controller", simulate=False)
-            self.assertEqual(result["version"], "0.2.0")
+            self.assertEqual(result["version"], "0.2.1")
             self.assertTrue(result["packReady"], result["preflightIssues"])
             self.assertEqual(result["unverifiedParts"], [])
             self.assertEqual(result["drcWarnings"], [])
@@ -584,7 +584,7 @@ class TestPcbGen(unittest.TestCase):
         expected = []
         with zipfile.ZipFile(files["gerbersZip"]) as pack:
             job = json.loads(pack.read("Gerber_job.gbrjob"))
-            self.assertEqual(job["Header"]["GenerationSoftware"]["Version"], "0.2.0")
+            self.assertEqual(job["Header"]["GenerationSoftware"]["Version"], "0.2.1")
             for layer in ("B.Cu", "F.Cu"):
                 data = pack.read(layer.replace(".", "_") + ".gbr").decode()
                 tools = {code: float(w) for code, w in re.findall(r"%ADD(\d+)C,([\d.]+)\*%", data)}
@@ -665,8 +665,37 @@ class TestPcbGen(unittest.TestCase):
                     pcb_gen.generate_pcb(Path(tmp), spec={"components": [dict(part, name="A")]},
                                          enclosure=False, simulate=False)
 
+    def test_hole_mm_rejected_by_wrapper_and_native_compiler(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            for kind, key in (("pinheader", "drillMm"), ("dip", "drillMm"), ("hole", "diameter")):
+                spec = dict(components=[dict(name="X", type=kind, holeMm=1.3)])
+                with self.subTest(kind=kind):
+                    with self.assertRaisesRegex(ValueError, f"holeMm.*{key}"):
+                        pcb_gen.generate_pcb(project, spec=spec, enclosure=False, simulate=False)
+                    source = project / "bad.json"
+                    source.write_text(json.dumps(spec))
+                    proc = subprocess.run([self.binary, source, project], capture_output=True, text=True)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertRegex(proc.stderr, f"holeMm.*{key}")
+
+    def test_mounting_hole_intersects_ic_body(self):
+        chip = dict(name="U1", type="soic", pinCount=8, lcsc="C998", noConnect=list(range(2, 9)))
+        header = dict(name="J1", type="pinheader", pinCount=1, lcsc="C997", pcbX=22)
+        hole = dict(name="MH", type="hole", diameter=3.2)
+        spec = dict(widthMm=60, heightMm=60, components=[hole, chip, header],
+                    traces=[{"from": ".U1 > .pin1", "to": ".J1 > .pin1"}])
+        with tempfile.TemporaryDirectory() as tmp:
+            for allow in (False, True):
+                hole["allowOverlap"] = allow
+                result = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+                self.assertEqual(result["packReady"], allow, result["preflightIssues"])
+                if not allow:
+                    self.assertIn("body overlap: U1 and mounting hole MH", str(result["preflightIssues"]))
+
     def test_npth_pad_clearance_boundary_and_reroute(self):
-        parts = [dict(name=ref, type="pinheader", pinCount=1, pcbX=x, lcsc="C998")
+        # Isolate copper clearance from the separate package body check.
+        parts = [dict(name=ref, type="pinheader", pinCount=1, pcbX=x, lcsc="C998", bodyHeightMm=1.7)
                  for ref, x in (("J1", -6), ("J2", 6))]
         parts.append(dict(name="H1", type="hole", diameter=2, pcbX=-6))
         spec = dict(components=parts, clearanceMm=0.15, gridMm=0.1,

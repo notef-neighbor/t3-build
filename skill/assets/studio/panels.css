@@ -195,6 +195,6 @@
     .drawer.wide-pcb, .drawer.wide-circuit, .drawer.wide-firmware, .drawer.wide-sculta { width: auto; max-width: none; }
     .code-box { height: 140px; min-height: 96px; }
     /* Room for the board, its drawing and the order pack at once. The model stays visible above. */
-    .stage .drawer.wide-pcb:not(.sheet-collapsed) { max-height: min(46vh, 54%); }
+    .stage .drawer.wide-pcb:not(.sheet-collapsed) { max-height: 54%; }
     .pcb-card .shot img { max-height: 128px; }
   }

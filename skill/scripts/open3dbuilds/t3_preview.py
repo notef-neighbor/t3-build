@@ -1268,7 +1268,7 @@ HTML_TEMPLATE = """<!doctype html>
     .sheet-handle::before { content: ""; width: 34px; height: 4px; border-radius: 99px; background: rgba(255,255,255,0.25); }
     .drawer, .drawer.tall, .drawer.wide-pcb, .drawer.wide-circuit, .drawer.wide-firmware, .drawer.wide-sculta {
       top: auto; left: 8px; right: 8px; bottom: calc(max(96px, 14px + var(--dock-h, 82px)) + env(safe-area-inset-bottom, 0px));
-      width: auto; max-width: none; max-height: min(34vh, 42%);
+      width: auto; max-width: none; max-height: 42%;
       border-radius: 14px;
     }
     .drawer.sheet-collapsed { max-height: 24px; }
@@ -1291,7 +1291,7 @@ HTML_TEMPLATE = """<!doctype html>
       background: rgba(255,255,255,0.06); color: #fff; font-size: 13px; cursor: pointer; flex-shrink: 0;
     }
     .mob-step-strip button:disabled { opacity: 0.35; }
-    .stage.has-mob-step .drawer { bottom: calc(20px + var(--dock-h, 86px) + var(--strip-h, 52px) + env(safe-area-inset-bottom, 0px)); max-height: min(30vh, 36%); }
+    .stage.has-mob-step .drawer { bottom: calc(20px + var(--dock-h, 86px) + var(--strip-h, 52px) + env(safe-area-inset-bottom, 0px)); max-height: 36%; }
     .stage.has-mob-step .drawer.sheet-collapsed { max-height: 24px; }
     /* The open sheet shows the same step. */
     .stage.has-mob-step:has(.drawer:not(.hidden):not(.sheet-collapsed)) .mob-step-strip { display: none; }
@@ -4731,7 +4731,7 @@ def render_html(
         .replace("@@TITLE@@", html_lib.escape(data["title"]))
         .replace("@@LANG@@", data["lang"])
         .replace("@@BODY_BG@@", "#111110" if full_viewport else "transparent")
-        .replace("@@STUDIO_HEIGHT@@", "100vh" if full_viewport else "min(540px, 100vh); min-height: 400px")
+        .replace("@@STUDIO_HEIGHT@@", "100vh" if full_viewport else "540px; min-height: 400px")
         .replace("@@STUDIO_BORDER@@", "0" if full_viewport else "1px solid var(--border, rgba(255,255,255,0.12))")
         .replace("@@STUDIO_RADIUS@@", "0" if full_viewport else "var(--radius, 12px)")
         # Last, because a script or a label may contain anything.

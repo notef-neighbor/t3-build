@@ -39,6 +39,12 @@
    ```
    （※初回は独立 Python 3.12 エンジン導入のため 1〜3 分・約 1.5 GB 必要です）
 
+   **既存ユーザーのアップデート（1 コマンド）:**
+   ```bash
+   t3build update skill
+   ```
+   *(旧バージョンからの初回更新のみ、上の `install.sh` 1 行コマンドを再実行してください。以降は Studio 上部バーと `t3build doctor` で新バージョンを自動通知します。)*
+
 2. **環境チェック**
    ```bash
    t3build doctor
@@ -63,13 +69,33 @@
 
 ---
 
+## CLI で基板とファームウェアを試す
+
+必要なエンジンを導入してから、空の作業フォルダで順に実行します。基板を生成し、その KiCad ファイルから別のプロジェクトに筐体を作って、電源回路をシミュレーションします。
+
+```bash
+t3build pcb generate ./my-controller --template pwm_motor_controller
+t3build easyeda import ./my-pcb-case --file ./my-controller/pcb_mfg/kicad/t3_pwm_motor_controller.kicad_pcb --enclosure
+t3build circuit from-pcb ./my-pcb-case --supply-v 5.0
+t3build pcb generate ./custom --spec-file ./my-controller/pcb_mfg/board_spec.json
+```
+
+次は仮想ガジェットでボタンを押し、画面を PNG に保存します。初回の `flash` では C のサンプルを使います。Rust を試す場合は `--lang rust` を指定します。ファームウェアは手元の PC で実行されるため、信頼できるコードだけを使ってください。
+
+```bash
+t3build pcb generate ./pocket --template smart_pocket_gadget
+t3build firmware status ./pocket
+t3build firmware flash ./pocket --lang c
+t3build firmware step ./pocket --btn btn_a --ticks 3 --dt-ms 16.5 --png ./screen.png
+```
+
 ## 主な機能
 
 - **マルチモデル＆マルチ環境対応**: **T3 Code** 上で **Claude / GPT・Codex / Gemini** どのモデルからでも利用でき、**Codex・Claude Code・Gemini CLI** 単体でもそのまま動作
 - **パラメトリック B-Rep CAD（`Editor`）**: CadQuery + OpenCASCADE 厳密ソリッド、分解表示、2 点計測、**Pin-to-Edit**（`Change`）、`Following Agent` ライブ追従
 - **500 Hz 物理シミュレーション（`Try it`）**: **MuJoCo 4.2** による歯車・スライド・カム・クランク連動＆落下・傾斜・3D ハンド掴み操作
 - **3D 四面体 FEA 強度解析**: **gmsh + scikit-fem** によるフォン・ミーゼス応力ヒートマップ、ピーク基準安全率、MPa カラー凡例、`Find weak point`
-- **1 プロンプト Pure-Rust PCB（`PCB`）**: Node.js 不要のネイティブ Rust 配線エンジン `t3-pcb`（電源短絡＆LCSC 品番整合ガード付き）で **JLCPCB 発注 ZIP**・**KiCad プロジェクト**・SVG・自動筐体を一括生成＋**EasyEDA Pro** ライブ連携
+- **1 プロンプト Pure-Rust PCB（`PCB` / `t3-pcb` v0.2.0）**: Node.js 不要のネイティブ Rust 配線エンジン（**SOIC / TSSOP / QFN・LGA / QFP / DIP・Pico 40ピン / SOT-223 / 任意 `custom` パッド**・**0.125〜0.5 mm 自動ファインピッチグリッド**・**0.15 mm〜大電流 1.0–2.0 mm+ 可変配線幅**・広範電源短絡＆LCSC 実品番台帳ガード付き）で **JLCPCB 発注 ZIP**・**KiCad プロジェクト**・SVG・自動筐体を一括生成（PCA9685＋BMI270 搭載の `imu_servo_controller` テンプレ同梱）＋**EasyEDA Pro** ライブ連携
 - **SPICE 回路連成（`Circuit`）**: **ngspice 47** によるモータードライバ＆電力保存 PCB 電源ツリー過渡解析（単独再実行可能な `circuit.cir`）
 - **実コンパイル C / Rust ファームウェア HIL（`Firmware`）**: `clang` / `rustc` でネイティブコンパイルし、3D WebGL 2 液晶＋物理 3D ボタン＋`ngspice` 連動 3.3V 電圧降下再起動をライブ動作
 - **3D プリンタ稼働プレビュー＆組立手順（`Build it`）**: 0% → 100% 造形プレビュー、印刷性警告（空中開始・重心外・薄壁）、ステップ別 3D 組立、1 クリック 3MF / STEP / STL(ZIP) / GLB / BOM / 手順書書き出し

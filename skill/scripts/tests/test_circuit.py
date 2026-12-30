@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import subprocess
 import sys
@@ -12,7 +13,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
-from open3dbuilds import circuit  # noqa: E402
+from open3dbuilds import circuit, pcb_gen  # noqa: E402
 from open3dbuilds.studio_tools import Tools  # noqa: E402
 from open3dbuilds.live import Live  # noqa: E402
 
@@ -34,7 +35,20 @@ class CircuitTest(unittest.TestCase):
         self.assertEqual(replay.returncode, 0, replay.stderr)
         self.assertGreater(len(circuit._parse_wrdata(inputs / filename)), 40)
 
-    def test_pcb_power_conservation_and_replay(self):
+    def board(self, spec=None, template="pwm_motor_controller"):
+        return pcb_gen.generate_pcb(self.project, template=template, spec=spec, enclosure=False, simulate=False)
+
+    def bare_board(self, parts, traces):
+        """A board from short part tuples, wired by "NAME.pin" pairs."""
+        components = []
+        for i, (name, kind, extra) in enumerate(parts):
+            components.append({"name": name, "type": kind, "pcbX": -18 + 12 * (i % 4), "pcbY": -8 + 10 * (i // 4),
+                               "lcsc": "C1", **extra})
+        wires = [{"from": ".{} > .{}".format(*a.split(".")), "to": ".{} > .{}".format(*b.split("."))}
+                 for a, b in traces]
+        return self.board({"name": "b", "widthMm": 60, "heightMm": 40, "components": components, "traces": wires})
+
+    def imported_board(self, components=()):
         spec = {
             "schema": circuit.easyeda.SCHEMA,
             "source": {"kind": "kicad", "origin": [0, 0], "ySign": 1},
@@ -42,22 +56,179 @@ class CircuitTest(unittest.TestCase):
                 "start": [0, 0],
                 "segments": [{"type": "line", "to": pt} for pt in [[20, 0], [20, 10], [0, 10]]],
             }},
+            "components": [{"ref": ref, "label": label, "side": "top", "bbox": [1, 1, 2, 2], "height": 1,
+                            "heightSource": "package", "keepout": False} for ref, label in components],
         }
         (self.project / "pcb_spec.json").write_text(json.dumps(spec))
-        for duty in (5, 65, 100):
+
+    def test_pcb_power_conservation_and_replay(self):
+        self.board()
+        for duty in (0, 5, 65, 100):
             with self.subTest(duty=duty):
                 res = circuit.simulate_pcb_power_tree(self.project, load_duty=duty)
                 m = res["metrics"]
+                self.assertEqual(res["verdict"], "pass", res["checks"])
+                self.assertEqual(res["detected"]["wiring"], "board-netlist")
                 self.assertEqual(res["measurement"]["steadyWindowMs"], [4.0, 10.0])
-                self.assertGreater(m["startupPeakCurrentMa"], m["avgCurrentMa"])
-                # Independent DC estimate for 26 ohm logic and a switched 45 ohm load.
-                expected = m["v3v3AvgV"] / 26 + duty / 100 * m["vBusAvgV"] / 45.055
-                self.assertAlmostEqual(m["avgCurrentMa"], 1000 * expected, delta=1)
-                self.assertGreater(m["ldoLossMw"], 200)
-                self.assertGreater(m["loadPowerMw"], 400)
-                self.assertGreaterEqual(5 * m["avgCurrentMa"], m["loadPowerMw"] + 0.95 * m["ldoLossMw"])
-                self.assertGreaterEqual(m["inputPowerMw"], m["loadPowerMw"] + m["ldoLossMw"])
+                # Independent DC estimate: 8.2 ohm winding through the switch, plus LED and 1k.
+                rail = m["vBusAvgV"]
+                expected = duty / 100 * rail / (8.2 + 0.055) + (rail - 2.1) / 1010
+                self.assertAlmostEqual(m["avgCurrentMa"], 1000 * expected, delta=4)
+                self.assertGreaterEqual(m["inputPowerMw"], m["loadPowerMw"] - 0.1)
+                self.assertAlmostEqual(m["inputPowerMw"], 5 * m["avgCurrentMa"], delta=1)
+                self.assertEqual(m["ldoLossMw"], 0)
+                self.assertEqual(m["v3v3AvgV"], "—")
+                self.assertNotIn("v3v3", res["waveforms"])
         self.assert_replay("pcb_wave.dat")
+        self.assertEqual(circuit.load_result(self.project), res)
+
+    def test_pcb_models_differ_per_template(self):
+        results = {}
+        for template in ("pwm_motor_controller", "sensor_breakout", "smart_pocket_gadget"):
+            with self.subTest(template=template):
+                self.board(template=template)
+                res = circuit.simulate_pcb_power_tree(self.project)
+                self.assertEqual(res["verdict"], "pass", res["checks"])
+                self.assertFalse(res["detected"]["ldo"])
+                results[template] = res
+                self.assert_replay("pcb_wave.dat")
+        pwm, sensor, gadget = results.values()
+        self.assertGreater(pwm["metrics"]["avgCurrentMa"], 350)
+        self.assertAlmostEqual(sensor["metrics"]["avgCurrentMa"], (5 - 2.9) / 1.01, delta=0.1)
+        # 3V3 board with no regulator: 40 mA display plus one GPIO-driven LED.
+        self.assertAlmostEqual(gadget["metrics"]["avgCurrentMa"], 40 + (3.3 - 2.1) / 0.365, delta=0.6)
+        self.assertEqual(gadget["params"]["supplyV"], 3.3)
+        self.assertEqual(gadget["metrics"]["vBusAvgV"], "—")
+        self.assertIn("3V3", gadget["rails"][0]["name"])
+
+    def test_pcb_short_fails_without_simulating(self):
+        spec = copy.deepcopy(pcb_gen.BOARD_TEMPLATES["sensor_breakout"])
+        spec["components"][0]["pinLabels"][:2] = ["VCC_5V", "GROUND"]
+        spec["traces"].append({"from": ".J_I2C > .pin1", "to": ".J_I2C > .pin2"})
+        made = pcb_gen.generate_pcb(self.project, spec=spec, enclosure=False)
+        self.assertFalse(made["packReady"])
+        self.assertEqual(made["circuitSim"]["verdict"], "fail")
+        res = circuit.simulate_pcb_power_tree(self.project)
+        self.assertEqual(res["verdict"], "fail")
+        self.assertEqual(res["checks"][0]["id"], "power_short")
+        self.assertIn("SHORT CIRCUIT", res["checks"][0]["label"])
+        self.assertEqual(res["waveforms"], {})
+        self.assertIn("SHORT CIRCUIT", (self.project / "inputs" / "circuit.cir").read_text())
+        self.assert_replay("pcb_wave.dat")
+
+    def test_pcb_short_added_to_board_spec_is_found(self):
+        self.board(template="sensor_breakout")
+        path = self.project / "pcb_mfg" / "board_spec.json"
+        spec = json.loads(path.read_text())
+        spec["traces"].append({"from": ".C1 > .pin1", "to": ".C1 > .pin2"})
+        path.write_text(json.dumps(spec))
+        self.assertEqual(circuit.simulate_pcb_power_tree(self.project)["verdict"], "fail")
+
+    def test_pcb_wiring_hazards_fail(self):
+        header = ("J1", "pinheader", {"pinCount": 2, "pinLabels": ["5V", "GND"]})
+        cases = {
+            "zero ohm link": ([header, ("R1", "resistor", {"value": "0"})],
+                              [("J1.pin1", "R1.pin1"), ("R1.pin2", "J1.pin2")], "power_short"),
+            "bare LED": ([header, ("LED1", "led", {})],
+                         [("J1.pin1", "LED1.anode"), ("LED1.cathode", "J1.pin2")], "power_short"),
+            "forward diode": ([header, ("D1", "diode", {})],
+                              [("J1.pin1", "D1.anode"), ("D1.cathode", "J1.pin2")], "power_short"),
+            "switch across rail": (
+                [header, ("Q1", "mosfet", {}), ("J2", "pinheader", {"pinCount": 1, "pinLabels": ["PWM"]})],
+                [("J1.pin1", "Q1.drain"), ("J1.pin2", "Q1.source"), ("J2.pin1", "Q1.gate")], "power_short"),
+            "hot resistor": ([header, ("R1", "resistor", {"value": "33"})],
+                             [("J1.pin1", "R1.pin1"), ("R1.pin2", "J1.pin2")], "resistor_power"),
+        }
+        for label, (parts, traces, check) in cases.items():
+            with self.subTest(label):
+                self.bare_board(parts, traces)
+                res = circuit.simulate_pcb_power_tree(self.project)
+                self.assertEqual(res["verdict"], "fail")
+                self.assertIn(check, [c["id"] for c in res["checks"]])
+
+    def test_pcb_switched_motor_needs_a_flyback_diode(self):
+        spec = copy.deepcopy(pcb_gen.BOARD_TEMPLATES["pwm_motor_controller"])
+        spec["components"] = [c for c in spec["components"] if c["name"] != "D1"]
+        spec["traces"] = [t for t in spec["traces"] if "D1" not in t["from"] + t["to"]]
+        self.board(spec)
+        res = circuit.simulate_pcb_power_tree(self.project)
+        self.assertEqual(res["verdict"], "fail")
+        self.assertIn("flyback_missing", [c["id"] for c in res["checks"]])
+
+    def test_pcb_unverified_wiring_never_passes(self):
+        parts = [("U1", "AMS1117-3.3"), ("U2", "ESP32-C3"), ("LED1", "LED"), ("Q1", "AO3400A"), ("C1", "10uF")]
+        for components in ((), parts):
+            with self.subTest(parts=len(components)):
+                self.imported_board(components)
+                res = circuit.simulate_pcb_power_tree(self.project, load_duty=50)
+                self.assertEqual(res["verdict"], "warn", res["checks"])
+                self.assertEqual(res["detected"]["wiring"], "unverified")
+                self.assertIn("wiring_unverified", [c["id"] for c in res["checks"]])
+                m = res["metrics"]
+                self.assertGreaterEqual(m["inputPowerMw"] + 0.1, m["loadPowerMw"] + m["ldoLossMw"])
+                self.assert_replay("pcb_wave.dat")
+        self.assertTrue(res["detected"]["ldo"])
+        self.assertGreater(res["metrics"]["ldoLossMw"], 50)
+        self.assertAlmostEqual(res["metrics"]["v3v3AvgV"], 3.3, delta=0.05)
+
+    def test_pcb_stale_netlist_is_not_applied_to_another_board(self):
+        self.board(template="sensor_breakout")
+        self.imported_board([("R9", "1k")])
+        res = circuit.simulate_pcb_power_tree(self.project)
+        self.assertEqual(res["detected"]["wiring"], "unverified")
+
+    def test_non_finite_and_out_of_range_inputs_are_rejected(self):
+        for kwargs in ({"load_torque_mnm": float("nan")}, {"load_torque_mnm": -1}, {"pwm_duty": float("nan")},
+                       {"pwm_duty": 101}, {"pwm_duty": -1}, {"supply_v": float("inf")}, {"supply_v": 0},
+                       {"pwm_freq_hz": float("nan")}, {"current_limit_ma": float("nan")},
+                       {"duration_ms": float("inf")}):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                circuit.simulate_motor_driver(self.project, **kwargs)
+        self.imported_board()
+        for kwargs in ({"supply_v": 0}, {"supply_v": -5}, {"supply_v": 2.4}, {"supply_v": 100},
+                       {"supply_v": float("nan")}, {"load_duty": float("nan")}, {"load_duty": 101}):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                circuit.simulate_pcb_power_tree(self.project, **kwargs)
+        self.assertFalse((self.project / "circuit_sim.json").exists())
+
+    def test_saved_result_is_always_strict_json(self):
+        with self.assertRaises(ValueError):
+            circuit._save_result(self.project, {"x": float("nan")})
+        (self.project / "circuit_sim.json").write_text('{"x": NaN}')
+        self.assertIsNone(circuit.load_result(self.project))
+
+    def test_motor_and_mosfet_over_voltage_fail(self):
+        for preset, volts, expected in (("n20_6v", 36, {"motor_overvoltage", "fet_vds"}),
+                                        ("n20_6v", 24, {"motor_overvoltage"}),
+                                        ("ga370_12v", 24, {"motor_overvoltage"}),
+                                        ("n20_6v", 9, set())):
+            with self.subTest(preset=preset, volts=volts):
+                res = circuit.simulate_motor_driver(self.project, preset=preset, supply_v=volts, pwm_duty=100,
+                                                    current_limit_ma=5000)
+                failed = {c["id"] for c in res["checks"] if c["status"] == "fail"}
+                self.assertEqual(failed & {"motor_overvoltage", "fet_vds"}, expected)
+                if expected:
+                    self.assertEqual(res["verdict"], "fail")
+
+    def test_custom_netlist_metrics_use_every_solver_point(self):
+        spike = """* short pulse
+V1 a 0 PULSE(0 48 3.0011m 10n 10n 8u 100m)
+R1 a 0 1k
+.tran 2u 20m
+.end
+"""
+        res = circuit.simulate_custom_netlist(self.project, spike, probes=["v(a)"])
+        self.assertAlmostEqual(res["metrics"]["v(a)_peak"], 48, delta=0.1)
+        self.assertEqual(res["metrics"]["v(a)_min"], 0)
+        pwm = """* 25 percent duty
+V1 a 0 PULSE(0 10 0 10n 10n 249.99u 1m)
+R1 a 0 1k
+.tran 20u 10m
+.end
+"""
+        res = circuit.simulate_custom_netlist(self.project, pwm, probes=["v(a)"])
+        self.assertAlmostEqual(res["metrics"]["v(a)_avg"], 2.5, delta=0.02)
+        self.assertLessEqual(len(res["waveforms"]["tMs"]), circuit.MAX_POINTS)
 
     def test_status_reports_ngspice(self):
         st = circuit.status(self.project)

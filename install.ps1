@@ -14,7 +14,15 @@ if ($ScriptDir -and (Test-Path (Join-Path $ScriptDir "skill\scripts"))) {
     $SrcDir = $ScriptDir
 } else {
     if (Test-Path (Join-Path $InstallRoot ".git")) {
-        git -C $InstallRoot pull --ff-only
+        try {
+            git -C $InstallRoot fetch --depth 1 origin main
+            if ($LASTEXITCODE -ne 0) { throw "fetch failed" }
+            git -C $InstallRoot reset --hard FETCH_HEAD
+            if ($LASTEXITCODE -ne 0) { throw "reset failed" }
+        } catch {
+            Remove-Item -Recurse -Force $InstallRoot
+            git clone --depth 1 $RepoUrl $InstallRoot
+        }
     } else {
         if (Test-Path $InstallRoot) { Remove-Item -Recurse -Force $InstallRoot }
         git clone --depth 1 $RepoUrl $InstallRoot

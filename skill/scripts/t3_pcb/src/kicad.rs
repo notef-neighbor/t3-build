@@ -6,11 +6,37 @@ fn uid(n: usize) -> String {
 }
 // Keep placed pads and reusable footprint geometry identical.
 fn pads(s: &mut String, b: &Board, c: &Part, placed: bool) {
+    if let Some((w, h)) = c.body {
+        let (x, y) = c.courtyard(b);
+        let attr = if b.pads[c.pads.clone()].iter().any(|p| p.drill > 0.) {
+            "through_hole"
+        } else {
+            "smd"
+        };
+        writeln!(s, "  (attr {attr})").unwrap();
+        for (layer, dx, dy, width) in [
+            ("F.Fab", w / 2., h / 2., 0.1),
+            ("F.CrtYd", x, y, 0.05),
+            ("F.SilkS", x, y, 0.12),
+        ] {
+            writeln!(s,r#"  (fp_rect (start {} {}) (end {dx} {dy}) (stroke (width {width}) (type default)) (fill none) (layer "{layer}"))"#,-dx,-dy).unwrap();
+        }
+        let (px, py) = c.pin_one(b);
+        writeln!(s,r#"  (fp_circle (center {px} {}) (end {} {}) (stroke (width 0.1) (type default)) (fill solid) (layer "F.Fab"))"#,-py,px+0.12,-py).unwrap();
+    }
     for p in &b.pads[c.pads.clone()] {
         let (num, kind, layers) = if p.hole() {
             ("".into(), "np_thru_hole circle", r#""*.Cu" "*.Mask""#)
         } else if p.drill > 0. {
-            (p.num.to_string(), "thru_hole circle", r#""*.Cu" "*.Mask""#)
+            (
+                p.num.to_string(),
+                if p.circle() {
+                    "thru_hole circle"
+                } else {
+                    "thru_hole rect"
+                },
+                r#""*.Cu" "*.Mask""#,
+            )
         } else {
             (
                 p.num.to_string(),
@@ -37,10 +63,16 @@ fn libraries(b: &Board, out: &Path, symbols: &str) -> Result<()> {
     for c in &b.parts {
         let mut footprint = format!(
             r#"(footprint "{}" (version 20221018) (generator t3_pcb) (layer "F.Cu")
- (fp_text reference "REF**" (at 0 -2) (layer "F.SilkS") (effects (font (size 0.85 0.65) (thickness 0.13))))
+ (fp_text reference "REF**" (at 0 {}) (layer "F.SilkS") (effects (font (size 0.85 0.65) (thickness 0.13))))
  (fp_text value "{}" (at 0 0) (layer "F.Fab") hide (effects (font (size 1 1) (thickness 0.15))))
 "#,
-            c.footprint, c.footprint
+            c.footprint,
+            if c.body.is_some() {
+                -c.courtyard(b).1 - 1.
+            } else {
+                -2.
+            },
+            c.footprint
         );
         pads(&mut footprint, b, c, false);
         footprint.push_str(")\n");
@@ -67,13 +99,13 @@ fn libraries(b: &Board, out: &Path, symbols: &str) -> Result<()> {
     }
     Ok(())
 }
-fn pcb(b: &Board) -> String {
+pub(crate) fn pcb(b: &Board) -> String {
     let mut s = String::from(
         r#"(kicad_pcb (version 20221018) (generator t3_pcb)
  (general (thickness 1.6)) (paper "A4")
  (layers (0 "F.Cu" signal) (31 "B.Cu" signal)
  (34 "B.Paste" user) (35 "F.Paste" user) (36 "B.SilkS" user "B.Silkscreen") (37 "F.SilkS" user "F.Silkscreen")
- (38 "B.Mask" user) (39 "F.Mask" user) (44 "Edge.Cuts" user) (48 "B.Fab" user) (49 "F.Fab" user))
+ (38 "B.Mask" user) (39 "F.Mask" user) (44 "Edge.Cuts" user) (47 "F.CrtYd" user "F.Courtyard") (48 "B.Fab" user) (49 "F.Fab" user))
  (setup (pad_to_mask_clearance 0.05))
 "#,
     );
@@ -115,8 +147,8 @@ fn pcb(b: &Board) -> String {
         pads(&mut s, b, c, true);
         s.push_str(" )\n");
     }
-    for (a, z, net) in b.segments() {
-        writeln!(s,r#" (segment (start {:.6} {:.6}) (end {:.6} {:.6}) (width {WIDTH}) (layer "{}") (net {net}))"#,a.at.0,b.h-a.at.1,z.at.0,b.h-z.at.1,if a.back{"B.Cu"}else{"F.Cu"}).unwrap();
+    for (a, z, net, width) in b.segments() {
+        writeln!(s,r#" (segment (start {:.6} {:.6}) (end {:.6} {:.6}) (width {width:?}) (layer "{}") (net {net}))"#,a.at.0,b.h-a.at.1,z.at.0,b.h-z.at.1,if a.back{"B.Cu"}else{"F.Cu"}).unwrap();
     }
     for ((x, y), net) in &b.vias {
         writeln!(s,r#" (via (at {x:.6} {:.6}) (size {VIA}) (drill {DRILL}) (layers "F.Cu" "B.Cu") (net {net}))"#,b.h-y).unwrap()
@@ -154,12 +186,20 @@ fn schematic(b: &Board, lib: &mut String) -> String {
         let mut wires = String::new();
         for j in c.pads.clone() {
             let p = &b.pads[j];
-            let dy = p.num as f64 * 2.54;
+            let dy = (j - c.pads.start + 1) as f64 * 2.54;
             let py = y + dy;
             let pin = if p.label.is_empty() { "~" } else { &p.label };
             writeln!(lib,r#"    (pin passive line (at 15.24 -{dy:.4} 180) (length 5.08) (name {} {font}) (number "{}" {font}))"#,q(pin),p.num).unwrap();
             writeln!(sheet, r#"  (pin "{}" (uuid {}))"#, p.num, uid(10000 + j)).unwrap();
-            if p.net != 0 {
+            if p.no_connect {
+                writeln!(
+                    wires,
+                    r#" (no_connect (at {:.4} {py:.4}) (uuid {}))"#,
+                    x + 15.24,
+                    uid(40000 + j)
+                )
+                .unwrap();
+            } else if p.net != 0 {
                 writeln!(wires,r#" (wire (pts (xy {:.4} {py:.4}) (xy {:.4} {py:.4})) (stroke (width 0) (type default)) (uuid {}))
  (label {} (at {:.4} {py:.4} 0) (effects (font (size 1.1 1.1)) (justify left bottom)) (uuid {}))"#,x+15.24,x+20.32,uid(20000+j),q(&b.nets[p.net]),x+20.32,uid(30000+j)).unwrap()
             }
@@ -192,10 +232,17 @@ pub fn write(b: &Board, out: &Path) -> Result<()> {
     let mut symbols = String::new();
     fs::write(base.with_extension("kicad_sch"), schematic(b, &mut symbols))?;
     libraries(b, out, &symbols)?;
+    let clearance = b.clearance;
+    let track = b.trace_width;
+    let min_width = b
+        .traces
+        .iter()
+        .map(|t| t.width)
+        .fold(track.min(0.2), f64::min);
     fs::write(
         base.with_extension("kicad_pro"),
         format!(
-            r#"{{"meta":{{"filename":"{}.kicad_pro","version":1}},"board":{{"design_settings":{{"rules":{{"min_clearance":0.2,"min_track_width":0.2,"min_hole_clearance":0.2,"min_copper_edge_clearance":0.5}}}}}},"net_settings":{{"classes":[{{"name":"Default","clearance":0.2,"track_width":0.25,"via_diameter":0.65,"via_drill":0.3}}],"meta":{{"version":3}}}}}}"#,
+            r#"{{"meta":{{"filename":"{}.kicad_pro","version":1}},"board":{{"design_settings":{{"rules":{{"min_clearance":{clearance},"min_track_width":{min_width},"min_hole_clearance":{clearance},"min_copper_edge_clearance":0.5}}}}}},"net_settings":{{"classes":[{{"name":"Default","clearance":{clearance},"track_width":{track},"via_diameter":0.65,"via_drill":0.3}}],"meta":{{"version":3}}}}}}"#,
             b.name
         ),
     )?;

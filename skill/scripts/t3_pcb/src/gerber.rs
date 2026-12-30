@@ -74,6 +74,14 @@ fn glyph(c: char) -> &'static str {
 const CHAR: f64 = 0.9;
 pub fn place_silk(b: &mut Board) {
     let mut occupied: Vec<_> = b.pads.iter().map(|p| (p.at, p.radius())).collect();
+    for c in b.parts.iter().filter(|p| p.body.is_some()) {
+        let (x, y) = c.courtyard(b);
+        let (s, cos) = c.rot.to_radians().sin_cos();
+        occupied.push((
+            c.at,
+            (x * cos.abs() + y * s.abs(), x * s.abs() + y * cos.abs()),
+        ));
+    }
     for c in b.parts.iter().filter(|p| !p.hole()) {
         let (x, y) = c.at;
         let half = CHAR * c.name.len() as f64 / 2.;
@@ -127,55 +135,101 @@ fn lettering(s: &mut String, text: &str, (x, y): XY) {
     }
 }
 fn layer(b: &Board, name: &str) -> String {
-    let mut s=format!("G04 t3-pcb {name}*\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\n%ADD10C,{WIDTH}*%\n%ADD11C,{VIA}*%\n%ADD12C,1.700*%\n%ADD13C,1.800*%\n%ADD14C,0.100*%\n%ADD15C,0.150*%\n");
+    let mut s = format!("G04 t3-pcb {name}*\n%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\n");
+    let back = name.starts_with('B');
     let mask = name.ends_with("Mask");
-    if mask {
-        for (i, p) in b.pads.iter().filter(|p| p.hole()).enumerate() {
-            writeln!(s, "%ADD{}C,{:.6}*%", 16 + i, p.drill + 0.1).unwrap();
+    let paste = name.ends_with("Paste");
+    let copper = name.ends_with("Cu");
+    let extra = if mask { 0.05 } else { 0. };
+    // Use deterministic aperture numbers and the same diameter on both layers.
+    let mut apertures = BTreeMap::new();
+    let mut add = |diameter: f64| {
+        let next = 10 + apertures.len();
+        *apertures.entry(diameter.to_bits()).or_insert(next)
+    };
+    if copper {
+        for t in &b.traces {
+            add(t.width);
+        }
+        if !b.vias.is_empty() {
+            add(VIA);
         }
     }
-    s.push_str("G01*\nD14*\n");
-    let back = name.starts_with('B');
+    let pen = add(0.1);
+    let silk = add(0.15);
+    if mask || copper {
+        for p in b.pads.iter().filter(|p| p.circle() && (mask || !p.hole())) {
+            add(p.size.0 + 2. * extra);
+        }
+    }
+    let mut codes: Vec<_> = apertures.iter().collect();
+    codes.sort_by_key(|(_, code)| *code);
+    for (&diameter, code) in codes {
+        writeln!(s, "%ADD{code}C,{:?}*%", f64::from_bits(diameter)).unwrap();
+    }
+    let code = |diameter: f64| apertures[&diameter.to_bits()];
+    writeln!(s, "G01*\nD{pen}*").unwrap();
     if name == "Edge_Cuts" {
         let points = [(0., 0.), (b.w, 0.), (b.w, b.h), (0., b.h), (0., 0.)];
         for w in points.windows(2) {
-            line(&mut s, w[0], w[1])
+            line(&mut s, w[0], w[1]);
         }
-    } else if name == "F_SilkScreen" {
-        s.push_str("D15*\n");
-        for (label, pos) in &b.silk {
-            lettering(&mut s, label, *pos)
+    } else if matches!(name, "F_SilkScreen" | "F_Fab") {
+        if name == "F_SilkScreen" {
+            writeln!(s, "D{silk}*").unwrap();
+            for (label, pos) in &b.silk {
+                lettering(&mut s, label, *pos);
+            }
+        } else {
+            for p in &b.pads {
+                rect(&mut s, p, 0., false);
+            }
         }
-    } else if name == "F_Fab" {
+        for c in &b.parts {
+            if let Some((w, h)) = c.body {
+                let (x, y) = if name == "F_Fab" {
+                    (w / 2., h / 2.)
+                } else {
+                    c.courtyard(b)
+                };
+                let corners = [(-x, -y), (x, -y), (x, y), (-x, y), (-x, -y)]
+                    .map(|p| transform(c.at, p, c.rot));
+                for edge in corners.windows(2) {
+                    line(&mut s, edge[0], edge[1]);
+                }
+            }
+        }
+    } else if copper || mask || paste {
         for p in &b.pads {
-            rect(&mut s, p, 0., false)
-        }
-    } else if !name.ends_with("SilkScreen") {
-        if mask {
-            for (i, p) in b.pads.iter().filter(|p| p.hole()).enumerate() {
-                writeln!(s, "D{}*\n{}D03*", 16 + i, xy(p.at)).unwrap();
+            if (p.hole() && !mask) || (back && p.drill == 0.) || (paste && p.drill > 0.) {
+                continue;
+            }
+            if p.circle() {
+                writeln!(s, "D{}*\n{}D03*", code(p.size.0 + 2. * extra), xy(p.at)).unwrap();
+            } else {
+                rect(&mut s, p, extra, true);
             }
         }
-        let paste = name.ends_with("Paste");
-        if !back {
-            for p in b.pads.iter().filter(|p| p.drill == 0.) {
-                rect(&mut s, p, if mask { 0.05 } else { 0. }, true)
+        if copper {
+            for t in &b.traces {
+                let mut selected = false;
+                for edge in t
+                    .route
+                    .windows(2)
+                    .filter(|w| w[0].back == back && w[1].back == back)
+                {
+                    if !selected {
+                        writeln!(s, "D{}*", code(t.width)).unwrap();
+                        selected = true;
+                    }
+                    line(&mut s, edge[0].at, edge[1].at);
+                }
             }
-        }
-        if !paste {
-            s.push_str(if mask { "D13*\n" } else { "D12*\n" });
-            for p in b.pads.iter().filter(|p| p.drill > 0. && !p.hole()) {
-                writeln!(s, "{}D03*", xy(p.at)).unwrap()
-            }
-        }
-        if name.ends_with("Cu") {
-            s.push_str("D10*\n");
-            for (a, z, _) in b.segments().filter(|(a, _, _)| a.back == back) {
-                line(&mut s, a.at, z.at)
-            }
-            s.push_str("D11*\n");
-            for (pos, _) in &b.vias {
-                writeln!(s, "{}D03*", xy(*pos)).unwrap()
+            if !b.vias.is_empty() {
+                writeln!(s, "D{}*", code(VIA)).unwrap();
+                for (pos, _) in &b.vias {
+                    writeln!(s, "{}D03*", xy(*pos)).unwrap();
+                }
             }
         }
     }
@@ -243,7 +297,8 @@ pub fn write(b: &Board, out: &Path) -> Result<Vec<String>> {
         names.push(file.to_string());
     }
     let job = format!(
-        r#"{{"Header":{{"GenerationSoftware":{{"Vendor":"T3 Build","Application":"t3-pcb","Version":"0.1.0"}}}},"GeneralSpecs":{{"ProjectId":{{"Name":"{}","Revision":"1"}},"Size":{{"X":{},"Y":{}}},"LayerNumber":2,"BoardThickness":1.6}},"FilesAttributes":[{}]}}"#,
+        r#"{{"Header":{{"GenerationSoftware":{{"Vendor":"T3 Build","Application":"t3-pcb","Version":"{}"}}}},"GeneralSpecs":{{"ProjectId":{{"Name":"{}","Revision":"1"}},"Size":{{"X":{},"Y":{}}},"LayerNumber":2,"BoardThickness":1.6}},"FilesAttributes":[{}]}}"#,
+        crate::VERSION,
         b.name,
         b.w,
         b.h,
@@ -252,4 +307,30 @@ pub fn write(b: &Board, out: &Path) -> Result<Vec<String>> {
     fs::write(out.join("Gerber_job.gbrjob"), job)?;
     names.push("Gerber_job.gbrjob".into());
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn actual_apertures_and_kicad_widths() {
+        let mut b=Board::read(crate::json::parse(r#"{
+        "components":[{"name":"J1","type":"pinheader","pinCount":2,"pcbX":-6,"pcbRotation":90,"lcsc":"C124375"},
+        {"name":"J2","type":"pinheader","pinCount":2,"pcbX":6,"pcbRotation":90,"lcsc":"C124375"}],
+        "traces":[{"from":".J1 > .pin1","to":".J2 > .pin1","widthMm":0.15},
+        {"from":".J1 > .pin2","to":".J2 > .pin2","widthMm":1.2}]}"#).unwrap()).unwrap();
+        crate::router::route(&mut b);
+        assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+        let g = layer(&b, "F_Cu");
+        let k = crate::kicad::pcb(&b);
+        for (i, t) in b.traces.iter().enumerate() {
+            let code = 10 + i;
+            assert!(g.contains(&format!("%ADD{code}C,{}*%", t.width)));
+            assert!(g.contains(&format!("D{code}*\n{}D02*", xy(b.pads[t.a].at))));
+            assert!(k
+                .lines()
+                .any(|l| l.contains("(segment ") && l.contains(&format!("(width {})", t.width))));
+        }
+        assert_eq!(b.clearance, 0.15);
+    }
 }

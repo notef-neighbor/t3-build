@@ -11,12 +11,12 @@ metadata:
 
 You write a parametric CAD model in `design.py`. The person watches it grow on a 3D canvas, points at faces to leave notes, tries its motion, physics and strength, and downloads the files to make it.
 
-Two ways to call it, with the same commands and the same JSON answers:
+The CLI and MCP tools return the same JSON for shared commands.
 
-- **CLI**: `t3build <command> <project> ...` (alias of `open3dbuilds <command> <project> ...`). For `easyeda` and `sculta` the project comes after the subcommand.
+- **CLI**: `t3build <command> <project> ...` (also available as `open3dbuilds`). For `easyeda`, `sculta`, `circuit`, `pcb` and `firmware` the project comes after the subcommand.
 - **MCP**: `open3dbuilds_<command>`, for example `open3dbuilds_live_physics`, `open3dbuilds_easyeda_import`, `open3dbuilds_sculta_render`.
 
-[docs/API-REFERENCE.md](docs/API-REFERENCE.md) lists every command, tool, option and HTTP route.
+See [docs/API-REFERENCE.md](docs/API-REFERENCE.md) for CLI options, MCP tools and HTTP routes.
 
 ## Choose the way in
 
@@ -46,7 +46,7 @@ After every `build`, in any order:
 ## In T3 Code
 
 - **While you design**: `open DIR --title "…" --no-browser`, then `preview_open` with the returned `canvas` URL (including its session token path).
-- **When it is built**: `studio` is the full page with `Editor`, `Try it`, a strength result if the design has one, `Build it`, `PCB` and `Sculta`. In `Try it` the switch `MuJoCo 4.2 Live` / `Offline JS` shows which engine runs. While you work, the page shows `Following Agent` with your last `doing` or `--say` text. Notes from `Change` arrive like those of the canvas.
+- **When it is built**: `studio` is the full page with `Editor`, `Try it`, a strength result if the design has one, `Build it`, `PCB`, `Circuit`, `Firmware` and `Sculta`. In `Try it` the switch `MuJoCo 4.2 Live` / `Offline JS` shows which engine runs. While you work, the page shows `Following Agent` with your last `doing` or `--say` text. Notes from `Change` arrive like those of the canvas.
 - **EasyEDA and Sculta are embedded in the studio**, so the person can work there without you. Tab `PCB`: connect and pull, import a board file, correct component heights, generate the enclosure, export the outline. Tab `Sculta`: edit and run a script, 4-view PNG, blueprint SVG, convert to other formats. `Build it` has buttons for the pictures and the outline too. These builds make new versions and may replace a generated `design.py`, so read `status DIR` and the files again before you continue.
 - **In the chat**: `t3_preview.html` works without a server and makes no network request. `physics` renews it as well.
 - Pass `--no-browser` so that no second window opens (the MCP tools do that by default). `close DIR` stops the canvas, the studio and the physics server.
@@ -56,9 +56,9 @@ After every `build`, in any order:
 **Mechanism.** A design with `d.drive` and `d.move` or `d.track` gets real joints: hinges, slides, gear ratios and cams, all following one driver ([motion.md](references/motion.md)).
 
 ```sh
-open3dbuilds physics DIR --mode mechanism --flick          # one push, the default
-open3dbuilds physics DIR --mode mechanism --rpm 60         # rotating drivers only
-open3dbuilds physics DIR --mode mechanism --torque 0.0002  # N·m, or N if the driver slides
+t3build physics DIR --mode mechanism --flick          # one push, the default
+t3build physics DIR --mode mechanism --rpm 60         # rotating drivers only
+t3build physics DIR --mode mechanism --torque 0.0002  # N·m, or N if the driver slides
 ```
 
 - Give at most one of the three. Read `mechanism` in the answer: `peakRpm`, `finalRpm`, `turns`, `maxCouplingError`, `warnings`. `stable` only means that it came to rest, so it is false while a motor drives it.
@@ -78,14 +78,15 @@ open3dbuilds physics DIR --mode mechanism --torque 0.0002  # N·m, or N if the d
 t3build pcb generate builds/gadget --template pwm_motor_controller
 t3build build builds/gadget
 ```
-- Compiles a board template (`pwm_motor_controller`, `sensor_breakout`, `smart_pocket_gadget`) or custom JSON spec (`--spec-file`) via the Pure-Rust native `t3-pcb` engine (zero Node.js) into an autorouted PCB, **JLCPCB Order Pack** (`pcb_mfg/jlcpcb_order_pack.zip` with `gerbers.zip`, LCSC `bom_jlcpcb.csv`, Pick & Place `cpl_jlcpcb.csv`), real **KiCad** `.kicad_pcb`/`.kicad_sch`/`.kicad_pro`, `pcb_layout.svg`, `schematic.svg`, **`ngspice 47`** power-tree check, and auto-fitted CadQuery `design.py`.
+- Compiles a board template (`pwm_motor_controller`, `sensor_breakout`, `smart_pocket_gadget`, `imu_servo_controller`) or custom JSON spec (`--spec-file`) via the Pure-Rust native `t3-pcb` v0.2.0 engine (zero Node.js) into an autorouted PCB, **JLCPCB Order Pack** (`pcb_mfg/jlcpcb_order_pack.zip` with `gerbers.zip`, LCSC `bom_jlcpcb.csv`, Pick & Place `cpl_jlcpcb.csv`), real **KiCad** `.kicad_pcb`/`.kicad_sch`/`.kicad_pro`, `pcb_layout.svg`, `schematic.svg`, **`ngspice 47`** power-tree check, and auto-fitted CadQuery `design.py`.
+- `t3-pcb` v0.2.0 natively supports **SOIC/SOP, TSSOP/SSOP/MSOP (e.g. PCA9685), QFN/DFN/LGA (e.g. BMI270, RP2040), QFP/LQFP/TQFP, DIP (incl. 40-pin Raspberry Pi Pico), SOT-223/TO-252, and arbitrary `custom` pad arrays**, with adaptive fine-pitch routing grids (`0.125–0.5 mm`) and per-trace / high-current power trace widths (`widthMm`, `powerWidthMm`, `0.127–5.0 mm`).
 
 **Existing PCB -> Enclosure (EasyEDA Pro / KiCad / STEP):**
 ```sh
-open3dbuilds easyeda import builds/case --file board.kicad_pcb --enclosure
-open3dbuilds try builds/case --limits
-open3dbuilds build builds/case
-open3dbuilds easyeda export-outline builds/case
+t3build easyeda import builds/case --file board.kicad_pcb --enclosure
+t3build try builds/case --limits
+t3build build builds/case
+t3build easyeda export-outline builds/case
 ```
 
 **SPICE Circuit & Mechatronics Co-Simulation (`ngspice 47`):**
@@ -100,6 +101,20 @@ t3build circuit from-pcb builds/case --supply-v 5.0
 - If you change the shape of the board in CAD, `export-outline` writes DXF, JSON and a script for EasyEDA. Use `--push`, and `--replace`, only when the person asks in the chat to change the open board. Neither saves the EasyEDA document.
 - Without a connection `pull` answers `ok: false` with the file import to use instead. Use `--start-bridge` if EasyEDA Pro is open but the bridge is not running.
 
+## Virtual firmware
+
+Run only trusted code. The virtual MCU executes a native program on this computer. Check the C and Rust compilers, flash the C starter into a fresh project, then hold a button for three ticks.
+
+```sh
+t3build firmware status builds/gadget
+t3build firmware flash builds/gadget --lang c
+t3build firmware step builds/gadget --btn btn_a --ticks 3 --dt-ms 16.5 --png screen.png
+```
+
+- `flash --lang rust` uses Rust. With no file, flash uses saved code or a starter. `--file` replaces the corresponding `inputs/firmware.c` or `inputs/firmware.rs`.
+- `step` starts a new process per call. Use `--touch 120 80`, `--encoder 1`, `--reset` or `--brownout` to test inputs. For continuous interaction use the live Studio `Firmware` tab.
+- MCP tools are `open3dbuilds_firmware_status`, `open3dbuilds_firmware_flash` and `open3dbuilds_firmware_step`. Pass `btn` as one ID or a list and `touch` as `[x, y]`. The screen PNG is returned in the response.
+
 ## Sculta
 
 - `sculta eval DIR --script part.sculta` writes watertight STL files to `inputs/`, a 4-view `sculta_preview.png` and a `design.py` that loads them. Look at the preview and at `sizeMm`. Start scripts with `units("mm")`, because the default is meters. The `sculta` skill has the language.
@@ -113,8 +128,8 @@ Write the title, labels, `--say` and `--next` lines and replies in the person's 
 **1. Open the canvas first**, before you research or design anything, and show the plan. Use a new folder in the workspace.
 
 ```sh
-open3dbuilds open builds/desk-hook --title "Desk hook"
-open3dbuilds plan builds/desk-hook --summary "Clamps onto a 25 mm desk edge, holds a bag" --size 60 40 70 --part clamp=Clamp --part screw="Clamping screw"
+t3build open builds/desk-hook --title "Desk hook"
+t3build plan builds/desk-hook --summary "Clamps onto a 25 mm desk edge, holds a bag" --size 60 40 70 --part clamp=Clamp --part screw="Clamping screw"
 ```
 
 `--size` is roughly how large the parts you make will be together, in X, Y and Z. Give the person the `canvas` address. The first `open` on a computer also installs the CAD engine in the background, which takes a few minutes. Write `design.py` meanwhile.
@@ -122,10 +137,10 @@ open3dbuilds plan builds/desk-hook --summary "Clamps onto a 25 mm desk edge, hol
 **2. Build in small steps.** Write the main body of the first part, run `step`, then continue. Add one part or two to five operations per step. The person is looking at an empty canvas, so take the first step within a minute or two. A plain body with the right outer dimensions is enough. Never write the whole design before the first `step`.
 
 ```sh
-open3dbuilds step builds/desk-hook --say "The clamp first. Its slot is 25.4 mm, so it slides onto a 25 mm desk." --next "Designing the screw"
+t3build step builds/desk-hook --say "The clamp first. Its slot is 25.4 mm, so it slides onto a 25 mm desk." --next "Designing the screw"
 ```
 
-A step takes a few seconds and publishes nothing. `--say` tells the person about one decision or dimension. `--next` names what you do after this step. The canvas shows it with a running clock until the next one. Give it every time, because you need far longer to write a step than the computer needs to build it, and without a word you seem to have stopped. When you turn to something else, such as research, name it with `open3dbuilds doing builds/desk-hook "Looking up the size of the phone"`.
+A step takes a few seconds and publishes nothing. `--say` tells the person about one decision or dimension. `--next` names what you do after this step. The canvas shows it with a running clock until the next one. Give it every time, because you need far longer to write a step than the computer needs to build it, and without a word you seem to have stopped. When you turn to something else, such as research, name it with `t3build doing builds/desk-hook "Looking up the size of the phone"`.
 
 Keep `design.py` in a state that runs, because a slider on the canvas runs it too.
 
@@ -140,12 +155,12 @@ Keep `design.py` in a state that runs, because a slider on the canvas runs it to
 | `pinned` | Values the person set on the canvas. They win over the defaults in the code. Do not undo them. |
 | `notes` | Feedback from the canvas, see below. Handle it first. |
 
-To look for the cause of a problem, use `open3dbuilds try builds/desk-hook`. It gives the same answer as `step`, but shows and stores nothing.
+To look for the cause of a problem, use `t3build try builds/desk-hook`. It gives the same answer as `step`, but shows and stores nothing.
 
 **4. Look at the model** after the first complete shape and before you publish. `look` returns the path of a picture. Open it and compare it with the request.
 
 ```sh
-open3dbuilds look builds/desk-hook --view front
+t3build look builds/desk-hook --view front
 ```
 
 Views are `iso front back left right top bottom`. `--part clamp` shows one part, `--plates` the print layout.
@@ -153,9 +168,9 @@ Views are `iso front back left right top bottom`. `--part clamp` shows one part,
 **5. Publish** when the design is complete and nothing fails.
 
 ```sh
-open3dbuilds try builds/desk-hook --limits
-open3dbuilds build builds/desk-hook --printer p1s
-open3dbuilds verify builds/desk-hook
+t3build try builds/desk-hook --limits
+t3build build builds/desk-hook --printer p1s
+t3build verify builds/desk-hook
 ```
 
 `try --limits` builds the model at both ends of every slider. An `error` under `failed` means that the person can break the model, so narrow the limits or derive the dimension in the code. Failed checks there are fine, and so is everything under `warned`. `build` checks all parts against each other along every motion, arranges the print plates and writes `versions/v001/` with all files. `verify` opens the files again and compares them with the design. If you do not know their printer, ask once and go on. Without `--printer` the plates fit every listed printer.
@@ -163,7 +178,7 @@ open3dbuilds verify builds/desk-hook
 **6. Stay reachable.** If your tools can run a command in the background and wake you when it ends (Claude Code: Bash with `run_in_background`), start this first and then send your closing message:
 
 ```sh
-open3dbuilds notes builds/desk-hook --wait 1800
+t3build notes builds/desk-hook --wait 1800
 ```
 
 The canvas shows that you are listening. When notes arrive, handle them and wait again. When it ends without notes, stop. Say in the closing message that they can write notes on the canvas for the next half hour, and that later, or if you cannot be woken up, they should write "read my notes" in the chat.
@@ -176,7 +191,7 @@ The canvas shows that you are listening. When notes arrive, handle them and wait
 {"id": "n3", "text": "They pressed Publish on the canvas. It failed: …"}
 ```
 
-- A note with `text` is a request. `point` is where they clicked, in mm in the assembled model. Find the feature there, change the code and run `step`. Read its answer, and only then reply with what really changed: `open3dbuilds reply builds/desk-hook n1 "Radius now 6 mm instead of 3"`. A second reply replaces the first.
+- A note with `text` is a request. `point` is where they clicked, in mm in the assembled model. Find the feature there, change the code and run `step`. Read its answer, and only then reply with what really changed: `t3build reply builds/desk-hook n1 "Radius now 6 mm instead of 3"`. A second reply replaces the first.
 - If they clicked a `reference` part, they probably mean the part you make next to it. Say in the reply how you understood it.
 - A note with `key` means they moved a parameter. The canvas has already rebuilt the model. Only make sure that nothing fails now. It needs no reply.
 - If they pressed Publish and it failed, repair what stopped it, run `build` yourself and reply.
@@ -250,5 +265,5 @@ Do not start a slicer, a printer, an upload or a purchase unless the person asks
 | [printers.md](references/printers.md) | A certain printer, plate layout, colors, slicer settings |
 | [inputs.md](references/inputs.md) | The person gives you a photo, sketch, STEP, STL, 3MF, SVG or DXF |
 | [motion.md](references/motion.md) | Something moves, must come apart, or needs a strength estimate |
-| [versions.md](references/versions.md) | You change an existing project, restore a version or receive a change file |
+| [versions.md](references/versions.md) | You change an existing project, restore a version or handle pinned notes |
 | [canvas.md](references/canvas.md) | Sandbox, remote computer, no browser, installation trouble, replay file |

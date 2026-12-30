@@ -8,17 +8,22 @@ mod svg;
 use board::*;
 use json::quote as q;
 use std::{env, fs, path::Path, time::Instant};
-const VERSION: &str = "t3-pcb 0.1.0 (pure-rust)";
+// Also compiled directly with rustc by the Python first-run installer.
+const VERSION: &str = "0.2.0";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn list(items: impl Iterator<Item = String>) -> String {
     format!("[{}]", items.collect::<Vec<_>>().join(","))
 }
 fn circuit(b: &Board) -> String {
     let mut records = vec![format!(
-        r#"{{"type":"pcb_board","name":{},"width":{},"height":{},"layers":2}}"#,
+        r#"{{"type":"pcb_board","name":{},"width":{},"height":{},"layers":2,"version":"{VERSION}","gridMm":{},"clearanceMm":{},"traceWidthMm":{},"powerWidthMm":{}}}"#,
         q(&b.name),
         b.w,
-        b.h
+        b.h,
+        b.grid_step,
+        b.clearance,
+        b.trace_width,
+        b.power_width
     )];
     for part in &b.parts {
         let (x, y) = part.at;
@@ -43,7 +48,7 @@ fn circuit(b: &Board) -> String {
                 q(&p.label),
                 p.num
             ));
-            records.push(format!(r#"{{"type":"pcb_port","pcb_port_id":{id},"source_port_id":{id},"x":{:.6},"y":{:.6},"size":[{},{}],"drill":{},"net":{}}}"#,p.at.0,p.at.1,p.size.0,p.size.1,p.drill,p.net));
+            records.push(format!(r#"{{"type":"pcb_port","pcb_port_id":{id},"source_port_id":{id},"x":{:.6},"y":{:.6},"size":[{},{}],"drill":{},"net":{},"rotation":{},"no_connect":{}}}"#,p.at.0,p.at.1,p.size.0,p.size.1,p.drill,p.net,p.angle,p.no_connect));
         }
     }
     for (i, name) in b.nets.iter().enumerate().skip(1) {
@@ -54,32 +59,41 @@ fn circuit(b: &Board) -> String {
         ));
     }
     for t in &b.traces {
+        let width = t.width;
         let ids = format!("[{},{}]", q(&b.pads[t.a].id), q(&b.pads[t.b].id));
         let net = b.pads[t.a].net;
         records.push(format!(
-            r#"{{"type":"source_trace","connected_source_port_ids":{ids},"net":{net}}}"#
+            r#"{{"type":"source_trace","connected_source_port_ids":{ids},"net":{net},"widthMm":{width}}}"#
         ));
         if !t.route.is_empty() {
             let route = list(t.route.iter().map(|p| {
                 format!(
-                    r#"{{"x":{},"y":{},"layer":"{}","width":{WIDTH}}}"#,
+                    r#"{{"x":{:.6},"y":{:.6},"layer":"{}","width":{width}}}"#,
                     p.at.0,
                     p.at.1,
                     if p.back { "B.Cu" } else { "F.Cu" }
                 )
             }));
             records.push(format!(
-                r#"{{"type":"pcb_trace","connectsTo":{ids},"net":{net},"route":{route}}}"#
+                r#"{{"type":"pcb_trace","connectsTo":{ids},"net":{net},"widthMm":{width},"route":{route}}}"#
             ));
         }
     }
     for ((x, y), net) in &b.vias {
-        records.push(format!(r#"{{"type":"pcb_via","x":{x},"y":{y},"net":{net},"outer_diameter":{VIA},"hole_diameter":{DRILL}}}"#));
+        records.push(format!(r#"{{"type":"pcb_via","x":{x:.6},"y":{y:.6},"net":{net},"outer_diameter":{VIA},"hole_diameter":{DRILL}}}"#));
     }
     for msg in &b.warnings {
         records.push(format!(r#"{{"type":"drc_warning","message":{}}}"#, q(msg)))
     }
     list(records.into_iter())
+}
+fn cell(v: &str) -> String {
+    let prefix = if v.trim_start().starts_with(['=', '+', '-', '@']) {
+        "'"
+    } else {
+        ""
+    };
+    format!("\"{prefix}{}\"", v.replace('"', "\"\""))
 }
 fn csv(b: &Board, out: &Path) -> Result<()> {
     let mut bom =
@@ -99,13 +113,18 @@ fn csv(b: &Board, out: &Path) -> Result<()> {
             if i > 0 {
                 bom.push(',')
             }
-            bom.push_str(&format!("\"{}\"", v.replace('"', "\"\"")));
+            bom.push_str(&cell(v));
         }
         bom.push_str("\r\n");
-        cpl.push_str(&format!(
-            "\"{}\",\"{:.4}mm\",\"{:.4}mm\",\"Top\",\"{}\"\r\n",
-            part.name, part.at.0, part.at.1, part.rot
-        ));
+        let fields = [
+            part.name.clone(),
+            format!("{:.4}mm", part.at.0),
+            format!("{:.4}mm", part.at.1),
+            "Top".into(),
+            part.rot.to_string(),
+        ];
+        cpl.push_str(&fields.map(|s| cell(&s)).join(","));
+        cpl.push_str("\r\n");
     }
     fs::write(out.join("bom_jlcpcb.csv"), bom)?;
     fs::write(out.join("cpl_jlcpcb.csv"), cpl)?;
@@ -115,7 +134,7 @@ fn run() -> Result<()> {
     let start = Instant::now();
     let args: Vec<_> = env::args_os().collect();
     if args.len() == 2 && args[1] == "--version" {
-        println!("{VERSION}");
+        println!("t3-pcb {VERSION} (pure-rust)");
         return Ok(());
     }
     if args.len() != 3 {
@@ -123,7 +142,9 @@ fn run() -> Result<()> {
     }
     let input = fs::read_to_string(&args[1])?;
     let mut b = Board::read(json::parse(&input)?)?;
+    let route_start = Instant::now();
     router::route(&mut b);
+    let routing_ms = route_start.elapsed().as_secs_f64() * 1000.;
     gerber::place_silk(&mut b);
     fs::create_dir_all(&args[2])?;
     let out = fs::canonicalize(&args[2])?;
@@ -179,7 +200,11 @@ fn run() -> Result<()> {
     let components = b.parts.iter().filter(|p| !p.hole()).count();
     let routed = b.traces.iter().filter(|t| !t.route.is_empty()).count();
     println!(
-        r#"{{"ok":true,"engine":"t3-pcb (rust)","board":{},"sizeMm":[{},{}],"components":{components},"routedTraces":{routed},"vias":{},"drcWarnings":{},"files":{{{}}},"elapsedMs":{:.3}}}"#,
+        r#"{{"ok":true,"engine":"t3-pcb (rust)","version":"{VERSION}","routingMs":{routing_ms:.3},"gridMm":{},"clearanceMm":{},"nets":{},"traces":{},"board":{},"sizeMm":[{},{}],"components":{components},"routedTraces":{routed},"vias":{},"drcWarnings":{},"files":{{{}}},"elapsedMs":{:.3}}}"#,
+        b.grid_step,
+        b.clearance,
+        b.nets.len() - 1,
+        b.traces.len(),
         q(&b.name),
         b.w,
         b.h,

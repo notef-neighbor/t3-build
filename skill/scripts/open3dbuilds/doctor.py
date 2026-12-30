@@ -5,13 +5,70 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
-from . import circuit, easyeda, environment, pcb_gen, sculta_bridge
+from . import __version__, circuit, easyeda, environment, pcb_gen, sculta_bridge
+
+UPDATE_REPO = os.environ.get("T3_BUILD_REPO") or "https://github.com/notef-neighbor/t3-build.git"
+UPDATE_VERSION_URL = os.environ.get("T3_BUILD_VERSION_URL") or (
+    "https://raw.githubusercontent.com/notef-neighbor/t3-build/main/VERSION"
+)
+UPDATE_TTL_SECONDS = 12 * 3600
+
+
+def _parse_version(text: str) -> tuple[int, ...]:
+    nums = [int(n) for n in re.findall(r"\d+", str(text or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def _update_cache_path() -> Path:
+    base = Path(os.environ.get("OPEN3DBUILDS_CACHE") or (Path.home() / ".cache" / "open3dbuilds"))
+    return base / "update_check.json"
+
+
+def check_update(*, force: bool = False) -> dict:
+    """Non-blocking, 12h-cached check against the published VERSION file. Never raises."""
+    current = __version__
+    base = {"available": False, "current": current, "latest": current, "command": "t3build update skill"}
+    if os.environ.get("T3_BUILD_NO_UPDATE_CHECK") in ("1", "true", "TRUE"):
+        return {**base, "skipped": True}
+    cache_path = _update_cache_path()
+    now = time.time()
+    if not force:
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(cached, dict)
+                and cached.get("checkedAt", 0) + UPDATE_TTL_SECONDS > now
+                and isinstance(cached.get("latest"), str)
+            ):
+                latest = cached["latest"].strip()
+                avail = _parse_version(latest) > _parse_version(current)
+                return {**base, "available": avail, "latest": latest or current, "cached": True}
+        except Exception:
+            pass
+    try:
+        req = urllib.request.Request(UPDATE_VERSION_URL, headers={"User-Agent": f"t3-build/{current}"})
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            latest = resp.read(64).decode("utf-8", errors="ignore").strip().splitlines()[0].strip()
+        if not re.fullmatch(r"v?\d+(?:\.\d+){1,3}", latest):
+            return base
+        latest = latest.lstrip("v")
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps({"checkedAt": now, "latest": latest}), encoding="utf-8")
+        except OSError:
+            pass
+        return {**base, "available": _parse_version(latest) > _parse_version(current), "latest": latest}
+    except Exception:
+        return base
 
 
 def _engine_python() -> Path | None:
@@ -109,6 +166,7 @@ def doctor() -> dict:
         hint_parts.append("For Sculta renders/blueprints: re-run `install.sh` or install from `https://github.com/wrong-nebula/sculta/releases`.")
     return {
         "ok": len(missing) == 0,
+        "version": __version__,
         "coreReady": len(core_missing) == 0,
         "electronicsReady": len(optional_missing) == 0,
         "platform": f"{platform.system()} {platform.machine()}",
@@ -117,6 +175,7 @@ def doctor() -> dict:
         "coreMissing": core_missing,
         "optionalMissing": optional_missing,
         "checks": checks,
+        "update": check_update(),
         "installHint": " ".join(hint_parts) if hint_parts else "All engines ready!",
     }
 
@@ -148,7 +207,14 @@ def _update_easyeda_skill() -> dict:
     skill_dir = Path.home() / ".agents" / "skills" / "easyeda-api"
     if (skill_dir / ".git").is_dir():
         proc = subprocess.run(["git", "-C", str(skill_dir), "pull", "--ff-only"], capture_output=True, text=True, timeout=60, check=False)
-        return {"ok": proc.returncode == 0, "path": str(skill_dir), "action": "git pull"}
+        result = {"ok": proc.returncode == 0, "path": str(skill_dir), "action": "git pull"}
+        if proc.returncode:
+            result["stderr"] = proc.stderr.strip()[-800:] or f"git pull exited with {proc.returncode}"
+            result["hint"] = (
+                "Run git status in easyeda-api. Save local changes and check for divergent commits "
+                "before retrying t3build update easyeda."
+            )
+        return result
     if skill_dir.exists():
         return {"ok": True, "path": str(skill_dir), "action": "present"}
     if not shutil.which("git"):
@@ -161,6 +227,55 @@ def _update_easyeda_skill() -> dict:
     return {"ok": proc.returncode == 0, "path": str(skill_dir), "action": "cloned"}
 
 
+def _update_t3_skill() -> dict:
+    """Fetch latest T3 Build from GitHub, replace installed skill atomically, and rebuild t3-pcb if Rust is present."""
+    if not shutil.which("git"):
+        return {"ok": False, "hint": "git is required to update T3 Build skill"}
+    install_root = Path.home() / ".local" / "share" / "t3-build"
+    skill_home = Path.home() / ".agents" / "skills"
+    target = skill_home / "open3dbuilds"
+    install_root.parent.mkdir(parents=True, exist_ok=True)
+    skill_home.mkdir(parents=True, exist_ok=True)
+
+    fetched = False
+    if (install_root / ".git").is_dir():
+        p1 = subprocess.run(["git", "-C", str(install_root), "fetch", "--depth", "1", "origin", "main"], capture_output=True, text=True, timeout=60, check=False)
+        p2 = subprocess.run(["git", "-C", str(install_root), "reset", "--hard", "FETCH_HEAD"], capture_output=True, text=True, timeout=30, check=False) if p1.returncode == 0 else p1
+        fetched = p1.returncode == 0 and p2.returncode == 0
+    if not fetched:
+        if install_root.exists():
+            shutil.rmtree(install_root, ignore_errors=True)
+        proc = subprocess.run(["git", "clone", "--depth", "1", UPDATE_REPO, str(install_root)], capture_output=True, text=True, timeout=90, check=False)
+        if proc.returncode != 0:
+            return {"ok": False, "stderr": proc.stderr.strip()[-400:], "hint": "Check network access to GitHub and retry."}
+
+    src_skill = install_root / "skill"
+    if not (src_skill / "scripts" / "cli.py").is_file():
+        return {"ok": False, "hint": "Downloaded repository does not contain skill/scripts/cli.py"}
+
+    stage = Path(tempfile.mkdtemp(prefix=".open3dbuilds.", dir=str(skill_home)))
+    try:
+        shutil.copytree(src_skill, stage / "skill")
+        if target.is_symlink():
+            target.unlink()
+        elif target.exists():
+            shutil.rmtree(target)
+        (stage / "skill").rename(target)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+    new_ver = (install_root / "VERSION").read_text(encoding="utf-8").strip() if (install_root / "VERSION").is_file() else __version__
+    try:
+        _update_cache_path().parent.mkdir(parents=True, exist_ok=True)
+        _update_cache_path().write_text(json.dumps({"checkedAt": time.time(), "latest": new_ver}), encoding="utf-8")
+    except OSError:
+        pass
+    out = {"ok": True, "version": new_ver, "path": str(target)}
+    if _find_rustc() or shutil.which("cargo"):
+        out["pcb"] = _install_pcb_gen()
+    return out
+
+
 def _install_pcb_gen() -> dict:
     try:
         binary = pcb_gen.ensure_t3_pcb(rebuild=True)
@@ -170,9 +285,11 @@ def _install_pcb_gen() -> dict:
 
 
 def update(components: list[str] | None = None) -> dict:
-    """Safely install or update companion engines (mujoco, ngspice, easyeda-skill, pcb)."""
+    """Safely install or update T3 Build skill and companion engines (skill, mujoco, ngspice, easyeda, pcb)."""
     wanted = set(components or ["mujoco", "ngspice", "easyeda", "pcb"])
     results: dict = {}
+    if "skill" in wanted:
+        results["skill"] = _update_t3_skill()
     py = _engine_python()
     if "mujoco" in wanted:
         results["mujoco"] = _install_mujoco(py) if py else {"ok": False, "hint": "Run `t3build setup --studies` first"}
@@ -180,6 +297,6 @@ def update(components: list[str] | None = None) -> dict:
         results["ngspice"] = _install_ngspice()
     if "easyeda" in wanted:
         results["easyeda"] = _update_easyeda_skill()
-    if "pcb" in wanted:
+    if "pcb" in wanted and "skill" not in wanted:
         results["pcb"] = _install_pcb_gen()
     return {"ok": all(v.get("ok") for v in results.values()), "updated": results, "doctor": doctor()}

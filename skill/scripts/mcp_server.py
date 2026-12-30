@@ -220,7 +220,7 @@ TOOLS = [
                 "view": {"type": "string", "enum": ["iso", "front", "back", "left", "right", "top", "bottom"]},
                 "part": {"type": "string"},
                 "plates": {"type": "boolean"},
-                "all": {"type": "boolean", "description": "Capture all standard angles and plates."},
+                "all": {"type": "boolean", "description": "Include reference parts completely in the camera frame."},
             },
             "required": ["project"],
         },
@@ -481,7 +481,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "project": {"type": "string"},
-                "template": {"type": "string", "enum": ["pwm_motor_controller", "sensor_breakout", "smart_pocket_gadget"], "default": "pwm_motor_controller"},
+                "template": {"type": "string", "enum": ["pwm_motor_controller", "sensor_breakout", "smart_pocket_gadget", "imu_servo_controller"], "default": "pwm_motor_controller"},
                 "spec_file": {"type": "string", "description": "Optional path to a custom board_spec.json."},
                 "no_enclosure": {"type": "boolean"},
                 "no_simulate": {"type": "boolean"},
@@ -525,7 +525,7 @@ TOOLS = [
                 "touch": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "[x, y] pixel coordinates on 240x160 touchscreen."},
                 "encoder": {"type": "integer", "description": "Optional rotary encoder delta ticks."},
                 "ticks": {"type": "integer", "description": "Number of loop ticks to advance."},
-                "dt_ms": {"type": "integer", "description": "Elapsed milliseconds per step."},
+                "dt_ms": {"type": "number", "description": "Elapsed milliseconds per step."},
                 "reset": {"type": "boolean", "description": "Trigger MCU reset."},
                 "v3v3": {"type": "number", "description": "Simulated 3.3V rail voltage."},
                 "total_ma": {"type": "number", "description": "Simulated total current in mA."},
@@ -571,51 +571,31 @@ def _dispatch(name, args):
         return {"isError": True, "content": [{"type": "text", "text": text}]}
     proj = a.get("project")
     if name == "open3dbuilds_open":
-        cmd = ["open", proj]
-        if a.get("title"):
-            cmd += ["--title", a["title"]]
-        if a.get("lang"):
-            cmd += ["--lang", a["lang"]]
-        if a.get("port"):
-            cmd += ["--port", str(a["port"])]
+        cmd = ["open", proj, *_options(a, ("title", "lang", "port"), ("fresh",))]
         if a.get("no_browser", True):
             cmd.append("--no-browser")
-        if a.get("fresh"):
-            cmd.append("--fresh")
         return _run_cli(cmd)
-    if name == "open3dbuilds_plan":
-        cmd = ["plan", proj]
-        if a.get("title"):
-            cmd += ["--title", a["title"]]
-        if a.get("summary"):
-            cmd += ["--summary", a["summary"]]
-        if a.get("size"):
-            cmd += ["--size", *[str(x) for x in a["size"]]]
-        for p in a.get("parts") or []:
-            cmd += ["--part", p]
-        return _run_cli(cmd)
-    if name == "open3dbuilds_step":
-        cmd = ["step", proj]
-        if a.get("say"):
-            cmd += ["--say", a["say"]]
-        if a.get("next"):
-            cmd += ["--next", a["next"]]
-        for s in a.get("set") or []:
-            cmd += ["--set", s]
-        return _run_cli(cmd)
-    if name == "open3dbuilds_try":
-        cmd = ["try", proj]
-        if a.get("limits"):
-            cmd.append("--limits")
-        for s in a.get("set") or []:
-            cmd += ["--set", s]
-        return _run_cli(cmd)
-    if name == "open3dbuilds_build":
-        cmd = ["build", proj]
-        if a.get("printer"):
-            cmd += ["--printer", a["printer"]]
-        for s in a.get("set") or []:
-            cmd += ["--set", s]
+    if name in ("open3dbuilds_plan", "open3dbuilds_step", "open3dbuilds_try", "open3dbuilds_build"):
+        action = name.removeprefix("open3dbuilds_")
+        key = "parts" if action == "plan" else "set"
+        items = a.get(key, [])
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+            text = f"Invalid {key}: expected a list of strings"
+            return {"isError": True, "content": [{"type": "text", "text": text}]}
+        cmd = [action, proj]
+        if action == "plan":
+            cmd += _options(a, ("title", "summary"))
+            if a.get("size"):
+                cmd += ["--size", *map(str, a["size"])]
+            cmd += [f"--part={part}" for part in items]
+        else:
+            if action == "step":
+                cmd += _options(a, ("say", "next"))
+            elif action == "try":
+                cmd += _options(a, flags=("limits",))
+            else:
+                cmd += _options(a, ("printer",))
+            cmd += [f"--set={item}" for item in items]
         return _run_cli(cmd)
     if name == "open3dbuilds_verify":
         return _run_cli(["verify", proj, *_options(a, ("version",))])
@@ -679,7 +659,7 @@ def _dispatch(name, args):
             cmd += ["--wait", str(a["wait"])]
         return _run_cli(cmd)
     if name == "open3dbuilds_reply":
-        return _run_cli(["reply", proj, a["note"], a["text"]])
+        return _run_cli(["reply", "--", proj, a["note"], a["text"]])
     if name == "open3dbuilds_status":
         return _run_cli(["status", proj])
     if name == "open3dbuilds_close":
@@ -723,12 +703,13 @@ def _dispatch(name, args):
         return _run_cli(["firmware", "flash", proj, *_options(a, ("file", "lang"))])
     if name == "open3dbuilds_firmware_step":
         cmd = ["firmware", "step", proj, *_options(a, ("encoder", "ticks", "dt_ms", "v3v3", "total_ma"), ("reset", "brownout"))]
-        btns = a.get("btn")
+        btns = a.get("btn", [])
         if isinstance(btns, str):
-            cmd += ["--btn", btns]
-        elif isinstance(btns, list):
-            for b in btns:
-                cmd += ["--btn", str(b)]
+            btns = [btns]
+        if not isinstance(btns, list) or not all(isinstance(b, str) for b in btns):
+            text = "Invalid btn: expected a string or a list of strings"
+            return {"isError": True, "content": [{"type": "text", "text": text}]}
+        cmd += [f"--btn={b}" for b in btns]
         if a.get("touch") is not None:
             touch = a["touch"]
             if not isinstance(touch, list) or len(touch) != 2:

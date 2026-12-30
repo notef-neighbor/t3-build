@@ -19,7 +19,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from . import __version__
 from .live import Live, locked, patient, swap
-from .printers import menu, presets, updated
+from .printers import updated
 
 ROOT = Path(__file__).resolve().parents[2]
 VIEWER = ROOT / "assets" / "viewer"
@@ -140,46 +140,29 @@ def encode_array(x, kind="<f4"):
     return base64.b64encode(np.ascontiguousarray(x, dtype=kind).tobytes()).decode("ascii")
 
 
-def page(d, report, fields, work, project=None):
+def page(d, report, work, project=None):
     from .t3_preview import render_html
 
+    # The page draws from its own data. `verify` reads the report from here, and the studio the reference parts,
+    # because the manufacturing files leave those out.
+    references = {p.id: p.mesh for p in d.parts.values() if p.process == "reference"}
     meshes = {
-        p.id: {"vertices": encode_array(p.mesh.vertices), "faces": encode_array(p.mesh.faces, "<u4")}
-        for p in d.parts.values()
+        key: {"vertices": encode_array(mesh.vertices), "faces": encode_array(mesh.faces, "<u4")}
+        for key, mesh in references.items()
     }
-    fields = [
-        {
-            k: (
-                encode_array(value, "<u4" if k == "faces" else "<f4")
-                if hasattr(value, "dtype")
-                else value
-            )
-            for k, value in f.items()
-        }
-        for f in fields
-    ]
-    raw = dumps(
-        {
-            "report": report,
-            "meshes": meshes,
-            "fields": fields,
-            "machines": presets() if report["beds"] else {},
-            "printerGroups": menu() if report["beds"] else [],
-        }
-    ).replace("<", r"\u003c")
+    raw = dumps({"report": report, "meshes": meshes}).replace("<", r"\u003c")
     zip_b64 = base64.b64encode((work / "kit.zip").read_bytes()).decode("ascii")
     extra_scripts = (
         f'<script id="project" type="application/json">{raw}</script>\n'
         f'<script id="archive" type="application/octet-stream">{zip_b64}</script>\n'
     )
-    ref_meshes = {p.id: p.mesh for p in d.parts.values() if p.process == "reference"}
     rendered, _ = render_html(
         project or work,
         full_viewport=True,
         live_server=False,
         version_dir=work,
         version_name=report["version"],
-        extra_meshes=ref_meshes,
+        extra_meshes=references,
         extra_scripts=extra_scripts,
     )
     (work / "index.html").write_text(rendered, encoding="utf-8")
@@ -215,7 +198,9 @@ def render(source, work, version, settings, parent, asked=()):
         except Interference as exc:
             if recorder:
                 recorder.collision(d, exc, scene.driver["label"] if scene else None)
-            raise
+            # The command line puts the name of an error in front of its text, and this text begins with that name.
+            text = str(exc) if d.driver or scene else str(exc).replace(" at 0.0% stroke", "")
+            raise ValueError(text) from exc
 
     files = work / "files"
     files.mkdir()
@@ -225,8 +210,10 @@ def render(source, work, version, settings, parent, asked=()):
     d = Design(snapshot, settings, recorder)
     stage("design")
     try:
-        module = runpy.run_path(str(snapshot / "design.py"))
-        module["build"](d)
+        make = runpy.run_path(str(snapshot / "design.py")).get("build")
+        if not callable(make):
+            raise ValueError("design.py needs a function build(d)")
+        make(d)
         known(d, asked)
         d.finish()
     finally:
@@ -255,7 +242,6 @@ def render(source, work, version, settings, parent, asked=()):
     stage("files")
     manufacturing(files, d, beds)
     studies = []
-    fields = []
     if d.studies:
         from .stress import solve
 
@@ -266,7 +252,6 @@ def render(source, work, version, settings, parent, asked=()):
                 raise ValueError("FEA needs a manufactured CAD part")
             outcome, data = solve(files / "parts" / (p.id + ".step"), case, p.info["volume"])
             studies.append(outcome)
-            fields.append(data)
             np.savez_compressed(files / f"study-{i:02d}.npz", **data)
     boxes = np.array([p.mesh.bounds for p in d.parts.values() if p.process != "reference"])
     bounds = np.stack((boxes[:, 0].min(axis=0), boxes[:, 1].max(axis=0)))
@@ -317,7 +302,7 @@ def render(source, work, version, settings, parent, asked=()):
         for path in sorted(files.rglob("*")):
             if path.is_file():
                 archive.write(path, path.relative_to(files).as_posix())
-    page(d, report, fields, work, project=source)
+    page(d, report, work, project=source)
     return report
 
 

@@ -677,6 +677,16 @@ HTML_TEMPLATE = """<!doctype html>
     padding: 4px 7px; border-radius: 5px;
     background: rgba(255,255,255,0.07); color: var(--c-muted);
   }
+  .upd-pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    font: 600 11px/1 var(--font-sans, sans-serif);
+    padding: 4px 8px; border-radius: 5px;
+    border: 1px solid rgba(217,119,87,0.45);
+    background: rgba(217,119,87,0.16); color: #f7b79c;
+    cursor: pointer; white-space: nowrap;
+  }
+  .upd-pill:hover { background: rgba(217,119,87,0.28); color: #fff; }
+  .upd-pill[hidden] { display: none; }
   /* Stage */
   .stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
   canvas#gl { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
@@ -1220,6 +1230,7 @@ HTML_TEMPLATE = """<!doctype html>
     </div>
     <div class="top-right">
       <span class="doc-title" id="doc-title"></span>
+      <button class="upd-pill" id="upd-pill" type="button" hidden></button>
       <span class="ver-pill" id="ver-pill"></span>
     </div>
   </header>
@@ -1335,6 +1346,10 @@ if (JAPANESE) {
   document.getElementById('np-input').setAttribute('aria-label', '修正メモ');
   document.getElementById('pin-clear').title = 'ピンを隠す（メモは残ります）';
   document.getElementById('pin-clear').setAttribute('aria-label', 'ピンを隠す');
+}
+if (!DATA.liveServer) {
+  document.getElementById('np-send').textContent = T('メモをコピー', 'Copy note');
+  document.getElementById('np-keys').textContent = T('Enter でコピー', 'Enter copies');
 }
 
 // Per visit and per project. Private windows and embedded pages may refuse the storage.
@@ -1774,7 +1789,15 @@ const refCoinPos = [minB[0] - 20, minB[1] + 14, 3.0];
 const refCoin = buildCoin(refCoinPos[0], refCoinPos[1]);
 
 // Detect 3D gadget touchscreen part (e.g., `tft_screen`) and build live textured display quad
-const screenPart = DATA.parts.find(p => /tft|screen|oled|lcd|display/i.test(p.id)) || null;
+// The plug that a display is wired to carries its name too (comp_J_TFT), and so does what holds the display.
+const NO_DISPLAY = /(^|_)J[_0-9]|^(port|cut)_|header|hdr|conn|socket|jst|fpc|bezel|frame|holder|bracket|mount|stand|case|cover|screw/i;
+const DISPLAY_MIN_MM = [10, 5]; // long and short side. The smallest common OLED module (0.49") has 14 × 8
+const isDisplay = p => {
+  if (!/tft|screen|oled|lcd|display/i.test(p.id) || NO_DISPLAY.test(p.id) || /header|connector|socket|pin.?hdr/i.test(p.label || '') || !p.bounds) return false;
+  const [long, short] = [0, 1].map(k => p.bounds[1][k] - p.bounds[0][k]).sort((a, b) => b - a);
+  return long >= DISPLAY_MIN_MM[0] && short >= DISPLAY_MIN_MM[1];
+};
+const screenPart = DATA.parts.find(isDisplay) || null;
 const screenQuad = (() => {
   if (!screenPart?.bounds) return null;
   const [[x0, y0, _z0], [x1, y1, z1]] = screenPart.bounds;
@@ -1815,12 +1838,13 @@ gl.bindVertexArray(null);
 // Stress GPU cache --------------------------------------------------------------------------
 const stressCache = new Map();
 let exaggerateBending = true;
+const bendScale = () => exaggerateBending ? 6.0 : 0.0;
 // Stress of the reddest color. It is below the peak, so that a single hot corner does not leave everything else blue.
 const colorTop = st => Math.max(st.p95 * 1.35, st.peak * 0.55, 0.01);
 function getStressGpu(st) {
   const key = st.id + ':' + (exaggerateBending ? '6' : '0');
   if (stressCache.has(key)) return stressCache.get(key);
-  const scale = exaggerateBending ? 6.0 : 0.0;
+  const scale = bendScale();
   const vmax = colorTop(st);
   const def = new Float32Array(st.v.length);
   for (let i=0;i<st.v.length;i++) def[i] = st.v[i] + st.d[i] * scale;
@@ -2428,14 +2452,14 @@ function shownBodies() {
   return bodies;
 }
 // Moves the model out from under the side panel, the bottom sheet and the bars. Zooms out only, never in.
-function frameAroundPanel() {
+function frameAroundPanel(only = null) {
   const area = freeArea(), { left, top, right, bottom } = area, cssW = canvas.clientWidth, cssH = canvas.clientHeight;
   framed = { cam: camKey(), area: JSON.stringify(area), width: cssW };
   const slides = activeTab === 'try' && DATA.parts.some(p => slideLen(p.motion) > 0);
-  if ((activeTab === 'try' && !slides) || right - left < 120 || bottom - top < 60) return;
+  if ((activeTab === 'try' && !slides && !only) || right - left < 120 || bottom - top < 60) return;
   // On a wide stage setView() composes the printer and the workbench beside the panel.
   if (activeTab === 'build' && cssW >= WIDE_STAGE) return;
-  const bodies = shownBodies();
+  const bodies = only || shownBodies();
   const box = () => {
     const vp = M4.mul(M4.persp(FOV, cssW / cssH, 0.5, Math.max(radius * 50, cam.dist * 4)), M4.lookAt(getEye(), cam.target, [0,0,1]));
     let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
@@ -2458,6 +2482,25 @@ function frameAroundPanel() {
     cam.target = V3.add(V3.add(cam.target, V3.scale(rt, dx * unit)), V3.scale(up, -dy * unit));
   }
   framed.cam = camKey();
+}
+// The box around bodies, each given as [vertices, matrix].
+function boundsOf(bodies) {
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (const [v, m] of bodies) for (let i = 0; i < v.length; i += 3) {
+    const at = matPt(m, [v[i], v[i+1], v[i+2]]);
+    for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], at[k]); hi[k] = Math.max(hi[k], at[k]); }
+  }
+  return [lo, hi];
+}
+const STAYED_MM = 2; // less than this is only the parts settling on the desk
+// In Try it the parts may have fallen or slid away. Looks at where they are now, not at where they started.
+function resetTryView() {
+  const bodies = DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).map(p => [p.v, partMatrix(p)]);
+  const [lo, hi] = boundsOf(bodies), [lo0, hi0] = boundsOf(bodies.map(([v]) => [v, M4.translate(0, 0, deskShift)]));
+  if (![...lo, ...hi].every(Number.isFinite) || [0,1,2].every(k => Math.abs(lo[k] - lo0[k]) < STAYED_MM && Math.abs(hi[k] - hi0[k]) < STAYED_MM)) return setView('iso');
+  const size = Math.max(radius, V3.len(V3.sub(hi, lo)) * 0.62); // as `radius` is made from the model
+  setView('iso', V3.scale(V3.add(lo, hi), 0.5), size * 2.55);
+  frameAroundPanel(bodies);
 }
 // Runs in every frame: after setView(), and when the panel or the stage changed its size.
 // A camera that somebody moved only follows when `asked`.
@@ -2519,7 +2562,27 @@ function partMatrix(p) {
   return m;
 }
 
+// A strength tab shows nothing but its own mesh, so nothing else can be meant. The ray meets the mesh as it is drawn,
+// bent, and the place is given on the part as it was designed.
+function pickStudy(st, { ro, rd, fwd }) {
+  const bend = bendScale(), at = (i, k) => st.v[i+k] + st.d[i+k] * bend;
+  let best = null;
+  for (let i=0;i<st.f.length;i+=3) {
+    const [a, b, c] = [0,1,2].map(j => { const n = st.f[i+j]*3; return [at(n,0), at(n,1), at(n,2)]; });
+    const t = rayTri(ro, rd, a, b, c);
+    if (t !== null && (!best || t < best.t)) best = { tri: i, t, a, b, c };
+  }
+  if (!best) return null;
+  const { tri, t, a, b, c } = best, hitWorld = V3.add(ro, V3.scale(rd, t));
+  const e1 = V3.sub(b, a), e2 = V3.sub(c, a), n = V3.cross(e1, e2), nn = V3.dot(n, n), w = V3.sub(hitWorld, a);
+  const v = V3.dot(V3.cross(w, e2), n) / nn, u = V3.dot(V3.cross(e1, w), n) / nn, share = [1 - v - u, v, u];
+  const hitCad = [0,1,2].map(k => share.reduce((sum, x, j) => sum + x * st.v[st.f[tri+j]*3+k], 0));
+  const part = DATA.parts.find(p => p.id === st.partId) || { id: st.partId, label: st.partLabel || st.partId };
+  return { part, tri, t, hitWorld, hitCad, depth: V3.dot(V3.sub(hitWorld, ro), fwd) };
+}
 function pickSurface(e, onlyMoving = false) {
+  const st = activeStudy();
+  if (st) return onlyMoving ? null : pickStudy(st, pointerRay(e));
   const { ro, rd, fwd } = pointerRay(e), clip = clipHeight();
   let best = null;
   for (const p of DATA.parts) {
@@ -2705,9 +2768,12 @@ function takeReplies(replies) {
 // Follows the model in every frame.
 function placePins(vp, st, cssW, cssH) {
   const els = document.getElementById('pins').children, pop = document.getElementById('pin-pop');
+  // On the print bed the parts lie somewhere else, so a pin would point at the printer. A strength tab shows one part only.
+  const onBed = activeTab === 'build' && buildMode === 'bed';
   pins.list.forEach((pin, i) => {
     const p = DATA.parts.find(q => q.id === pin.part), el = els[i];
-    const at = p && !partStyle(p) ? null : project2D(vp, p && !st ? matPt(partMatrix(p), pin.point) : pin.point, cssW, cssH);
+    const away = onBed || (st ? pin.part && pin.part !== st.partId : p && !partStyle(p));
+    const at = away ? null : project2D(vp, p && !st ? matPt(partMatrix(p), pin.point) : pin.point, cssW, cssH);
     el.style.display = at ? '' : 'none';
     if (!at) { if (pin.n === pins.open) showPin(null); return; }
     el.style.left = at[0] + 'px'; el.style.top = at[1] + 'px';
@@ -3067,6 +3133,13 @@ canvas.addEventListener('wheel', e => {
   cam.dist = Math.max(radius * 0.35, Math.min(Math.max(radius * 12, activeTab === 'build' ? bedSpan * 3 : 0), cam.dist * Math.exp(e.deltaY * 0.0012)));
 }, { passive: false });
 
+// Letters of every language stay. File systems allow 255 bytes for a name, and one character may take four.
+const STEM_CHARS = 60;
+function fileStem(title) {
+  const clean = (title || '').normalize('NFC').replace(/[^\\p{L}\\p{M}\\p{N}_-]+/gu, '-');
+  return [...clean].slice(0, STEM_CHARS).join('').replace(/^-+|-+$/g, '') || 't3-build';
+}
+
 // UI Builders -------------------------------------------------------------------------------
 // The headline is yield / peak stress. The filtered value is a reference and never makes the verdict better.
 function safetyStatus(st) {
@@ -3082,10 +3155,13 @@ function safetyHead(st) {
   const s = safetyStatus(st);
   return `<div class="sf-head"><span class="sf-num">Safety factor ${sfText(st.safetyFactor)}</span><span class="${s.cls}">${s.text}</span></div>`;
 }
+// Some stress is never 0%.
+const percent = x => x >= 10 ? `${Math.round(x)}%` : x >= 0.1 ? `${x.toFixed(1)}%` : x > 0 ? '< 0.1%' : '0%';
+const peakShare = st => st.peakPctStrength > 0 ? `${st.peakPctStrength}%` : percent(st.peak / Math.max(st.yieldMpa, 0.01) * 100);
 function mpaScaleHtml(st) {
-  const top = colorTop(st), share = Math.round(top / Math.max(st.yieldMpa, 0.01) * 100);
-  const note = top < st.yieldMpa ? `Red = ${share}% of yield, not failure` : 'Red is beyond the assumed yield';
-  return `<div class="mpa-scale" id="mpa-scale"><span>0</span><span class="mpa-bar" style="background:${JET_CSS}"></span><span>≥ ${top.toFixed(2)} MPa</span><small>${note}</small></div>`;
+  const top = colorTop(st), share = percent(top / Math.max(st.yieldMpa, 0.01) * 100);
+  const note = top < st.yieldMpa ? `Red = ${share} of yield, not failure` : 'Red is beyond the assumed yield';
+  return `<div class="mpa-scale" id="mpa-scale"><span>0</span><span class="mpa-bar" style="background:${JET_CSS}"></span><span>≥ ${top.toFixed(2)} MPa</span><small>${esc(note)}</small></div>`;
 }
 function marginBar(sf) {
   const pct = Math.max(4, Math.min(96, (1.0 / Math.max(sf, 0.2)) * 100));
@@ -3103,7 +3179,7 @@ function showTabTip(btn, st) {
       <div class="margin-labels"><span>Applied load (1×)</span><span>Yield capacity</span></div>
       ${marginBar(st.safetyFactor)}
     </div>
-    <div class="kv"><span>Peak von Mises (${st.peakPctStrength}%)</span><b>${st.peak} MPa</b></div>
+    <div class="kv"><span>Peak von Mises (${esc(peakShare(st))})</span><b>${st.peak} MPa</b></div>
     <div class="kv"><span>Filtered SF (reference)</span><b>${st.filteredSafetyFactor.toFixed(2)}×</b></div>
     <div class="kv"><span>Assumed yield (${esc(st.material)})</span><b>${st.yieldMpa} MPa</b></div>`;
   const box = tabTip.parentElement.getBoundingClientRect(), r = btn.getBoundingClientRect();
@@ -3161,7 +3237,7 @@ function renderPlusMenu() {
     ...(DATA.studies?.length ? [{ id: 'pm-study', title: `Inspect ${DATA.studies[0].label}`, desc: 'Review von Mises stress & weak points', fn: () => switchTab(DATA.studies[0].id) }] : []),
     { id: 'pm-try', title: hasMech ? 'Test mechanism in MuJoCo 4.2' : 'Drop & tilt test in MuJoCo 4.2', desc: 'Interactive 500 Hz physics on desk', fn: () => switchTab('try') },
     { id: 'pm-circuit', title: 'Simulate motor & power circuit', desc: 'Real ngspice 47 PWM & PCB power tree', fn: () => switchTab('circuit') },
-    { id: 'pm-firmware', title: 'Flash & test live C / Rust firmware (HIL)', desc: 'Interactive 3D touchscreen, buttons & ngspice check', fn: () => switchTab('firmware') },
+    { id: 'pm-firmware', title: 'Flash & test live C / Rust firmware (HIL)', desc: `Interactive ${screenPart ? '3D touchscreen' : 'screen'}, buttons & ngspice check`, fn: () => switchTab('firmware') },
     { id: 'pm-pcb', title: 'Generate JLCPCB PCB & Enclosure', desc: 'Code → Gerbers, LCSC BOM, CPL & KiCad', fn: () => switchTab('pcb') },
     { id: 'pm-sculta', title: 'Model with a Sculta script', desc: 'Script editor, 4-view render, blueprint & converter', fn: () => switchTab('sculta') },
     { id: 'pm-build', title: 'Prepare 3D print & assembly plan', desc: 'Print bed plates, cutting-mat steps & downloads', fn: () => switchTab('build') },
@@ -3331,6 +3407,7 @@ function renderMobStepStrip() {
 function switchTab(id) {
   if ((activeTab === 'try' || activeTab === 'circuit') && id !== 'try' && id !== 'circuit') stopPhysics();
   activeTab = id;
+  stopFirmwareTicks();
   resetHand();
   tools.say = null;
   bedRun.play = false; bedRun.t = 1;
@@ -3357,7 +3434,7 @@ function switchTab(id) {
       if (mj.want) startPhysics(true); else stopPhysics();
     });
     renderEngineToggle();
-    document.getElementById('btn-try-resetview').addEventListener('click', () => setView('iso'));
+    document.getElementById('btn-try-resetview').addEventListener('click', resetTryView);
     document.getElementById('btn-try-hand').addEventListener('click', e => {
       handOn = !handOn;
       e.currentTarget.classList.toggle('active', handOn);
@@ -3457,12 +3534,12 @@ function renderDrawer() {
           ${st.straddlesTarget ? `<div class="sf-note">Only the filtered value (${st.filteredSafetyFactor.toFixed(2)}×) reaches ${target}×. The peak does not. Inspect the peak corner before printing.</div>` : ''}
         </div>
         <div class="sf-grid">
-          <div class="sf-metric"><span>Peak von Mises</span><b>${st.peak} MPa</b><small>${st.peakPctStrength}% of yield · SF ${st.safetyFactor.toFixed(2)}×</small></div>
+          <div class="sf-metric"><span>Peak von Mises</span><b>${st.peak} MPa</b><small>${esc(peakShare(st))} of yield · SF ${st.safetyFactor.toFixed(2)}×</small></div>
           <div class="sf-metric"><span>Filtered (reference)</span><b>${st.filteredStress} MPa</b><small>p95 or 72% of peak · SF ${st.filteredSafetyFactor.toFixed(2)}×</small></div>
         </div>
         <div class="margin-wrap">
           <div class="margin-labels"><span>Peak at this load</span><span>Estimated yield</span></div>
-          <div class="margin-vals"><span>${st.peakPctStrength}%</span><span>${st.yieldMpa} MPa</span></div>
+          <div class="margin-vals"><span>${esc(peakShare(st))}</span><span>${st.yieldMpa} MPa</span></div>
           ${marginBar(st.safetyFactor)}
         </div>
         <button class="action-btn" id="btn-find-weak">Find weak point</button>
@@ -3487,7 +3564,7 @@ function renderDrawer() {
     wireSheetHandle(el);
     document.getElementById('btn-find-weak').addEventListener('click', () => {
       flyTo(st.peakPt, radius * 1.15 * Math.max(1, Math.min(1.8, canvas.clientHeight / Math.max(1, canvas.clientWidth))));
-      showToast(`Peak ${st.peak} MPa (${st.peakPctStrength}% of ${st.yieldMpa} MPa yield · SF ${st.safetyFactor.toFixed(2)}×)`);
+      showToast(`Peak ${st.peak} MPa (${peakShare(st)} of ${st.yieldMpa} MPa yield · SF ${st.safetyFactor.toFixed(2)}×)`);
     });
     document.getElementById('sw-bend').addEventListener('click', e => {
       exaggerateBending = !exaggerateBending;
@@ -3601,7 +3678,7 @@ function renderDrawer() {
         const blob = new Blob([bytes], { type: 'application/zip' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
-        const safe = (DATA.title || 't3-build').replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 't3-build';
+        const safe = fileStem(DATA.title);
         a.href = url; a.download = `${safe}-${DATA.version || 'kit'}.zip`;
         document.body.appendChild(a); a.click(); a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 4000);
@@ -4368,6 +4445,18 @@ function showStatus(status) {
     if (text.textContent !== line) { text.textContent = line; banner.title = line; }
   }
   if (!status) return;
+  const updPill = document.getElementById('upd-pill');
+  if (updPill) {
+    const upd = status.update;
+    const avail = Boolean(upd?.available && upd?.latest);
+    updPill.hidden = !avail;
+    if (avail) {
+      const cmd = upd.command || 't3build update skill';
+      updPill.textContent = `↑ v${upd.latest}`;
+      updPill.title = T(`新バージョン v${upd.latest} があります（クリックで更新コマンドをコピー: ${cmd}）`, `T3 Build v${upd.latest} available — click to copy: ${cmd}`);
+      updPill.dataset.cmd = cmd;
+    }
+  }
   // Never reload by itself: someone may be measuring or writing a note.
   const reload = document.getElementById('btn-reload'), newer = Boolean(status.version) && status.version !== DATA.version;
   reload.hidden = !newer;
@@ -4393,6 +4482,11 @@ async function pollStatus() {
 }
 if (DATA.liveServer) {
   document.getElementById('btn-reload').addEventListener('click', () => reopen(null));
+  document.getElementById('upd-pill')?.addEventListener('click', e => {
+    const cmd = e.currentTarget.dataset.cmd || 't3build update skill';
+    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(cmd).catch(() => {});
+    showToast(T(`コピーしました: ${cmd}（ターミナルで実行）`, `Copied: ${cmd} — run in terminal to update`));
+  });
   document.addEventListener('visibilitychange', pollStatus);
   pollStatus();
 }

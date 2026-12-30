@@ -159,6 +159,18 @@ class Status:
         self.lock = threading.Lock()
         self.stamp = None
         self.log = {}
+        self._update: dict | None = None
+        threading.Thread(target=self._probe_update, daemon=True).start()
+
+    def _probe_update(self):
+        try:
+            from .doctor import check_update
+
+            info = check_update()
+            if info.get("available"):
+                self._update = info
+        except Exception:
+            pass
 
     def _read_log(self) -> dict:
         try:
@@ -222,13 +234,16 @@ class Status:
     def read(self) -> dict:
         log = self._read_log()
         waiting = read_json(self.live.root / "listening.json") or {}
-        return {
+        out = {
             "agent": self._agent(log),
             "listening": waiting.get("until", 0) > time.time() and running(waiting.get("pid")),
             "version": self.version(),
             "unreadNotes": log["unread"],
             "replies": log.get("replies") or [],
         }
+        if self._update and self._update.get("available"):
+            out["update"] = self._update
+        return out
 
 
 def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, tools: Tools):

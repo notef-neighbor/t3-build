@@ -17,9 +17,9 @@ versions/v001/     every published version with index.html, kit.zip and files/
 ## Continue a project
 
 ```sh
-open3dbuilds open builds/desk-hook
-open3dbuilds status builds/desk-hook
-open3dbuilds history builds/desk-hook
+t3build open builds/desk-hook
+t3build status builds/desk-hook
+t3build history builds/desk-hook
 ```
 
 Read `design.py`, `settings.json` and the last `report.json` before you change anything. Change the parameter or the lines concerned and keep the rest, the IDs and the values the person set. Never delete old versions to hide a failure. Do not run a `design.py` from a stranger before you have read it. It is a program.
@@ -31,25 +31,25 @@ Read `design.py`, `settings.json` and the last `report.json` before you change a
 ## Go back
 
 ```sh
-open3dbuilds restore builds/desk-hook v001
-open3dbuilds restore builds/desk-hook v001 --to builds/desk-hook-old
+t3build restore builds/desk-hook v001
+t3build restore builds/desk-hook v001 --to builds/desk-hook-old
 ```
 
 The first form publishes the old settings as a new version. It works while `design.py` is still the same. The second copies the old source and settings into a new folder and always works.
 
-## The studio
+## T3 Build Studio
 
-The person opens it from the canvas after the first `build`, or as the file `index.html`. They can measure, cut sections, play motions, arrange plates for other printers, change parameters, draw simple cuts and additions, and write notes.
+Each build saves the dark T3 Build Studio in the new version folder, for example `versions/v001/index.html`. The project’s `index.html` is a copy of the latest version.
 
-- Opened from the canvas, "Apply and rebuild" publishes a new version, and notes reach you like those from the canvas.
-- Opened as a file, it cannot change the project. The person exports `changes-v001.json` and gives it to you.
+**Offline.** Open the HTML file in a WebGL 2 browser. Inspect parts in `Editor`, try motion in `Try it`, and open `Build it` to save **Complete Kit (ZIP)** directly from the page. The kit includes the print plates, CAD files, parts list, instructions and source. To continue from a kit, extract it and keep `report.json` beside the `source/` folder.
+
+**Pin-to-Edit.** Choose `Change`, click the part at the spot you want changed, and type a request. Offline, copy the note with its part label and coordinates in mm and paste it into the chat. The file cannot send notes or write to the project.
+
+**Live.** From the project’s parent directory, run the following commands to start Studio and read feedback.
 
 ```sh
-open3dbuilds build builds/desk-hook --changes changes-v001.json
+t3build studio desk-hook --no-browser
+t3build notes desk-hook --all
 ```
 
-This applies `changes` (parameters, colors, printer, sketches) if the project is still at the version named in `base`. If it moved on, compare the two and make the changes by hand. `comments` in the file are requests in words, with part, position in mm and text. Read them and change the code. The command does not do that.
-
-Sketches are extra bodies that are added or cut after `design.py` ran: XY outlines go along +Z, XZ along −Y, YZ along +X. They keep their position when parameters change, so check them, or better move them into the code and remove them from `settings.json`.
-
-Someone who only has the `kit.zip` can continue from its `source/` folder. Keep `report.json` next to it.
+Open the returned URL for individual downloads, live tools and direct note delivery. A note sent with `Change` appears in the project. Read it, edit `design.py`, check the change with `t3build step desk-hook`, and reply using the note ID. Run `t3build build desk-hook` to publish a new version. Stop Studio with `t3build studio desk-hook --stop`.

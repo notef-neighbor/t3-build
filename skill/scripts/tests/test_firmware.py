@@ -60,6 +60,11 @@ class FirmwareTest(unittest.TestCase):
         self.project.mkdir()
         self.addCleanup(firmware.close, self.project)
 
+    def assert_portable(self, text):
+        for path in ("/Users/", str(self.project), str(firmware.ASSETS), str(self.tmp.name)):
+            self.assertNotIn(path, text)
+        self.assertNotRegex(text, r"\.o\b")
+
     def step(self, **kwargs):
         state = firmware.step(self.project, **kwargs)
         self.assertTrue(state["ok"], state)
@@ -99,6 +104,8 @@ class StarterTest(FirmwareTest):
         self.assertTrue(any("ready" in line for line in state["serial"]))
         status = firmware.status(self.project)
         self.assertTrue(status["available"] and status["compiled"])
+        self.assertEqual(status["source"], "inputs/firmware.c")
+        self.assert_portable(status["source"])
         self.assertEqual(status["lastState"]["bootCount"], 1)
 
     def test_sliders_follow_the_finger(self):
@@ -220,6 +227,30 @@ class CodeTest(FirmwareTest):
         self.assertRegex(result["diagnostics"], r"firmware\.c:2:\d+: error: expected expression")
         self.assertFalse(firmware.status(self.project)["compiled"])
         self.assertEqual(self.step()["bootCount"], 1)  # the last good program is still on the chip
+
+    def test_portable_status_before_flash(self):
+        self.assertEqual(firmware.status()["source"], "starter_gadget.c")
+        status = firmware.status(self.project)
+        self.assertEqual(status["source"], "starter")
+        for compiler in status["compilers"].values():
+            if compiler:
+                self.assertEqual(Path(compiler).name, compiler)
+
+    def test_c_diagnostics_hide_hal_and_temporary_paths(self):
+        linker = "/usr/bin/ld: /tmp/ccABC123.o: undefined reference to 'loop'"
+        self.assertEqual(firmware._diagnostic(linker, self.project),
+                         "ld: object file: undefined reference to 'loop'")
+        bad = firmware.flash(self.project, code="void setup(int x) {}")
+        self.assertFalse(bad["ok"])
+        self.assertIn("t3_hal.h:", bad["diagnostics"])
+        self.assert_portable(bad["diagnostics"])
+        for callback in ("setup", "loop"):
+            with self.subTest(callback=callback):
+                missing = firmware.flash(self.project, code=f"void {callback}(void) {{}}")
+                self.assertFalse(missing["ok"])
+                self.assert_portable(missing["diagnostics"])
+                self.assertIn("void setup(void)", missing["diagnostics"])
+                self.assertIn("void loop(void)", missing["diagnostics"])
 
     def test_warnings_are_reported(self):
         result = self.flash("void setup(void) { int unused; }\nvoid loop(void) {}\n")
@@ -381,11 +412,24 @@ class RustFirmwareTest(FirmwareTest):
         self.assertEqual(built["language"], "rust")
         self.assertEqual(built["state"]["gpio"]["led"], [0, 255, 0])
         self.assertIn("rust-ok", built["state"]["serial"])
+        source = firmware.status(self.project)["source"]
+        self.assertEqual(source, "inputs/firmware.rs")
+        self.assert_portable(source)
 
         bad = firmware.flash(self.project, code="fn main() { let x: i32 = \"nope\"; }\n", language="rust")
         self.assertFalse(bad["ok"])
         self.assertEqual(bad["error"], "Compile failed")
         self.assertIn("firmware.rs:1:", bad["diagnostics"])
+        self.assert_portable(bad["diagnostics"])
+
+    @unittest.skipUnless(firmware.find_rust_compiler(), "rustc is not installed")
+    def test_rust_panic_keeps_location_without_project_path(self):
+        bad = firmware.flash(self.project, code='fn main() { panic!("example panic"); }', language="rust")
+        self.assertFalse(bad["ok"])
+        for key in ("error", "diagnostics"):
+            self.assertIn("firmware.rs:1:", bad[key])
+            self.assertIn("example panic", bad[key])
+            self.assert_portable(bad[key])
 
     @unittest.skipUnless(firmware.find_rust_compiler(), "rustc is not installed")
     def test_rust_diagnostics_distinguish_user_source_and_generated_entry(self):

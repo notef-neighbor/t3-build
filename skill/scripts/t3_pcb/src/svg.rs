@@ -22,11 +22,11 @@ fn layout(b: &Board) -> String {
         h
     );
     for (back, color) in [(true, "#459afe"), (false, "#ff625b")] {
-        writeln!(s, r#"<g stroke="{color}" stroke-width="{WIDTH}">"#).unwrap();
-        for (a, z, _) in b.segments().filter(|(a, _, _)| a.back == back) {
+        writeln!(s, r#"<g stroke="{color}">"#).unwrap();
+        for (a, z, _, width) in b.segments().filter(|(a, _, _, _)| a.back == back) {
             writeln!(
                 s,
-                r#"<path d="M{} {} L{} {}"/>"#,
+                r#"<path stroke-width="{width:?}" d="M{:.6} {:.6} L{:.6} {:.6}"/>"#,
                 a.at.0, a.at.1, z.at.0, z.at.1
             )
             .unwrap()
@@ -38,14 +38,23 @@ fn layout(b: &Board) -> String {
         let (w, h) = p.size;
         writeln!(
             s,
-            r#"<g transform="translate({x:.5} {y:.5}) rotate({})"><title>{} {}</title>"#,
+            r#"<g transform="translate({x:.6} {y:.6}) rotate({})"><title>{} {}</title>"#,
             p.angle,
             p.id,
             escape(&b.nets[p.net])
         )
         .unwrap();
+        if !p.circle() {
+            writeln!(
+                s,
+                r#"<rect x="{}" y="{}" width="{w}" height="{h}" fill="url(#au)"/>"#,
+                -w / 2.,
+                -h / 2.
+            )
+            .unwrap();
+        }
         if p.drill > 0. {
-            if !p.hole() {
+            if !p.hole() && p.circle() {
                 writeln!(s, r#"<circle r="{}" fill="url(#au)"/>"#, w / 2.).unwrap()
             }
             writeln!(
@@ -54,16 +63,27 @@ fn layout(b: &Board) -> String {
                 p.drill / 2.
             )
             .unwrap();
-        } else {
+        }
+        s.push_str("</g>\n")
+    }
+    for c in &b.parts {
+        if let Some((w, h)) = c.body {
+            let (px, py) = c.pin_one(b);
             writeln!(
                 s,
-                r#"<rect x="{}" y="{}" width="{w}" height="{h}" rx=".06" fill="url(#au)"/>"#,
+                r##"<g transform="translate({} {}) rotate({})"><title>{} {}</title>
+<rect x="{}" y="{}" width="{w}" height="{h}" fill="none" stroke="#f0fff7" stroke-width=".09"/>
+<circle class="pin-1" cx="{px}" cy="{py}" r=".14" fill="#ffffff"/></g>"##,
+                c.at.0,
+                c.at.1,
+                c.rot,
+                c.name,
+                escape(&c.value),
                 -w / 2.,
                 -h / 2.
             )
             .unwrap();
         }
-        s.push_str("</g>\n")
     }
     for ((x, y), _) in &b.vias {
         writeln!(s,r##"<circle cx="{x}" cy="{y}" r="{}" fill="#020b10" stroke="#ffe6a3" stroke-width="{}"/>"##,(VIA+DRILL)/4.,(VIA-DRILL)/2.).unwrap()

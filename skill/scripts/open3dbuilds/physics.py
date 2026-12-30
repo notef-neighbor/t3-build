@@ -636,7 +636,14 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
             # Include the applied input at t=0, even for a 2 ms flick shorter
             # than the interval between two replay frames.
             if input_kind == "flick":
-                torque = driver["impulse"] / dt
+                # Push toward the farther stop, even when opening decreases the joint coordinate.
+                direction = 1
+                if driver["limited"]:
+                    lo, hi = model.joint(driver["name"]).range
+                    q0 = data.qpos[driver["qadr"]]
+                    if q0 - lo > hi - q0:
+                        direction = -1
+                torque = direction * abs(driver["impulse"]) / dt
             elif input_kind == "rpm":
                 torque = _drive_force(sim, rpm)
             else:

@@ -122,13 +122,24 @@ def _rs_str(path: Path) -> str:
     return str(path).replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _diagnostic(text, project):
+    """Keep file names and line numbers without exposing local build paths."""
+    for base in (project / "inputs", ASSETS, project):
+        text = text.replace(str(base) + os.sep, "")
+    # Some linkers start a diagnostic with the absolute path to the executable.
+    text = re.sub(r"(?m)^/(?:[^/:\n]+/)+([^/:\n]+):", r"\1:", text)
+    # Apple ld prints bare firmware-<hash>.o names, GNU ld may print full temp paths.
+    return re.sub(r"(?<![\w.-])(?:[^\s'\"\x60:()]+[/\\])?[\w.-]+\.o\b", "object file", text).strip()
+
+
 def _compile(project, code, compiler, language: str = "c"):
     """Returns {"ok", "warnings"} or {"ok": False, "error", "diagnostics"}. Keeps the old binary on errors."""
     source, binary, stamp = _paths(project, language)
     key = _key(code, compiler, language)
     old = _stamp(project)
     if binary.is_file() and old.get("key") == key:
-        return {"ok": True, "warnings": old.get("warnings", ""), "cached": True, "language": language, "compiler": compiler}
+        return {"ok": True, "warnings": _diagnostic(old.get("warnings", ""), project),
+                "cached": True, "language": language, "compiler": compiler}
     _plain(binary, project)
     binary.parent.mkdir(parents=True, exist_ok=True)
     temp = binary.with_name(f"fw_bin.{os.getpid()}.{threading.get_ident()}")
@@ -146,24 +157,21 @@ def _compile(project, code, compiler, language: str = "c"):
             compiler, "--crate-name", "t3_firmware", "-C", "opt-level=2", "--edition=2021",
             "--color=never", str(wrapper), "-o", str(temp),
         ]
-        label = "firmware.rs"
     else:
         lang_flags = ["-x", "c++", "-std=gnu++17"] if CPLUSPLUS.search(code) else ["-x", "c", "-std=gnu11"]
         command = [
             compiler, "-O2", "-Wall", "-fdiagnostics-color=never", "-DT3_HAL_MAIN",
             "-I", str(ASSETS), "-include", str(HAL), *lang_flags, str(source), "-o", str(temp), "-lm",
         ]  # fmt: skip
-        label = "firmware.c"
     started = time.perf_counter()
     try:
         run = subprocess.run(
             command, capture_output=True, text=True, errors="replace", timeout=COMPILE_TIMEOUT_S, check=False
         )
-        said = run.stderr.replace(str(source), label).strip()
+        said = run.stderr
         if wrapper:
             # include! already gives user spans their exact firmware.rs line numbers.
             # rustc also points at generated glue for missing or mistyped callbacks.
-            said = said.replace(str(HAL_RS), HAL_RS.name)
             if str(wrapper) in said:
                 said = re.sub(re.escape(str(wrapper)) + r"(?::\d+:\d+)?", "generated Rust wrapper", said)
                 # Keep the generated snippet aligned with rustc's carets, without a spurious line number.
@@ -171,14 +179,19 @@ def _compile(project, code, compiler, language: str = "c"):
                               lambda m: " " * len(m[0]), said)
                 if auto_main:
                     said += "\nDefine fn setup(hal: &mut Hal) and fn loop_tick(hal: &mut Hal), or supply fn main()."
+        said = _diagnostic(said, project)
         if run.returncode:
+            if language == "c" and re.search(r"undefined (?:symbols?|reference)", said, re.I):
+                if re.search(r"\b_?(?:setup|loop)\b", said):
+                    said += "\nDefine both void setup(void) {} and void loop(void) {} in firmware.c."
             return {"ok": False, "error": "Compile failed", "diagnostics": said or "The compiler gave no reason", "language": language}
         # A new file instead of new content: macOS kills programs whose signed file changes under them.
         os.replace(temp, binary)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "Compile failed", "diagnostics": "The compiler took too long", "language": language}
     except OSError as exc:
-        return {"ok": False, "error": "Compile failed", "diagnostics": f"{compiler}: {exc}", "language": language}
+        message = _diagnostic(f"{Path(compiler).name}: {exc.strerror or exc}", project)
+        return {"ok": False, "error": "Compile failed", "diagnostics": message, "language": language}
     finally:
         temp.unlink(missing_ok=True)
         if wrapper:
@@ -270,7 +283,7 @@ class _Runner:
         said = ""
         if self.log:
             self.log.seek(0)
-            said = self.log.read()[-600:].decode("utf-8", "replace").strip()
+            said = _diagnostic(self.log.read().decode("utf-8", "replace"), self.project)[-600:]
         self.stop()
         return FirmwareError(what + (f": {said}" if said else ""))
 
@@ -353,24 +366,28 @@ def status(project: Path | None = None) -> dict:
     """`compiled`: the current code is the flashed one. `flashed`: some program is there to step."""
     cc = find_compiler()
     rc = find_rust_compiler()
+    # Studio embeds this response in the portable index.html, including compiler labels.
+    compilers = {"c": Path(cc).name if cc else None, "rust": Path(rc).name if rc else None}
     starter_c = _read(STARTER) or ""
     starter_rs = _read(STARTER_RS) or ""
     result = {
         "ok": True,
         "available": bool(cc or rc),
-        "compiler": cc or rc,
+        "compiler": compilers["c"] or compilers["rust"],
         "language": "c" if cc else ("rust" if rc else "c"),
-        "compilers": {"c": cc, "rust": rc},
+        "compilers": compilers,
         "languages": {"c": bool(cc), "rust": bool(rc)},
         "starters": {"c": starter_c, "rust": starter_rs},
         "codes": {"c": starter_c, "rust": starter_rs},
         "code": starter_c,
-        "source": "starter",
+        "source": STARTER.name,
         "compiled": False,
         "flashed": False,
         "lastState": None,
     }
     if project is None:
+        if rc and not cc:
+            result.update(code=starter_rs, source=STARTER_RS.name)
         return result
     project = Path(project).resolve()
     src_c, binary, _ = _paths(project, "c")
@@ -389,11 +406,12 @@ def status(project: Path | None = None) -> dict:
     active_src = src_rs if lang == "rust" else src_c
     active_code = code_rs if lang == "rust" else code_c
     active_cc = rc if lang == "rust" else cc
-    result["compiler"] = active_cc
+    result["compiler"] = compilers[lang]
     if active_code is not None:
-        result.update(code=active_code, source=str(active_src))
+        result.update(code=active_code, source=active_src.relative_to(project).as_posix())
     else:
-        result["code"] = starter_rs if lang == "rust" else starter_c
+        # No project file yet. Studio uses this sentinel to keep the Firmware tab optional.
+        result.update(code=starter_rs if lang == "rust" else starter_c, source="starter")
     result["flashed"] = binary.is_file()
     if active_code is not None and active_cc and result["flashed"]:
         result["compiled"] = stamp.get("key") == _key(active_code, active_cc, lang)

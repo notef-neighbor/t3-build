@@ -57,6 +57,26 @@ class Physics(unittest.TestCase):
             load.assert_not_called()
         self.assertEqual(self.path.read_bytes(), b'{"original":true}')
 
+    def test_flick_opens_equivalent_hinges_in_both_axis_conventions(self):
+        def flick(axis, degrees):
+            design = BENCH.replace("360, seconds=1, loop=True", "110, seconds=1, loop=False")
+            design = design.replace("axis=(1, 0, 0)", f"axis={axis}").replace("degrees=360", f"degrees={degrees}")
+            (self.root / "design.py").write_text(design, encoding="utf-8")
+            result = self.simulate(flick=True)
+            frames = json.loads(self.path.read_text())["frames"]
+            rotations = [frame["poses"]["pin"]["quat"] for frame in frames]
+            self.assertGreater(max(abs(q[1]) for q in rotations), .01)
+            self.assertGreater(result["mechanism"]["peakRpm"], 0)
+            return rotations, result["mechanism"]["peakRpm"]
+
+        negative, rpm = flick((1, 0, 0), -110)
+        positive, flipped_rpm = flick((-1, 0, 0), 110)
+        self.assertAlmostEqual(rpm, flipped_rpm)
+        self.assertEqual(len(negative), len(positive))
+        for a, b in zip(negative, positive):
+            # q and -q encode the same orientation.
+            self.assertAlmostEqual(abs(sum(x * y for x, y in zip(a, b))), 1.)
+
     def test_unknown_target(self):
         with self.assertRaisesRegex(ValueError, "Unknown part: missing"):
             physics.simulate(self.root, mode="push", target_part="missing")

@@ -2,7 +2,8 @@
 """T3 Build: design printable parts with an agent while a canvas shows every step.
 
 Start with `open`, describe the parts with `plan`, then edit design.py and call `step` after each
-change. The project folder comes right after the command, for easyeda and sculta after their subcommand.
+change. The project folder follows the command. For easyeda, sculta, circuit, pcb and firmware,
+put it after the subcommand.
 Python 3.9+, no packages needed here.
 CAD work runs in its own environment, which uv installs on first use.
 """
@@ -482,7 +483,7 @@ def parse(argv):
     c.add_argument("--all", action="store_true", help="Get reference parts completely into the picture")
 
     command("status", "Canvas address, last run and unread notes")
-    command("close", "Close the canvas (and any live physics server). The project stays")
+    command("close", "Close the canvas, studio and live physics servers. The project stays")
     c = command("live-physics", "Start an interactive real-time MuJoCo 4.2 physics server (turn, grab, drop, tilt)")
     c.add_argument("--port", type=int, default=0)
     c.add_argument("--assembled", action="store_true", help="Keep dynamic parts rigidly bonded")
@@ -495,7 +496,7 @@ def parse(argv):
     c.add_argument("--free-base", action="store_true", help="Let the base of the mechanism move too")
     c.add_argument("--no-browser", action="store_true")
     c.add_argument("--stop", action="store_true", help="Stop the running live physics server")
-    c = command("studio", "Open the full-viewport T3 Build Studio (Editor/Try it/FEA/Build it/PCB/Circuit/Firmware)")
+    c = command("studio", "Open the full-viewport T3 Build Studio (Editor/Try it/FEA/Build it/PCB/Circuit/Firmware/Sculta)")
     c.add_argument("--port", type=int, default=0)
     c.add_argument("--no-browser", action="store_true")
     c.add_argument("--stop", action="store_true", help="Stop the running studio server")
@@ -511,9 +512,13 @@ def parse(argv):
     )
     c.add_argument("project", type=Path, nargs="?", help="Show the progress on this canvas")
     c.add_argument("--studies", action="store_true", help="Include the packages for strength studies")
-    commands.add_parser("doctor", help="Check T3 Build and all companion engines (CadQuery, FEA, MuJoCo, ngspice, Sculta)")
-    c = commands.add_parser("update", help="Install or update companion engines (mujoco, ngspice, easyeda, pcb)")
-    c.add_argument("components", nargs="*", choices=("mujoco", "ngspice", "easyeda", "pcb"), help="Optional subset to update")
+    checks = "Check T3 Build, CadQuery, FEA, MuJoCo, ngspice, Sculta, EasyEDA, t3-pcb and firmware compilers"
+    commands.add_parser("doctor", help=checks, description=checks)
+    components = ("skill", "mujoco", "ngspice", "easyeda", "pcb")
+    update = commands.add_parser("update", help="Update T3 Build skill or companion engines (skill, mujoco, ngspice, easyeda, pcb)")
+    # Older argparse versions validate the empty list itself against choices for nargs="*".
+    update.add_argument("components", nargs="*", metavar="{" + ",".join(components) + "}",
+                        help="Update only these engines (default: all)")
     c = commands.add_parser("serve")  # internal, started by open
     c.add_argument("project", type=Path)
     c.add_argument("--port", type=int, default=0)
@@ -539,7 +544,12 @@ def parse(argv):
         commands.add_parser(name, help=text, add_help=False)
     if argv and (argv[0] in DIRECT or argv[0] in ("sculta", "circuit", "pcb", "firmware")):
         return argparse.Namespace(command=argv[0], rest=argv[1:])
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.command == "update":
+        for component in args.components:
+            if component not in components:
+                update.error(f"invalid component {component!r} (choose from {', '.join(components)})")
+    return args
 
 
 def folder(rest, at):
@@ -656,6 +666,11 @@ def main(argv):
         from open3dbuilds.doctor import doctor
 
         res = doctor()
+        upd = res.get("update") or {}
+        if upd.get("available"):
+            sys.stderr.write(
+                f"[T3 Build] Update available: v{upd.get('current')} -> v{upd.get('latest')} — run: {upd.get('command', 't3build update skill')}\n"
+            )
         show(res)
         return 0 if res.get("ok") else 1
     if args.command == "update":
@@ -688,6 +703,17 @@ def main(argv):
         show(close_live_physics(live) if args.stop else open_live_physics(args, live))
         return 0
     if args.command == "studio":
+        if not args.stop:
+            try:
+                from open3dbuilds.doctor import check_update
+
+                upd = check_update()
+                if upd.get("available"):
+                    sys.stderr.write(
+                        f"[T3 Build] Update available: v{upd.get('current')} -> v{upd.get('latest')} — run: {upd.get('command', 't3build update skill')}\n"
+                    )
+            except Exception:
+                pass
         show(close_studio(live) if args.stop else open_studio(args, live))
         return 0
     if args.command in ("plan", "step", "say", "doing") and not live.active:

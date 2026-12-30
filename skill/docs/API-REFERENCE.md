@@ -6,7 +6,14 @@ Everything runs on this computer. No command needs an account or key. `design.py
 
 ## CLI and MCP tools
 
-CLI: `open3dbuilds COMMAND PROJECT [options]`. MCP: `open3dbuilds_COMMAND` with `-` written as `_`, `project` required unless noted.
+CLI: `t3build COMMAND PROJECT [options]`. MCP: `open3dbuilds_COMMAND` with `-` written as `_`, `project` required unless noted.
+
+### Installation and checks
+
+| Command | Purpose | MCP |
+| --- | --- | --- |
+| `doctor` | Report core and optional engine availability, versions and installation hints | CLI only |
+| `update [COMPONENT ...]` | Install or update any subset of `mujoco`, `ngspice`, `easyeda`, `pcb`. Omit the list to update all four. | CLI only |
 
 ### Design
 
@@ -16,8 +23,8 @@ CLI: `open3dbuilds COMMAND PROJECT [options]`. MCP: `open3dbuilds_COMMAND` with 
 | `plan` | `--title` `--summary` `--size X Y Z` `--part ID=LABEL` | yes, `parts` |
 | `step` | `--say` `--next` `--set KEY=NUMBER` | yes |
 | `try` | `--limits` `--set KEY=NUMBER` | yes |
-| `look` | `--view` `--part` `--plates` `--all` | yes, without `all` |
-| `notes`, `reply NOTE TEXT` | `notes`: `--wait SECONDS` `--all` | yes, without `wait` |
+| `look` | `--view` `--part` `--plates` `--all` | yes, `all` fits reference parts in the frame |
+| `notes`, `reply NOTE TEXT` | `notes`: `--wait SECONDS` `--all` | yes, `wait` in seconds and `all` for notes |
 | `status`, `close` | | yes |
 | `init` | `--example NAME` or `--from-file FILE` | no |
 | `say TEXT`, `doing TEXT`, `replay`, `setup` | | no |
@@ -27,7 +34,7 @@ CLI: `open3dbuilds COMMAND PROJECT [options]`. MCP: `open3dbuilds_COMMAND` with 
 | Command | Options | MCP |
 | --- | --- | --- |
 | `build` | `--printer ID` `--set KEY=NUMBER` and more, see `build --help` | yes, `printer`, `set` |
-| `verify` | `--version` | yes, latest version |
+| `verify` | `--version` | yes, `version` defaults to the latest |
 | `preview-html` | `-o FILE` | yes, `output` |
 | `history`, `restore`, `inspect`, `printers`, `check-printers`, `import-printers`, `slice-check`, `selftest` | `COMMAND --help` | no |
 
@@ -44,7 +51,7 @@ CLI: `open3dbuilds COMMAND PROJECT [options]`. MCP: `open3dbuilds_COMMAND` with 
 - `live-physics` answers `{"ok","engine","mode","url","port","pid","project","browser"}`. If a server already runs in another mode than the one asked for, it is replaced and the port changes.
 
 ```sh
-open3dbuilds physics builds/gears --mode mechanism --rpm 60 --duration 2
+t3build physics builds/gears --mode mechanism --rpm 60 --duration 2
 ```
 
 ### EasyEDA (§2.4)
@@ -63,6 +70,29 @@ open3dbuilds physics builds/gears --mode mechanism --rpm 60 --duration 2
 {"ok": true, "spec": "/abs/pcb_spec.json", "board": {"size": [48.0, 50.0], "thickness": 1.2},
  "counts": {"holes": 4, "components": 53, "connectors": 4}, "warnings": [], "design": "/abs/design.py"}
 ```
+
+### PCB generation and circuit simulation
+
+| Command | Options | MCP tool |
+| --- | --- | --- |
+| `pcb status [PROJECT]` | List board templates and check the native router | `open3dbuilds_pcb_status` |
+| `pcb generate PROJECT` | `--template pwm_motor_controller\|sensor_breakout\|smart_pocket_gadget` or `--spec-file JSON`, `--no-enclosure` `--no-simulate` `--force` | `open3dbuilds_pcb_generate` |
+| `circuit status [PROJECT]` | Check ngspice and the latest simulation | `open3dbuilds_circuit_status` |
+| `circuit simulate PROJECT` | `--preset n20_6v\|dc130_5v\|ga370_12v` `--supply-v` `--pwm-duty` `--pwm-freq` `--load-torque` `--current-limit` `--duration-ms` `--no-diode` | `open3dbuilds_circuit_simulate` |
+| `circuit from-pcb PROJECT` | `--supply-v` `--load-duty` | `open3dbuilds_circuit_from_pcb` |
+| `circuit netlist PROJECT` | `--file FILE` (required), repeatable `--probe NAME` | CLI only |
+
+Use underscores in MCP option names, for example `spec_file` and `supply_v`. The CLI also accepts `--board-file` for the JSON spec. Generation writes `pcb_mfg/`. Use `--force` only to replace an existing enclosure design. Run `circuit from-pcb` after generating or importing a board in the same project.
+
+### Virtual firmware
+
+| Command | Options | MCP tool |
+| --- | --- | --- |
+| `firmware status [PROJECT]` | Check compilers, saved code and flash status | `open3dbuilds_firmware_status` |
+| `firmware flash PROJECT` | `--file FILE` `--lang auto\|c\|rust` | `open3dbuilds_firmware_flash` |
+| `firmware step PROJECT` | `--btn ID` (repeatable) `--touch X Y` `--encoder` `--ticks` `--dt-ms` `--v3v3` `--total-ma` `--reset` `--brownout` `--png FILE` (CLI only) | `open3dbuilds_firmware_step` |
+
+`flash` runs native code on your computer. Only use trusted sources. With no file it compiles the saved code or the bundled starter. Each CLI or MCP step starts a fresh process. Use multiple ticks in one call or keep Studio open for a continuous session. MCP accepts a button ID (`btn_a`, `btn_b`, `btn_action`) or a list in `btn`, a pixel pair in `touch`, and fractional milliseconds in `dt_ms`.
 
 ### Sculta
 
@@ -92,6 +122,7 @@ Servers listen on `127.0.0.1` only and choose a free port unless `--port` is giv
 | `GET /live-status` | yes | no | What the agent does, version, unread notes, §3.1 |
 | `POST /note` | yes | no | `{"part","label","point","text"}` → `{"ok": true, "id": "n_…"}` |
 | `GET /download/PATH` | yes | no | A file of the latest version |
+| `GET studio/` (Canvas server) | — | — | `302` redirect to live Studio (`503` if Studio cannot start) |
 | `/easyeda/*`, `/sculta/*`, `GET /artifact/PATH` | yes | no | [Below](#studio-easyeda-and-sculta) |
 
 ```sh

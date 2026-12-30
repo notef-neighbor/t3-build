@@ -31,7 +31,7 @@ sys.path[:0] = [str(SCRIPTS), str(SCRIPTS / "tests")]
 
 import test_easyeda as boards  # noqa: E402
 
-from open3dbuilds import easyeda, sculta_bridge, studio_server, studio_tools  # noqa: E402
+from open3dbuilds import easyeda, pipeline, sculta_bridge, server, studio_server, studio_tools  # noqa: E402
 from open3dbuilds.live import Live  # noqa: E402
 from open3dbuilds.t3_preview import export_preview, render_html  # noqa: E402
 
@@ -868,6 +868,30 @@ class RenderTest(unittest.TestCase):
         np.testing.assert_allclose(found["pcb"]["bounds"], [[-15, -10, 8.2], [15, 10, 9.8]], atol=0.01)
         np.testing.assert_allclose(found["shell_bottom"]["bounds"], [[-20, -15, 0], [20, 15, 4]], atol=0.01)
 
+    def test_page_carries_only_what_is_read_from_it(self):
+        with tempfile.TemporaryDirectory(prefix="o3d_studio_") as folder:
+            project = Path(folder)
+            (project / "design.py").write_text(BOARD_CASE)
+            build(project)
+            raw = (project / "index.html").read_text("utf-8").split('<script id="project" type="application/json">')[1]
+            data = json.loads(raw.split("</script>")[0])
+            self.assertEqual(sorted(data), ["meshes", "report"])
+            self.assertEqual(sorted(data["meshes"]), ["cut_J1", "pcb"])
+            self.assertEqual(pipeline.verify(project)["verified"], "v001")
+
+    def test_build_errors_are_said_once(self):
+        apart = BOARD_CASE.split("    d.part(\"pcb\"")[0]
+        clash = apart + '    d.part("lid", block(10, 10, 4, (0, 0, 4)))\n'
+        for code, message in (
+            ("def make(d):\n    pass\n", "ValueError: design.py needs a function build(d)"),
+            (clash, "ValueError: Interference: shell_bottom × lid, volume 200 mm³"),
+        ):
+            with self.subTest(message), tempfile.TemporaryDirectory(prefix="o3d_studio_") as folder:
+                (Path(folder) / "design.py").write_text(code)
+                with self.assertRaises(subprocess.CalledProcessError) as failed:
+                    build(Path(folder))
+                self.assertEqual(failed.exception.stderr.decode("utf-8").strip().splitlines()[-1], message)
+
     def test_inline_page(self):
         with tempfile.TemporaryDirectory(prefix="o3d_studio_") as folder:
             project = Path(folder)
@@ -880,7 +904,7 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(data["physics"], {"stable": True, "mode": "drop"})
         self.assertTrue(result["hasPhysics"])
         self.assertIn('"liveServer":false', page)
-        self.assertNotRegex(page, r"<(script|img|link|iframe)[^>]+(src|href)=")
+        self.assertNotRegex(page, r"<(script|img|link|iframe)[^>]+(src|href)=(?!\"data:)")
         self.assertNotRegex(page, r"https?://|@import|url\(")
 
 
@@ -890,7 +914,10 @@ DRIVER = r"""
 const { chromium } = require('playwright');
 const lines = require('readline').createInterface({ input: process.stdin });
 (async () => {
-  const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+  const glArgs = process.platform === 'darwin'
+    ? ['--use-gl=angle', '--use-angle=metal']
+    : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'];
+  const browser = await chromium.launch({ args: glArgs });
   const page = await browser.newPage({ viewport: { width: 1100, height: 720 } });
   let requests = [], errors = [], logged = [];
   page.on('console', m => { if (m.type() === 'error') logged.push(m.text()); });
@@ -1125,6 +1152,70 @@ class PageTest(BrowserCase):
         page("press", key="Escape")
         self.assertFalse(page.js(opened))
 
+    def test_strength_tab_picks_only_the_part_it_shows(self):
+        # Wheel, crank and board lie above the case and are not drawn here.
+        page = self.page
+        self.open("study-1")
+        look = """(() => { const r = canvas.getBoundingClientRect(), found = {}; let onMesh = 0;
+          for (let x = 4; x < r.width; x += 12) for (let y = 4; y < r.height; y += 12) {
+            const at = { clientX: r.left + x, clientY: r.top + y }, hit = pickSurface(at), ray = pointerRay(at), st = activeStudy();
+            let drawn = false;
+            for (let i = 0; i < st.f.length && !drawn; i += 3) {
+              const p = [0,1,2].map(j => [0,1,2].map(k => st.v[st.f[i+j]*3+k] + st.d[st.f[i+j]*3+k] * 6));
+              drawn = rayTri(ray.ro, ray.rd, ...p) !== null;
+            }
+            onMesh += drawn;
+            const id = hit ? hit.part.id : 'nothing';
+            if (drawn || hit) found[id] = (found[id] || 0) + 1;
+          }
+          return { onMesh, found }; })()"""
+        seen = page.js(look)
+        self.assertGreater(seen["onMesh"], 100)
+        self.assertEqual(seen["found"], {"case": seen["onMesh"]})
+        # The note names the place on the part as designed, also where the drawing exaggerates the bending.
+        page.js("(() => { const st = activeStudy(); for (let i = 2; i < st.d.length; i += 3) st.d[i] = 1; stressCache.clear(); setView('top'); cam.target = [0, 0, 0]; })()")
+        hit = page.js("""(() => { const r = canvas.getBoundingClientRect();
+          const h = pickSurface({ clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }); return [h.hitWorld[2], h.hitCad[2]]; })()""")
+        np.testing.assert_allclose(hit, [10, 4], atol=0.01)
+        self.assertEqual(page.js(look)["found"].keys(), {"case"})
+        self.assertIsNone(page.js("pickSurface({ clientX: 500, clientY: 300 }, true)"))
+
+    def test_share_of_yield_is_never_zero(self):
+        self.open("study-1")
+        self.assertEqual(self.page.js("[0.004, 0.43, 9.96, 21.4].map(percent)"), ["< 0.1%", "0.4%", "10.0%", "21%"])
+        self.page.js("(() => { const st = activeStudy(); st.p95 = 0.13; st.peak = 0.24; st.peakPctStrength = 0; renderDrawer(); renderDock(); })()")
+        text = self.page.js("document.body.innerText")
+        self.assertIn("Red = 0.4% of yield", text)
+        self.assertNotRegex(text, r"\b0(\.0)?% of yield")
+
+    def test_pins_hide_on_the_print_bed(self):
+        page = self.page
+        self.open("editor")
+        page.js("setPins([{ n: 1, id: null, part: 'case', label: 'Case', point: [0, 0, 4], text: 'a' }, { n: 2, id: null, part: 'wheel', label: 'Wheel', point: [-15, 0, 9], text: 'b' }])")
+        shown = "[...document.querySelectorAll('#pins [data-pin]')].filter(b => b.style.display !== 'none').map(b => b.dataset.pin).join()"
+        page.wait(f"{shown} === '1,2'")
+        page("click", sel="[data-tab=build]")
+        page.wait(f"{shown} === ''")
+        page("click", sel="[data-build=assembly]")
+        page.wait(f"{shown}.includes('1')")
+        page("click", sel="[data-tab=study-1]")  # shows only the case
+        page.wait(f"{shown} === '1'")
+
+    def test_reset_view_finds_parts_that_moved(self):
+        page = self.page
+        self.open("editor")
+        page.js("mj.want = false")
+        page("click", sel="[data-tab=try]")
+        page("click", sel="#btn-try-resetview")
+        self.assertEqual(page.js("cam.target.map(x => Math.round(x * 10))"), page.js("center.map(x => Math.round(x * 10))"))
+        page.js("(() => { for (const p of DATA.parts) p.motion = { slide: [400, 250, 0] }; mech.t = 1; mech.vel = 0; mech.auto = false; })()")
+        page("click", sel="#btn-try-resetview")
+        box = page.js("""(() => { const { left, top, right, bottom } = freeArea(), w = canvas.clientWidth, h = canvas.clientHeight;
+          const vp = M4.mul(M4.persp(FOV, w / h, 0.5, 9999), M4.lookAt(getEye(), cam.target, [0,0,1]));
+          const at = DATA.parts.filter(p => partStyle(p)).flatMap(p => p.bounds.map(b => project2D(vp, matPt(partMatrix(p), b), w, h)));
+          return at.every(p => p && p[0] >= left && p[0] <= right && p[1] >= top && p[1] <= bottom); })()""")
+        self.assertTrue(box)
+
     def test_reference_layers(self):
         page = self.page
         self.open("editor")
@@ -1205,6 +1296,280 @@ class PageTest(BrowserCase):
         time.sleep(1.8)
         self.assertEqual(self.page("logged"), [])
         self.assertEqual(self.page("requests"), [f"GET {target.as_uri()}?tab=try"])
+
+
+    def test_offline_page_says_what_it_does(self):
+        page = self.page
+        for title, lang, button, keys, stem in (
+            ("Mock / crank!", "en", "Copy note", "Enter copies", "Mock-crank"),
+            ("折りたたみ スタンド", "ja", "メモをコピー", "Enter でコピー", "折りたたみ-スタンド"),
+        ):
+            with self.subTest(lang):
+                publish(self.project, "v002" if lang == "en" else "v003", title=title)
+                target = Path(export_preview(self.project)["html"])
+                page("goto", url=target.as_uri())
+                self.assertEqual(page.js("document.documentElement.lang"), lang)
+                self.assertEqual(page.js("[document.getElementById('np-send').textContent, document.getElementById('np-keys').textContent]"), [button, keys])
+                self.assertEqual(page.js("fileStem(DATA.title)"), stem)
+        self.assertEqual(page.js("[fileStem('!?'), fileStem('')]"), ["t3-build", "t3-build"])
+        self.assertLessEqual(page.js("new TextEncoder().encode(fileStem('𠮷'.repeat(200))).length"), 240)
+
+
+class FakeFirmware:
+    """The simulated chip without a compiler. A step takes a moment, as with the electrical check."""
+
+    PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    CRASHED = "The firmware crashed (signal 11)"
+
+    def __init__(self):
+        self.steps, self.crash_step, self.crash_flash, self.page = [], False, False, 0
+        self.held = {}
+
+    def status(self, project=None):
+        return {"ok": True, "available": True, "language": "c", "languages": {"c": True, "rust": True}, "codes": {"c": "x"},
+                "starters": {"c": "x"}, "code": "x", "source": "inputs/firmware.c", "compiled": True, "flashed": True,
+                "lastState": None}  # fmt: skip
+
+    def state(self, serial=()):
+        gpio = {name: 0 if self.held.get(name) else 1 for name in ("btn_a", "btn_b", "btn_action")}
+        return {"ok": True, "gpio": {**gpio, "led": [0, 0, 0], "backlightPct": 80}, "serial": list(serial), "screenPng": self.PNG}
+
+    def flash(self, project, **_):
+        if self.crash_flash:
+            return {"ok": False, "compiled": True, "language": "c", "error": self.CRASHED, "diagnostics": self.CRASHED}
+        return {"ok": True, "compiled": True, "language": "c", "compileMs": 3, "state": self.state(["[boot] #1"])}
+
+    def step(self, project, *, buttons=None, touch=None, dt_ms=60, encoder_delta=0, **_):
+        time.sleep(0.12)
+        self.steps.append({"buttons": buttons, "touch": touch, "dt": dt_ms, "dial": encoder_delta, "at": time.monotonic()})
+        if self.crash_step:
+            return {"ok": False, "error": self.CRASHED}
+        lines = []
+        if buttons["btn_b"] and not self.held.get("btn_b"):
+            self.page += 1
+            lines = [f"page {self.page}"]
+        self.held = dict(buttons)
+        return self.state(lines)
+
+    def close(self, project):
+        pass
+
+
+class FirmwareTest(BrowserCase):
+    """The Firmware tab. Real programs are compiled in `test_firmware`."""
+
+    def setUp(self):
+        self.chip = FakeFirmware()
+        for owner, name, value in (
+            (studio_tools, "firmware_mod", self.chip),
+            (studio_tools.Tools, "_elec_from_gpio", lambda *_: None),
+        ):
+            patch = mock.patch.object(owner, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        super().setUp()
+
+    def ready(self):
+        self.open("firmware")
+        self.page.wait("tools.fwState && !tools.job && !tools.fwBusy && !document.querySelector('[data-fwbtn=btn_b]').disabled")
+
+    def idle(self):
+        """Every input arrived. Ticks may still come."""
+        self.page.wait("!fwQueue.length && !tools.fwBusy", 20000)
+
+    def inputs(self, key):
+        """The states of one button in order, without repetitions."""
+        states = [step["buttons"][key] for step in self.chip.steps]
+        return [b for a, b in zip([0, *states], states) if a != b]
+
+    def test_rapid_clicks_never_lose_a_release(self):
+        page = self.page
+        self.ready()
+        page.js("document.querySelector('[data-fwbtn=btn_b]').scrollIntoView({ block: 'center' })")
+        x, y = page.js("(() => { const r = document.querySelector('[data-fwbtn=btn_b]').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+        page("mouse", do="move", args=[x, y])
+        for _ in range(6):
+            page("mouse", do="down", args=[])
+            time.sleep(0.03)
+            page("mouse", do="up", args=[])
+            time.sleep(0.03)
+        self.idle()
+        self.assertEqual(self.inputs("btn_b"), [1, 0] * 6)
+        self.assertEqual(self.chip.page, 6)
+        self.assertEqual(page.js("Object.values(fwLive.pressedBtns)"), [0, 0, 0])
+        page.wait("document.getElementById('fw-gpio').innerText.includes('BTN_B:HI')")
+        # Every line of the program stays readable, not only those of the last step.
+        self.assertIn("page 1\n", page.js("document.getElementById('fw-serial').textContent + '\\n'"))
+
+    def test_release_after_the_button_is_gone(self):
+        page = self.page
+        self.ready()
+        page("hover", sel="[data-fwbtn=btn_a]")
+        page("mouse", do="down", args=[])
+        page.js("renderDrawer()")
+        page("mouse", do="up", args=[])
+        self.idle()
+        self.assertEqual(self.inputs("btn_a"), [1, 0])
+
+    def test_touch_and_dial_keep_their_order(self):
+        self.ready()
+        self.idle()
+        self.chip.steps.clear()
+        self.page.js("""(() => {
+          stepFirmwareLive({ touch: { x: 1, y: 1, down: 1 } });
+          for (let x = 2; x < 60; x++) stepFirmwareLive({ touch: { x, y: 1, down: 1 }, checkElectrical: false });
+          stepFirmwareLive({ touch: { x: 60, y: 1, down: 0 } });
+          stepFirmwareLive({ encoderDelta: 1, checkElectrical: false });
+          stepFirmwareLive({ encoderDelta: -1, checkElectrical: false });
+        })()""")
+        self.idle()
+        steps = [s for s in self.chip.steps if s["dt"] == 60]
+        touches = [(s["touch"]["x"], s["touch"]["down"]) for s in steps[:3]]
+        self.assertEqual(touches, [(1, 1), (59, 1), (60, 0)])
+        self.assertEqual([s["dial"] for s in steps], [0, 0, 0, 1, -1])
+
+    def test_time_goes_on_only_while_somebody_looks(self):
+        page = self.page
+        self.ready()
+        self.chip.steps.clear()
+        wait_for(lambda: len(self.chip.steps) >= 5, 6, "ticks")
+        gaps = np.diff([s["at"] for s in self.chip.steps])
+        self.assertGreater(gaps.min(), 0.2)
+        self.assertTrue(all(100 <= s["dt"] <= 500 and s["dial"] == 0 for s in self.chip.steps[1:]))
+
+        def still():
+            time.sleep(0.5)
+            before = len(self.chip.steps)
+            time.sleep(1.0)
+            self.assertEqual(len(self.chip.steps), before)
+
+        page("click", sel="[data-tab=editor]")
+        still()
+        page("click", sel="[data-tab=firmware]")
+        wait_for(lambda n=len(self.chip.steps): len(self.chip.steps) > n + 1, 4, "ticks after coming back")
+        hide = "(() => {{ Object.defineProperty(document, 'hidden', {{ configurable: true, get: () => {} }}); document.dispatchEvent(new Event('visibilitychange')); }})()"
+        page.js(hide.format("true"))
+        still()
+        page.js(hide.format("false"))
+        wait_for(lambda n=len(self.chip.steps): len(self.chip.steps) > n + 1, 4, "ticks after the page is visible again")
+
+    def test_runtime_error_is_no_compile_error(self):
+        page = self.page
+        self.ready()
+        say = "document.getElementById('tool-say').innerText"
+        self.chip.crash_flash = True
+        page("click", sel="#fw-flash")
+        page.wait("tools.fwCrash && !tools.job")
+        self.assertIn("Runtime error · C", page.js(say))
+        self.assertIn(FakeFirmware.CRASHED, page.js(say))
+        self.assertNotRegex(page.js(say), "compile error|keeps running")
+        self.assertEqual(page.js("document.getElementById('fw-state').textContent"), "Runtime error · C")
+        self.chip.steps.clear()
+        time.sleep(1.0)
+        self.assertEqual(self.chip.steps, [], "a chip that is off has no ticks")
+        # A new start that works clears the message.
+        self.chip.crash_flash = False
+        page("click", sel="#fw-reset")
+        page.wait("!tools.fwCrash && document.getElementById('tool-say').hidden")
+        # A program may also crash later, on an input.
+        self.chip.crash_step = True
+        page("click", sel="#fw-enc-r")
+        page.wait(f"{say}.includes('Runtime error · C')")
+        self.assertIn(FakeFirmware.CRASHED, page.js(say))
+
+    def test_only_a_display_is_a_touchscreen(self):
+        self.ready()
+        found = """(() => { const box = (w, h) => [[0, 0, 0], [w, h, 2]];
+          return [['comp_J_TFT', 9.32, 1.7], ['comp_J_TFT', 30, 20], ['port_OLED', 30, 20], ['lcd_pin_header', 30, 12], ['tft_connector', 30, 12],
+            ['oled', 6, 4], ['display_stand', 80, 60], ['tft_screen', 44, 29], ['comp_OLED1', 14, 8], ['lcd', 8, 30]]
+            .filter(([id, w, h]) => isDisplay({ id, label: id, bounds: box(w, h) })).map(([id]) => id); })()"""
+        self.assertEqual(self.page.js(found), ["tft_screen", "comp_OLED1", "lcd"])
+        # This model has none, so nothing may send anybody to a 3D screen.
+        self.assertIsNone(self.page.js("screenPart"))
+        self.assertNotIn("3D", self.page.js("document.getElementById('drawer').innerText"))
+        self.assertEqual(self.page.js("whereToTouch()"), "Use the screen and buttons in this panel.")
+
+
+class CanvasTest(BrowserCase):
+    """The canvas hands over to the Studio server, both with their real processes."""
+
+    engine = None
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="o3d_canvas_")
+        self.addCleanup(folder.cleanup)
+        self.project = Path(folder.name).resolve() / "project"
+        self.project.mkdir()
+        publish(self.project, "v001")
+        self.live = Live(self.project)
+        self.cli("open", "--no-browser")
+        self.addCleanup(self.cli, "close")
+        self.canvas = json.loads((self.live.root / "server.json").read_text())
+        self.port, self.path = self.canvas["port"], "/" + self.canvas["url"].split("/", 3)[3]
+        self.page("clear")
+        self.addCleanup(lambda: self.assertEqual(self.page("errors"), []))
+        self.addCleanup(lambda: self.page("goto", url="about:blank"))
+
+    def cli(self, *arguments):
+        done = subprocess.run([sys.executable, str(SCRIPTS / "cli.py"), arguments[0], str(self.project), *arguments[1:]],
+                              capture_output=True, text=True, timeout=120)  # fmt: skip
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def redirect(self, query=""):
+        link = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        self.addCleanup(link.close)
+        link.request("GET", f"{self.path}studio/{query}")
+        answer = link.getresponse()
+        body = answer.read()
+        self.assertEqual(answer.status, 302, body)
+        return answer.getheader("Location")
+
+    def test_studio_is_live(self):
+        page = self.page
+        page("goto", url=f"{self.canvas['url']}studio/?tab=build")
+        self.assertTrue(page.js("DATA.liveServer"))
+        self.assertEqual(page.js("activeTab"), "build")
+        info = json.loads((self.live.root / "studio_server.json").read_text())
+        self.assertEqual(page.js("location.origin + '/'"), info["url"])
+        # The running Studio is used again.
+        self.assertEqual(self.redirect(), info["url"])
+
+        links = page.js("[...document.querySelectorAll('#dl-menu a')].map(a => a.href)")
+        self.assertGreaterEqual(len(links), 2)
+        self.assertEqual(page.js(f"Promise.all({json.dumps(links)}.map(u => fetch(u).then(r => r.status)))"), [200] * len(links))
+
+        page("click", sel="[data-tab=study-1]")
+        page.js("""(() => { const r = canvas.getBoundingClientRect(), st = activeStudy();
+          const vp = M4.mul(M4.persp(FOV, r.width / r.height, 0.5, 9999), M4.lookAt(getEye(), cam.target, [0,0,1]));
+          const p = project2D(vp, [0, 0, 4], r.width, r.height), at = { clientX: r.left + p[0], clientY: r.top + p[1] };
+          openNotePop(at, pickSurface(at)); })()""")
+        page("fill", sel="#np-input", text="Ten newtons here")
+        self.assertEqual(page.js("document.getElementById('np-send').textContent"), "Save")
+        page("click", sel="#np-send")
+        page.wait("pins.list.length === 1")
+        (note,) = self.cli("notes")["notes"]
+        self.assertEqual((note["part"], note["text"]), ("case", "Ten newtons here"))
+
+        answer = self.cli("close")
+        self.assertEqual((answer["canvas"], answer["studio"]), ("closed", "closed"))
+        for port in (self.port, info["port"]):
+            self.assertFalse(server.studio_answers(port))
+
+    def test_two_clicks_start_one_studio(self):
+        found = []
+        threads = [threading.Thread(target=lambda: found.append(self.redirect())) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertEqual(len(found), 3)
+        self.assertEqual(len(set(found)), 1)
+
+    def test_reason_is_shown(self):
+        with mock.patch.object(server.Canvas, "run", return_value=subprocess.CompletedProcess([], 1, "", "no engine\n")):
+            with self.assertRaisesRegex(RuntimeError, "no engine"):
+                server.Canvas(self.project).studio()
 
 
 class PanelTest(BrowserCase):

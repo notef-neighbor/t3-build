@@ -120,9 +120,12 @@ if [[ -n "$SCRIPT_DIR" && -d "$SCRIPT_DIR/skill/scripts" ]]; then
   SRC_DIR="$SCRIPT_DIR"
   ok "Using local repository at $SRC_DIR"
 else
-  step "Cloning T3 Build repository"
+  step "Fetching latest T3 Build repository"
   if [[ -d "$INSTALL_ROOT/.git" ]]; then
-    git -C "$INSTALL_ROOT" pull --ff-only
+    if ! (git -C "$INSTALL_ROOT" fetch --depth 1 origin main && git -C "$INSTALL_ROOT" reset --hard FETCH_HEAD); then
+      rm -rf "$INSTALL_ROOT"
+      git clone --depth 1 "$REPO_URL" "$INSTALL_ROOT"
+    fi
   else
     rm -rf "$INSTALL_ROOT"
     git clone --depth 1 "$REPO_URL" "$INSTALL_ROOT"

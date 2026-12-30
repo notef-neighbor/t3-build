@@ -46,9 +46,11 @@ const tools = {
   // Per mode: the last result, and the inputs it was made with.
   cirRes: lastCirMode ? { [lastCirMode]: lastCircuit } : {}, cirRan: {},
   fwLang: DATA.firmware?.language === 'rust' ? 'rust' : 'c',
-  fwDrafts: {}, fwDraft: null, fwState: DATA.firmware?.lastState || null, fwElec: null, fwLedR: 330, fwBusy: false, fwCompiled: Boolean(DATA.firmware?.compiled),
+  fwDrafts: {}, fwDraft: null, fwState: DATA.firmware?.lastState || null, fwElec: null, fwLedR: 330, fwBusy: false, fwSerial: [], fwCompiled: Boolean(DATA.firmware?.compiled),
   // What runs on the simulated chip. fwLang is only the language in the editor.
   fwRunLang: DATA.firmware?.compiled ? DATA.firmware.language : null, fwFailed: null,
+  fwCrash: null, // why the program that was flashed last ended by itself
+  fwLost: false, // the last step got no usable answer
 };
 
 // Talking to the server ---------------------------------------------------------------------------
@@ -889,7 +891,9 @@ function playToneHz(freq, volPct) {
   } catch {}
 }
 
-function applyFirmwareResult(res) {
+const FW_SERIAL_LINES = 200;
+let fwTone = 0;
+function applyFirmwareResult(res, idle = false) {
   if (!res) return;
   const st = res.state || res;
   if (st.ok !== false && st.gpio) {
@@ -900,8 +904,13 @@ function applyFirmwareResult(res) {
     fwLive.backlightPct = Number(g.backlightPct ?? 75);
     fwLive.motorPwmPct = Number(g.motorPwmPct ?? 0);
     fwLive.brownout = Boolean(st.brownoutReset || res.electrical?.brownout);
-    if (st.screenPng && typeof upload3dScreenPng === 'function') upload3dScreenPng(st.screenPng);
-    if (g.speakerHz && g.speakerPct) playToneHz(g.speakerHz, g.speakerPct);
+    if (st.screenPng && st.screenPng !== fwLive.shownPng) { fwLive.shownPng = st.screenPng; upload3dScreenPng(st.screenPng); }
+    // Every answer brings only the lines that are new since the one before.
+    if (st.serial?.length) tools.fwSerial = [...tools.fwSerial, ...st.serial].slice(-FW_SERIAL_LINES);
+    // A tone that simply goes on would beep four times a second while nobody touches anything.
+    const tone = g.speakerPct ? g.speakerHz || 0 : 0;
+    if (tone && !(idle && tone === fwTone)) playToneHz(tone, g.speakerPct);
+    fwTone = tone;
     // Optional coupling: firmware PWM smoothly drives mechanism dial/motor if present
     if (hasMech && fwLive.motorPwmPct > 1 && !mech.grab) {
       mech.vel = (fwLive.motorPwmPct / 100) * 0.45;
@@ -920,8 +929,10 @@ const boardHasChip = () => (DATA.pcbSpec?.components || []).some(c => !PLUG.test
 const virtualChipNote = () => !hasBoard() || boardHasChip() ? '' : `<div class="caption fw-virtual" id="fw-virtual">${T('仮想の 240×160 MCU デモです。この基板のピン割り当てとはつながっていません', 'Virtual 240×160 MCU demo — not pin-mapped to this carrier board')}</div>`;
 const fwExpected = () => tools.fwCompiled || hasFirmware() || hasElectronics();
 const LANG_NAME = { c: 'C', rust: 'Rust' };
+const runtimeErrorTitle = () => `Runtime error · ${LANG_NAME[tools.fwRunLang] || 'C'}`;
 function fwStateText() {
   if (!DATA.firmware?.available) return IS_STUDIO ? 'No Compiler' : 'Studio Only';
+  if (tools.fwCrash) return runtimeErrorTitle();
   if (fwLive.brownout) return 'BROWNOUT';
   if (!tools.fwCompiled) return tools.fwFailed ? `${LANG_NAME[tools.fwFailed]} compile failed` : 'Not Flashed';
   const runs = LANG_NAME[tools.fwRunLang];
@@ -944,71 +955,175 @@ function fwElectricalHtml(elec) {
     ${checks ? `<div class="cir-checks">${checks}</div>` : ''}`;
 }
 
+// Only when something changed: an idle chip answers four times a second, and a new element would lose the selected text.
+function setHtml(el, html) {
+  if (el._html === html) return;
+  el._html = html; el.innerHTML = html;
+}
 function paintFirmwareLiveUi() {
   const st = tools.fwState;
   const img = document.getElementById('fw-screen-img');
   const screenBox = document.getElementById('fw-screen-box');
   if (screenBox) screenBox.hidden = !st?.screenPng;
   if (img && st?.screenPng) {
-    img.src = st.screenPng;
-    img.style.filter = `brightness(${Math.max(0.18, fwLive.backlightPct / 100)})`;
+    if (img.src !== st.screenPng) img.src = st.screenPng;
+    img.style.filter = tools.fwCrash ? 'grayscale(1) brightness(0.35)' : `brightness(${Math.max(0.18, fwLive.backlightPct / 100)})`;
   }
   const gpioEl = document.getElementById('fw-gpio');
   if (gpioEl && st?.gpio) {
     const g = st.gpio;
     const ledHex = Array.isArray(g.led) ? `rgb(${g.led[0]},${g.led[1]},${g.led[2]})` : '#444';
-    gpioEl.innerHTML = `
+    setHtml(gpioEl, `
       <span class="fw-pin ${g.btn_a === 0 ? 'on' : ''}">BTN_A:${g.btn_a === 0 ? 'LOW' : 'HI'}</span>
       <span class="fw-pin ${g.btn_b === 0 ? 'on' : ''}">BTN_B:${g.btn_b === 0 ? 'LOW' : 'HI'}</span>
       <span class="fw-pin ${g.btn_action === 0 ? 'on' : ''}">ACT:${g.btn_action === 0 ? 'LOW' : 'HI'}</span>
       <span class="fw-pin">BL:${Math.round(g.backlightPct ?? 0)}%</span>
       <span class="fw-pin">PWM:${Math.round(g.motorPwmPct ?? 0)}%</span>
       <span class="fw-pin ${g.wifiTx ? 'on' : ''}">WiFi:${g.wifiTx ? 'TX' : 'IDLE'}</span>
-      <span class="fw-pin"><i style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${ledHex};margin-right:4px"></i>LED</span>`;
+      <span class="fw-pin"><i style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${ledHex};margin-right:4px"></i>LED</span>`);
   }
   const elecEl = document.getElementById('fw-elec');
-  if (elecEl) elecEl.innerHTML = fwElectricalHtml(tools.fwElec);
+  if (elecEl) setHtml(elecEl, fwElectricalHtml(tools.fwElec));
   const serEl = document.getElementById('fw-serial');
-  if (serEl && st?.serial?.length) {
-    serEl.textContent = st.serial.slice(-8).join('\n');
-    serEl.scrollTop = serEl.scrollHeight;
+  const said = (tools.fwSerial.length ? tools.fwSerial : st?.serial || []).join('\n');
+  if (serEl && said && serEl.textContent !== said) {
+    const atEnd = serEl.scrollHeight - serEl.scrollTop - serEl.clientHeight < 24;
+    serEl.textContent = said;
+    if (atEnd) serEl.scrollTop = serEl.scrollHeight;
   }
   const pill = document.getElementById('fw-state');
   if (pill) {
     const ok = Boolean(DATA.firmware?.available);
-    pill.className = `state-pill ${!ok ? '' : fwLive.brownout ? 'bad' : tools.fwCompiled && !tools.fwFailed ? 'good' : 'half'}`;
+    pill.className = `state-pill ${!ok ? '' : tools.fwCrash || fwLive.brownout ? 'bad' : tools.fwCompiled && !tools.fwFailed ? 'good' : 'half'}`;
     pill.textContent = fwStateText();
   }
 }
 
-async function stepFirmwareLive(opts = {}) {
-  if (!DATA.liveServer || tools.fwBusy) return null;
+// Everything for the chip waits here and runs one after another, in the order it arrived. Nothing is left out,
+// because a press whose release got lost would hold the button down for good.
+const fwQueue = [];
+function queueFirmware(run, more = {}) {
+  const job = { run, ...more };
+  job.done = new Promise(resolve => { job.resolve = resolve; });
+  fwQueue.push(job);
+  drainFirmware();
+  return job.done;
+}
+async function drainFirmware() {
+  if (tools.fwBusy) return;
+  tools.fwBusy = true;
+  while (fwQueue.length) {
+    const job = fwQueue.shift();
+    let res = null;
+    try { res = await job.run(); } catch (err) { console.error(err); }
+    job.resolve(res);
+  }
+  tools.fwBusy = false;
+  startFirmwareTicks();
+}
+
+const FW_BUTTONS = ['btn_a', 'btn_b', 'btn_action']; // the ones that the simulated chip is wired to
+const FW_CRASH = /^The firmware (crashed|did not answer|sent an unreadable)/;
+function stepFirmwareLive(opts = {}) {
+  if (!DATA.liveServer) return Promise.resolve(null);
+  // The inputs of this very moment. By the time it is their turn, the finger may be somewhere else.
+  const input = {
+    buttons: Object.fromEntries(FW_BUTTONS.map(id => [id, ({ ...fwLive.pressedBtns, ...opts.buttons })[id] ? 1 : 0])),
+    touch: opts.touch || { x: fwLive.touchX, y: fwLive.touchY, down: fwLive.touchDown ? 1 : 0 },
+  };
+  const move = Boolean(opts.touch?.down) && opts.checkElectrical === false, last = fwQueue.at(-1);
+  // A finger moves faster than the chip answers. Of the places it only passed, the newest one that still waits is enough.
+  if (move && last?.move) { last.input.touch = input.touch; return last.done; }
+  return queueFirmware(() => stepNow(input, opts), { input, move });
+}
+async function stepNow(input, opts) {
   if (!tools.fwCompiled) {
     if (!fwExpected()) return null;
-    const fl = await flashFirmwareLive();
+    const fl = await flashNow();
     if (!fl?.ok) return null;
   }
-  tools.fwBusy = true;
-  try {
-    const m = tools.fwElec?.metrics || {};
-    const body = {
-      buttons: { ...fwLive.pressedBtns, ...(opts.buttons || {}) },
-      touch: opts.touch || { x: fwLive.touchX, y: fwLive.touchY, down: fwLive.touchDown ? 1 : 0 },
-      encoderDelta: opts.encoderDelta || 0,
-      dtMs: opts.dtMs || 60,
-      reset: Boolean(opts.reset),
-      checkElectrical: opts.checkElectrical !== false,
-      ledROhm: tools.fwLedR,
-      v3v3: Number(m.v3v3MinV || 3.28),
-      totalMa: Number(m.totalCurrentMa || 95.0),
-      brownout: Boolean(opts.brownout),
-    };
-    const res = await callTool('/firmware/step', body);
-    if (res?.ok) applyFirmwareResult(res);
-    return res;
-  } finally {
-    tools.fwBusy = false;
-  }
+  const m = tools.fwElec?.metrics || {};
+  fwSteppedAt = performance.now();
+  const res = await callTool('/firmware/step', {
+    ...input,
+    encoderDelta: opts.encoderDelta || 0,
+    dtMs: opts.dtMs || 60,
+    reset: Boolean(opts.reset),
+    checkElectrical: opts.checkElectrical !== false,
+    ledROhm: tools.fwLedR,
+    v3v3: Number(m.v3v3MinV || 3.28),
+    totalMa: Number(m.totalCurrentMa || 95.0),
+    brownout: Boolean(opts.brownout),
+  });
+  if (res.ok) {
+    if (tools.say?.firmware) tools.say = null;
+    tools.fwCrash = null; tools.fwLost = false;
+    applyFirmwareResult(res, Boolean(opts.idle));
+    paintSay();
+  } else firmwareStepFailed(res);
+  return res;
+}
+function firmwareStepFailed(res) {
+  const why = String(res.error || 'The firmware did not answer');
+  if (res.diagnostics && res.compiled !== true) return firmwareNotCompiled(res, tools.fwRunLang || tools.fwLang);
+  if (FW_CRASH.test(why)) return firmwareCrashed(why);
+  tools.fwLost = true; // no more ticks until an input gets through again
+  tools.say = { bad: true, firmware: true, text: 'Firmware step failed', list: [why] };
+  paintFirmwareLiveUi();
+  paintSay();
+}
+// The program was compiled and runs instead of the one before, so it is wrong to speak of a compile error here.
+function firmwareCrashed(why) {
+  tools.fwCrash = why;
+  // The chip is off. What still waits was meant for the program that just ended, and a new start has no key held down.
+  const inputs = fwQueue.filter(job => job.input);
+  fwQueue.splice(0, fwQueue.length, ...fwQueue.filter(job => !job.input));
+  for (const job of inputs) job.resolve(null);
+  stopFirmwareTicks();
+  const lines = why.split('\n').filter(l => l.trim());
+  tools.say = {
+    bad: true, firmware: true, text: runtimeErrorTitle(),
+    list: [...lines.slice(0, 6), 'It compiled, but stopped while running. Fix the source and flash it again. Any input restarts it.'],
+    full: lines.length > 1 ? why : null,
+  };
+  paintFirmwareLiveUi();
+  paintSay();
+}
+function firmwareNotCompiled(res, lang) {
+  const ccName = lang === 'rust' ? 'rustc' : 'clang', all = String(res.diagnostics).trim();
+  tools.fwFailed = lang;
+  const lines = all.split('\n').filter(l => l.trim());
+  const runs = LANG_NAME[tools.fwRunLang], still = tools.fwCompiled && runs && !tools.fwCrash ? ` The previous ${runs} build keeps running.` : '';
+  const what = /^No .*compiler/.test(res.error || '') ? `${res.error}.` : `${ccName} compile error.`;
+  tools.say = { bad: true, text: `${what}${still}`, list: lines.slice(0, 6), full: lines.length > 1 ? all : null };
+  paintFirmwareLiveUi();
+  paintSay();
+}
+
+// Without inputs the chip would stand still. While somebody looks at it, time goes on: progress bars, timers, blinking.
+const FW_TICK_MS = 250; // smooth enough for a blinking LED (100 to 500 is fine), light for the server
+const FW_TICK_MAX_MS = 500; // the most that one tick catches up after a pause of the page
+let fwTicker = 0, fwSteppedAt = 0;
+const fwTicking = () => Boolean(DATA.liveServer) && activeTab === 'firmware' && !document.hidden
+  && tools.fwCompiled && Boolean(tools.fwState) && !tools.fwCrash && !tools.fwLost;
+function stopFirmwareTicks() { clearTimeout(fwTicker); fwTicker = 0; }
+function startFirmwareTicks() {
+  if (fwTicker || !fwTicking()) return;
+  const mine = fwTicker = setTimeout(async () => {
+    // An input that is on its way moves the chip by itself.
+    if (fwTicking() && !tools.job && !tools.fwBusy && !fwQueue.length) {
+      const dtMs = Math.max(1, Math.min(FW_TICK_MAX_MS, Math.round(performance.now() - fwSteppedAt)));
+      await stepFirmwareLive({ idle: true, dtMs, checkElectrical: false });
+    }
+    if (fwTicker !== mine) return;
+    fwTicker = 0;
+    startFirmwareTicks();
+  }, FW_TICK_MS);
+}
+if (DATA.liveServer) {
+  document.addEventListener('visibilitychange', () => document.hidden ? stopFirmwareTicks() : startFirmwareTicks());
+  window.addEventListener('pagehide', stopFirmwareTicks);
+  window.addEventListener('pageshow', startFirmwareTicks);
 }
 
 function fwCodeFor(lang) {
@@ -1018,29 +1133,47 @@ function fwCodeFor(lang) {
   return info.codes?.[lang] ?? info.starters?.[lang] ?? (lang === 'c' ? (info.code || '') : '');
 }
 
-async function flashFirmwareLive() {
+// Where the inputs of the running program are. A header for a display is not one, see `screenPart`.
+function whereToTouch() {
+  const at3d = [screenPart && 'touchscreen', DATA.parts.some(p => FW_BUTTONS.includes(p.id)) && 'buttons'].filter(Boolean);
+  return at3d.length ? `Click the 3D ${at3d.join(' or ')}, or use this panel.` : 'Use the screen and buttons in this panel.';
+}
+const flashFirmwareLive = () => queueFirmware(flashNow, { flash: true });
+async function flashNow() {
   const lang = tools.fwLang === 'rust' ? 'rust' : 'c';
   const ccName = lang === 'rust' ? 'rustc' : 'clang';
   const code = fwCodeFor(lang);
   const res = await runTool(`Compiling & flashing (${ccName})`, '/firmware/flash', { code, language: lang, ledROhm: tools.fwLedR });
-  if (res?.ok) {
-    const first = !tools.fwCompiled;
+  // Also a program that crashes right away replaced the one before.
+  if (res?.ok || res?.compiled === true) {
     if (res.language === 'rust' || res.language === 'c') tools.fwLang = res.language;
-    tools.fwRunLang = tools.fwLang; tools.fwFailed = null;
-    applyFirmwareResult(res);
+    tools.fwCompiled = true; tools.fwRunLang = tools.fwLang; tools.fwFailed = null;
+    tools.fwCrash = null; tools.fwLost = false; tools.fwSerial = [];
+    if (res.ok) applyFirmwareResult(res); else firmwareCrashed(String(res.error || res.diagnostics || 'The firmware crashed'));
     // The controls of a chip that just started for the first time are not on the page yet.
-    if (first && activeTab === 'firmware' && !document.getElementById('fw-screen-box')) renderDrawer();
+    if (activeTab === 'firmware' && !document.getElementById('fw-screen-box')) renderDrawer();
+    if (!res.ok) return res;
     const ms = typeof res.compileMs === 'number' ? ` in ${res.compileMs} ms` : '';
-    succeed(`Compiled with ${ccName}${ms} & flashed. ${screenPart ? 'Click the 3D touchscreen or physical buttons.' : 'Use the screen and buttons in this panel.'}`);
-  } else if (res?.diagnostics) {
-    tools.fwFailed = lang;
-    const lines = String(res.diagnostics).split('\n').filter(l => l.trim());
-    const still = tools.fwCompiled && tools.fwRunLang ? ` The previous ${LANG_NAME[tools.fwRunLang]} build keeps running.` : '';
-    tools.say = { bad: true, text: `${ccName} compile error.${still}`, list: lines.slice(0, 6), full: lines.length > 1 ? String(res.diagnostics).trim() : null };
-    paintFirmwareLiveUi();
-    paintSay();
-  }
+    succeed(`Compiled with ${ccName}${ms} & flashed. ${whereToTouch()}`);
+  } else if (res?.diagnostics) firmwareNotCompiled(res, lang);
   return res;
+}
+
+// The release is caught at the window: the button may be disabled or replaced by the time the finger lifts.
+function pressFirmwareButton(e, btn, panel) {
+  const id = btn.dataset.fwbtn;
+  if (e.button || fwLive.pressedBtns[id]) return;
+  try { panel.setPointerCapture(e.pointerId); } catch { /* The pointer is gone already. */ }
+  const release = ev => {
+    if (ev.type !== 'blur' && ev.pointerId !== e.pointerId) return;
+    for (const type of ['pointerup', 'pointercancel', 'blur']) window.removeEventListener(type, release, true);
+    fwLive.pressedBtns[id] = 0; btn.classList.remove('strong');
+    stepFirmwareLive({ checkElectrical: true });
+  };
+  for (const type of ['pointerup', 'pointercancel', 'blur']) window.addEventListener(type, release, true);
+  fwLive.pressedBtns[id] = 1; btn.classList.add('strong');
+  playClick();
+  stepFirmwareLive({ checkElectrical: true });
 }
 
 function renderFirmwarePanel(el) {
@@ -1060,9 +1193,9 @@ function renderFirmwarePanel(el) {
       <section class="tool-sec">
         <h3>Firmware HIL <span class="state-pill" id="fw-state"></span></h3>
         ${virtualChipNote()}
-        <div class="fw-screen-wrap" id="fw-screen-box" hidden title="Click or drag touchscreen (mirrored live onto 3D gadget)">
+        <div class="fw-screen-wrap" id="fw-screen-box" hidden style="touch-action:none" title="Click or drag touchscreen${screenPart ? ' (mirrored live onto 3D gadget)' : ''}">
           <img id="fw-screen-img" alt="240x160 gadget TFT framebuffer" draggable="false" />
-          <div class="fw-screen-hint">Touchscreen 240×160 · Click directly on 3D screen too</div>
+          <div class="fw-screen-hint">Touchscreen 240×160${screenPart ? ' · Click directly on 3D screen too' : ''}</div>
         </div>
         <div class="tool-row" style="margin-top:8px">
           <button class="action-btn" data-fwbtn="btn_a" data-live>BTN A</button>
@@ -1132,22 +1265,7 @@ function renderFirmwarePanel(el) {
   onClick('fw-enc-l', () => stepFirmwareLive({ encoderDelta: -1, checkElectrical: false }));
   onClick('fw-enc-r', () => stepFirmwareLive({ encoderDelta: 1, checkElectrical: false }));
 
-  el.querySelectorAll('[data-fwbtn]').forEach(btn => {
-    const id = btn.dataset.fwbtn;
-    const press = async () => {
-      fwLive.pressedBtns[id] = 1; btn.classList.add('strong');
-      playClick();
-      await stepFirmwareLive({ buttons: { [id]: 1 }, checkElectrical: true });
-    };
-    const release = async () => {
-      if (!fwLive.pressedBtns[id]) return;
-      fwLive.pressedBtns[id] = 0; btn.classList.remove('strong');
-      await stepFirmwareLive({ buttons: { [id]: 0 }, checkElectrical: true });
-    };
-    btn.addEventListener('pointerdown', press);
-    btn.addEventListener('pointerup', release);
-    btn.addEventListener('pointerleave', release);
-  });
+  el.querySelectorAll('[data-fwbtn]').forEach(btn => btn.addEventListener('pointerdown', e => pressFirmwareButton(e, btn, el)));
 
   const screenBox = document.getElementById('fw-screen-box');
   if (screenBox) {
@@ -1159,7 +1277,7 @@ function renderFirmwarePanel(el) {
       fwLive.touchX = x; fwLive.touchY = y; fwLive.touchDown = down;
       stepFirmwareLive({ touch: { x, y, down: down ? 1 : 0 }, checkElectrical: checkElec });
     };
-    screenBox.addEventListener('pointerdown', e => { dragging = true; screenBox.setPointerCapture(e.pointerId); sendPt(e, true, true); });
+    screenBox.addEventListener('pointerdown', e => { if (e.button) return; dragging = true; screenBox.setPointerCapture(e.pointerId); sendPt(e, true, true); });
     screenBox.addEventListener('pointermove', e => { if (dragging) sendPt(e, true, false); });
     const up = e => { if (!dragging) return; dragging = false; sendPt(e, false, true); };
     screenBox.addEventListener('pointerup', up);
@@ -1169,7 +1287,9 @@ function renderFirmwarePanel(el) {
   paintFirmwareLiveUi();
   paintTools();
   // Flashing writes inputs/firmware.c, so looking at this tab must not do it to a model without electronics.
-  if (DATA.liveServer && !tools.fwState && !tools.fwFailed && !tools.job && info.available && fwExpected()) {
+  if (DATA.liveServer && !tools.fwState && !tools.fwFailed && !tools.fwCrash && !tools.job && !fwQueue.some(j => j.flash) && info.available && fwExpected()) {
     flashFirmwareLive();
   }
+  tools.fwLost = false; // whoever opens the tab again wants another try
+  startFirmwareTicks();
 }

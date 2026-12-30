@@ -1,10 +1,11 @@
 """The canvas server: one project, this computer only, nothing but the standard library.
 
 It shows what is in PROJECT/.live and writes the person's feedback back into it. The only programs it
-can start are this skill's own step and build commands for this project.
+can start are this skill's own step, build and studio commands for this project.
 """
 
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -40,7 +41,6 @@ STRICT = (
     "img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; "
     "frame-ancestors 'none'"
 )
-INLINE = STRICT.replace("script-src 'self'", "script-src 'unsafe-inline'")
 
 
 class Canvas:
@@ -50,6 +50,7 @@ class Canvas:
         self.live = Live(project)
         self.project = self.live.project
         self.lock = threading.RLock()
+        self.opening = threading.Lock()
         self.jobs = queue.Queue()
         self.clients = 0
         self.seen = time.time()
@@ -108,6 +109,22 @@ class Canvas:
             check=False,
         )
 
+    def studio(self):
+        """The address of the live Studio of this project. It is started unless it runs already."""
+        with self.opening:
+            info = read_json(self.live.root / "studio_server.json") or {}
+            if running(info.get("pid")) and studio_answers(info.get("port")):
+                return info["url"]
+            done = self.run("studio", str(self.project), "--port", "0", "--no-browser")
+            try:
+                info = json.loads(done.stdout)
+            except ValueError:
+                info = None
+            if done.returncode or not isinstance(info, dict) or not studio_answers(info.get("port")):
+                reason = done.stderr.strip().splitlines()[-1:] or ["It does not answer"]
+                raise RuntimeError(reason[0][-800:])
+            return info["url"]
+
     def work(self):
         """Runs one after another. Several slider moves in a row become one run."""
         while not self.closing.is_set():
@@ -151,6 +168,20 @@ class Canvas:
             if not self.clients and time.time() - quiet > IDLE:
                 break
         self.closing.set()
+
+
+def studio_answers(port):
+    """A process with the noted number may be a different program by now, so ask who is there."""
+    if not isinstance(port, int):
+        return False
+    link = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        link.request("GET", "/ping")
+        return json.loads(link.getresponse().read()).get("app") == "open3dbuilds-studio"
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
+        return False
+    finally:
+        link.close()
 
 
 def number(value, low=-1e6, high=1e6):
@@ -230,16 +261,23 @@ def handler(canvas, token):
                 return self.reply(
                     200, {"app": "open3dbuilds", "pid": os.getpid(), "viewers": canvas.clients}
                 )
+            if name == "studio/":
+                return self.studio(url.query)
             published = releases(canvas.project)
-            if published and name == "studio/":
-                page = (published[-1] / "index.html").read_bytes()
-                live = b'data-live="1"'
-                return self.reply(200, page.replace(b'data-live="0"', live, 1), "text/html", INLINE)
             if name == "studio/history":
                 return self.reply(200, history(published))
             if published and name.startswith("file/"):
                 return self.download(published[-1], name[5:])
             return self.reply(404, {"error": "Unknown address"})
+
+        def studio(self, query):
+            """Notes, downloads and tools need the Studio server, so the page saved with a version is not enough."""
+            try:
+                address = canvas.studio()
+            except (OSError, RuntimeError) as exc:
+                text = f"The Studio could not start: {exc}\nIn the terminal: t3build studio {canvas.project}\n"
+                return self.reply(503, text.encode("utf-8"), "text/plain")
+            return self.reply(302, b"", "text/plain", Location=address + (f"?{query}" if query else ""))
 
         def download(self, version, name):
             report = read_json(version / "files" / "report.json", {})

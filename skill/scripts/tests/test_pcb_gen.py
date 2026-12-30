@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import csv
 import os
+import re
 import shutil
 import json
 import subprocess
@@ -78,7 +79,7 @@ class TestPcbGen(unittest.TestCase):
         self.assertTrue(st["ok"])
         self.assertTrue(st["available"])
         self.assertEqual(st["binary"], str(self.binary))
-        self.assertEqual(st["version"], "t3-pcb 0.1.0 (pure-rust)")
+        self.assertEqual(st["version"], "t3-pcb 0.2.0 (pure-rust)")
         self.assertGreaterEqual(len(st["templates"]), 2)
         ids = {t["id"] for t in st["templates"]}
         self.assertIn("pwm_motor_controller", ids)
@@ -313,6 +314,120 @@ class TestPcbGen(unittest.TestCase):
         self.assertEqual({pcb_gen._rail(v) for v in ("3V3", "+3.3V", "3V30")}, {3.3})
         self.assertIsNone(pcb_gen._rail("5V_ENABLE"))
 
+    def test_common_rail_shorts_fail_preflight(self):
+        pairs = (("VCC_5V", "GND"), ("12V_IN", "GND"), ("VBAT+", "GND"), ("5V", "GROUND"), ("5V", "GND1"),
+                 ("3.3 V", "GND"), ("V+", "V-"), ("5V", "3V3"), ("+5.0V", "PWR_GND"), ("VMOT", "VNEG"),
+                 ("VCC_3V3", "5V_IN"))
+        for first, second in pairs:
+            with self.subTest(first=first, second=second), tempfile.TemporaryDirectory() as tmp:
+                spec = {"name": "s", "components": [
+                    {"name": "J1", "type": "pinheader", "pinCount": 2, "lcsc": "C124375",
+                     "pinLabels": [first, second]}],
+                    "traces": [{"from": ".J1 > .pin1", "to": ".J1 > .pin2"}]}
+                result = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+                self.assertFalse(result["packReady"])
+                message = f"Power rail short: J1.1 ({first}), J1.2 ({second})"
+                self.assertIn(message, result["drcWarnings"])  # Rust engine
+                self.assertIn(message, result["preflightIssues"])  # Python re-check of the files
+
+    def test_rail_names(self):
+        for expected, labels in (
+            (0, "GND|GROUND|GND1|AGND|DGND|PGND|VSS|0V|V-|VNEG|PWR_GND"),
+            (5.0, "5V|+5V|+5.0V|VCC_5V|5V_IN|VCC5V"),
+            (3.3, "3V3|3.3V|3.3 V|VCC_3V3|+3V30|V3V3"),
+            (12.0, "12V|12V_IN"),
+            ("supply", "VIN|VBAT|VBAT+|VCC|VDD|V+|VMOT|VBUS|USB_VBUS|V_IN|AVDD"),
+            (None, "5V_ENABLE|3V3_EN|VBAT_SENSE|PWM_IN|M_POS|BTN_A|SDA|EN|OUT+|D_IN|V|5V_3V3_SEL"),
+        ):
+            for label in labels.split("|"):
+                with self.subTest(label=label):
+                    self.assertEqual(pcb_gen._rail(label), expected)
+
+    def test_lcsc_catalog_rejects_wrong_parts(self):
+        for name, changes, field in (
+            ("R_SDA", {"lcsc": "C14663"}, "kind"),
+            ("R_SDA", {"value": "330", "lcsc": "C25804"}, "value"),
+            ("R_SDA", {"value": "10k", "lcsc": "C17414"}, "package"),
+            ("LED1", {"color": "red"}, "colour"),
+            ("R_SDA", {"value": "4k7 1%"}, None),
+        ):
+            with self.subTest(name=name, changes=changes), tempfile.TemporaryDirectory() as tmp:
+                spec = copy.deepcopy(pcb_gen.BOARD_TEMPLATES["sensor_breakout"])
+                next(c for c in spec["components"] if c["name"] == name).update(changes)
+                result = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+                self.assertEqual(result["packReady"], field is None, result["preflightIssues"])
+                if field:
+                    issue = next(i for i in result["preflightIssues"] if "is a" in i)
+                    self.assertIn(name, issue)
+                    self.assertIn(f"wrong {field}", issue)
+
+    def test_lcsc_catalog_covers_templates_and_reports_unknown_codes(self):
+        for template in pcb_gen.BOARD_TEMPLATES.values():
+            for part in template["components"]:
+                if part["type"] != "hole":
+                    self.assertIn(part["lcsc"], pcb_gen.LCSC_CATALOG)
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = copy.deepcopy(pcb_gen.BOARD_TEMPLATES["sensor_breakout"])
+            spec["components"][3]["lcsc"] = "C999999"
+            result = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+            self.assertTrue(result["packReady"], result["preflightIssues"])
+            self.assertEqual(result["unverifiedParts"], ["C1 (C999999)"])
+
+    def test_bom_is_formula_safe_and_descriptive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = copy.deepcopy(pcb_gen.BOARD_TEMPLATES["pwm_motor_controller"])
+            parts = {c["name"]: c for c in spec["components"]}
+            parts["R_LED"]["value"] = "=1+1"
+            parts["C_DEC"]["value"] = "@SUM(A1)"
+            result = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+            with Path(result["files"]["bomCsv"]).open(newline="") as stream:
+                values = {row["Designator"]: row["Value"] for row in csv.DictReader(stream)}
+            self.assertEqual(values["R_LED"], "'=1+1")
+            self.assertEqual(values["C_DEC"], "'@SUM(A1)")
+            self.assertEqual((values["LED1"], values["D1"], values["Q1"]), ("green LED", "B5819W", "AO3400A"))
+            with zipfile.ZipFile(result["files"]["jlcpcbOrderPack"]) as pack:
+                self.assertIn(b"\"'=1+1\"", pack.read("bom_jlcpcb.csv"))
+            self.assertNotIn("Manufacturing files changed", str(pcb_gen.mfg_summary(Path(tmp))))
+
+    def test_designator_with_formula_prefix_still_matches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = {"name": "s", "components": [
+                {"name": "-J1", "type": "pinheader", "pinCount": 2, "lcsc": "C124375"}],
+                "traces": [{"from": ".-J1 > .pin1", "to": ".-J1 > .pin2"}]}
+            result = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+            self.assertTrue(result["packReady"], result["preflightIssues"])
+            self.assertIn("\"'-J1\"", Path(result["files"]["cplCsv"]).read_text())
+
+    def test_rerun_keeps_existing_design(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            command = [sys.executable, str(SCRIPTS / "cli.py"), "pcb", "generate", tmp,
+                       "--template", "sensor_breakout", "--no-simulate"]
+
+            def run(*extra):
+                proc = subprocess.run([*command, *extra], capture_output=True, text=True, timeout=90)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                return json.loads(proc.stdout)
+
+            self.assertNotIn("enclosureSkipped", run())
+            design = Path(tmp) / "design.py"
+            design.write_text("# mine\n")
+            again = run()
+            self.assertEqual(again["enclosureSkipped"], "design.py exists (pass --force to replace)")
+            self.assertIsNone(again["enclosure"])
+            self.assertTrue(again["packReady"])
+            self.assertEqual(design.read_text(), "# mine\n")
+            self.assertTrue(run("--force")["enclosure"]["ok"])
+            self.assertNotEqual(design.read_text(), "# mine\n")
+
+    def test_bad_board_name_and_size_are_reported_separately(self):
+        part = {"name": "J1", "type": "pinheader", "pinCount": 2, "lcsc": "C124375"}
+        for spec, message in (({"name": "テスト基板"}, "invalid board name \"テスト基板\""),
+                              ({"name": "b", "widthMm": 900}, "invalid board size")):
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ValueError, message):
+                    pcb_gen.generate_pcb(Path(tmp), spec={**spec, "components": [part]}, enclosure=False,
+                                         simulate=False)
+
     def test_lcsc_mismatch(self):
         for index, changes, field in (
             (3, {"lcsc": "C23162"}, "kind"),
@@ -363,7 +478,7 @@ class TestPcbGen(unittest.TestCase):
     def test_oriented_pad_clearance(self):
         spec = copy.deepcopy(pcb_gen.BOARD_TEMPLATES["pwm_motor_controller"])
         parts = {p["name"]: p for p in spec["components"]}
-        parts["R_GATE"].update(footprint="0805")
+        parts["R_GATE"].update(footprint="0805", lcsc="C17408")
         for name in ("R_EN", "R_GATE", "Q1"):
             parts[name]["pcbRotation"] = 45
         with tempfile.TemporaryDirectory() as tmp:
@@ -413,6 +528,159 @@ class TestPcbGen(unittest.TestCase):
                 self.assertEqual(pcb_gen.ensure_t3_pcb(), cache)
                 self.assertEqual(pcb_gen.find_t3_pcb(), cache)
                 self.assertEqual(subprocess.check_output([str(cache), "--version"], text=True).strip(), pcb_gen.VERSION)
+
+    def test_imu_servo_controller_full_pack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp)
+            result = pcb_gen.generate_pcb(proj, template="imu_servo_controller", simulate=False)
+            self.assertEqual(result["version"], "0.2.0")
+            self.assertTrue(result["packReady"], result["preflightIssues"])
+            self.assertEqual(result["unverifiedParts"], [])
+            self.assertEqual(result["drcWarnings"], [])
+            self.assertTrue(result["enclosure"]["ok"])
+            self.assertEqual((result["gridMm"], result["clearanceMm"]), (0.125, 0.15))
+            self.assertEqual(result["routedTraces"], len(pcb_gen.BOARD_TEMPLATES["imu_servo_controller"]["traces"]))
+            self.assertTrue(pcb_gen.mfg_summary(proj)["packReady"])
+            files = result["files"]
+            records = json.loads(Path(files["circuitJson"]).read_text())
+            ports = {x["pcb_port_id"]: x for x in records if x["type"] == "pcb_port"}
+            routes = [x for x in records if x["type"] == "pcb_trace"]
+            self.assertEqual({x["net"] for x in routes}, {x["net"] for x in records if x["type"] == "source_net"})
+            self.assertEqual({p for p, x in ports.items() if not x["no_connect"]},
+                             {p for t in routes for p in t["connectsTo"]})
+            self.assertEqual(sum(t["widthMm"] == 1.0 for t in routes), 24)
+            self.assertEqual({t["widthMm"] for t in routes}, {0.15, 0.18, 0.25, 0.6, 1.0})
+            for i in range(1, 13):
+                self.assertEqual(ports[f"J_S{i}.2"]["net"], ports["J_PWR.1"]["net"])
+                self.assertEqual(ports[f"J_S{i}.3"]["net"], ports["J_PWR.2"]["net"])
+                self.assertEqual(ports[f"J_S{i}.1"]["net"], ports[f"U1.{i+5 if i<=8 else i+6}"]["net"])
+            self.assertNotEqual(ports["J_PWR.1"]["net"], ports["U1.28"]["net"])
+            self.assertEqual(ports["U1.27"]["net"], ports["U2.14"]["net"])
+            self.assertEqual(ports["U1.26"]["net"], ports["U2.13"]["net"])
+            for trace in routes:
+                for endpoint, pad in zip((trace["route"][0], trace["route"][-1]), trace["connectsTo"]):
+                    for axis in ("x", "y"):
+                        self.assertAlmostEqual(endpoint[axis], ports[pad][axis], places=6)
+            pcb = Path(files["kicadPcb"]).read_text()
+            self.assertEqual(pcb.count("(pad "), len(ports) + 4)
+            self.assertEqual(pcb.count('(layer "F.CrtYd")'), 3)
+            for footprint, count in (("TSSOP-28", 28), ("LGA-14", 14), ("SOT223", 4)):
+                lib = Path(files["kicadPcb"]).parent / "T3.pretty" / (footprint + ".kicad_mod")
+                self.assertEqual(lib.read_text().count("(pad "), count)
+            svg = ET.parse(files["pcbSvg"])
+            self.assertEqual(len(svg.findall(".//*[@class='pin-1']")), 3)
+            model = json.loads((proj / "inputs/pcb_spec.json").read_text())
+            self.assertEqual(len(model["mountingHoles"]), 4)
+            parts = {x["ref"]: x for x in model["components"]}
+            self.assertEqual([parts[k]["height"] for k in ("U1", "U2", "U3")], [1.2, 0.87, 1.8])
+            self.assertEqual(parts["U2"]["bbox"], [-8.5, 7.75, -5.5, 10.25])
+            self.assert_widths(files, routes)
+
+    def assert_widths(self, files, routes):
+        # Compare strokes, not just aperture declarations: an unused definition
+        # could otherwise conceal a plotter emitting every route with one tool.
+        pcb = Path(files["kicadPcb"]).read_text()
+        svg = ET.parse(files["pcbSvg"])
+        expected = []
+        with zipfile.ZipFile(files["gerbersZip"]) as pack:
+            job = json.loads(pack.read("Gerber_job.gbrjob"))
+            self.assertEqual(job["Header"]["GenerationSoftware"]["Version"], "0.2.0")
+            for layer in ("B.Cu", "F.Cu"):
+                data = pack.read(layer.replace(".", "_") + ".gbr").decode()
+                tools = {code: float(w) for code, w in re.findall(r"%ADD(\d+)C,([\d.]+)\*%", data)}
+                region, active, strokes = False, None, []
+                for line in data.splitlines():
+                    if line in ("G36*", "G37*"):
+                        region = line == "G36*"
+                    elif re.fullmatch(r"D\d+\*", line):
+                        active = tools[line[1:-1]]
+                    elif not region and line.endswith("D01*"):
+                        strokes.append(active)
+                widths = [t["widthMm"] for t in routes for a, b in zip(t["route"], t["route"][1:])
+                          if a["layer"] == b["layer"] == layer]
+                self.assertEqual(strokes, widths)
+                expected.extend(widths)
+        actual = [float(v) for v in re.findall(r"\(segment [^\n]+?\(width ([\d.]+)\)", pcb)]
+        self.assertCountEqual(actual, expected)
+        self.assertEqual([float(n.attrib["stroke-width"]) for n in svg.findall(".//{*}path")], expected)
+
+    def test_dip_qfn_tssop_and_custom_pads(self):
+        for kind, fields, expected, count in (
+            ("dip", {"pinCount": 40, "rowSpacingMm": 17.78}, "thru_hole circle", 40),
+            ("qfn", {"pinCount": 16, "exposedPadMm": [1.2, 1.5]}, "smd rect", 17),
+            ("tssop", {"pinCount": 28, "pitchMm": 0.65}, "smd rect", 28),
+            ("custom", {"pads": [{"num": 7, "name": "SENSE", "x": -1.25, "y": 0.75, "w": 0.5, "h": 0.25},
+                                 {"num": 9, "x": 1.25, "y": 0.75, "w": 1.5, "h": 2, "drill": 0.8}],
+                        "pcbRotation": 37, "heightMm": 3.7}, "thru_hole rect", 2),
+        ):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                part = dict(name="U1", type=kind, lcsc="C999991", **fields)
+                if kind != "custom":
+                    part["noConnect"] = list(range(2, count))
+                start = "SENSE" if kind == "custom" else "pin1"
+                end = {"custom": "pin9", "qfn": "EP"}.get(kind, f"pin{count}")
+                spec = {"widthMm": 60, "heightMm": 60, "components": [part],
+                        "traces": [{"from": f".U1 > .{start}", "to": f".U1 > .{end}"}]}
+                result = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+                self.assertTrue(result["packReady"], result["preflightIssues"])
+                self.assertEqual(result["unverifiedParts"], ["U1 (C999991)"])
+                self.assertEqual(result["gridMm"], {"dip": 0.5, "qfn": 0.125}.get(kind, 0.25))
+                pcb = Path(result["files"]["kicadPcb"]).read_text()
+                self.assertEqual(pcb.count("(pad "), count)
+                self.assertIn(expected, pcb)
+                if kind == "dip":
+                    self.assertIn("(drill 0.85)", pcb)
+                    self.assertIn("(size 1.6 1.6)", pcb)
+                    self.assertIn("C0.850000", (Path(result["files"]["gerberDir"]) / "drill-L1-L2.drl").read_text())
+                if kind == "custom":
+                    self.assertIn('(pad "7" smd rect (at -1.250000 -0.750000 37)', pcb)
+                    data = json.loads(Path(result["files"]["circuitJson"]).read_text())
+                    route = next(x["route"] for x in data if x["type"] == "pcb_trace")
+                    self.assertEqual([(p["x"], p["y"]) for p in (route[0], route[-1])],
+                                     [(p["x"], p["y"]) for p in data if p["type"] == "pcb_port"])
+                    model = json.loads((Path(tmp) / "inputs/pcb_spec.json").read_text())
+                    self.assertEqual(model["components"][0]["height"], 3.7)
+                if kind == "qfn":
+                    self.assertIn('(pad "17" smd rect', pcb)
+                    self.assertIn("(size 1.2 1.5)", pcb)
+
+    def test_power_widths_and_explicit_overrides(self):
+        parts = [dict(name=name, type="pinheader", pinCount=4, pcbX=x, lcsc="C124378", pcbRotation=90,
+                      pinLabels=["+5V", "GND", "PWM", "SDA"]) for name, x in (("J1", -8), ("J2", 8))]
+        traces = [{"from": f".J1 > .pin{i}", "to": f".J2 > .pin{i}"} for i in range(1, 5)]
+        traces[0]["widthMm"] = 1.2
+        traces[2]["widthMm"] = 0.15
+        spec = dict(components=parts, traces=traces, traceWidthMm=0.32, powerWidthMm=0.9,
+                    clearanceMm=0.18, gridMm=0.2)
+        with tempfile.TemporaryDirectory() as tmp:
+            res = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+            self.assertTrue(res["packReady"], res["preflightIssues"])
+            self.assertEqual((res["gridMm"], res["clearanceMm"]), (0.2, 0.18))
+            records = json.loads(Path(res["files"]["circuitJson"]).read_text())
+            routes = [r for r in records if r["type"] == "pcb_trace"]
+            self.assertEqual([t["widthMm"] for t in routes], [1.2, 0.9, 0.15, 0.32])
+            self.assert_widths(res["files"], routes)
+            for trace in routes:
+                self.assertEqual({p["width"] for p in trace["route"]}, {trace["widthMm"]})
+
+    def test_native_csv_and_no_connect_are_explicit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            part = dict(name="-U", type="custom", lcsc="C99911", value=" +1", pads=[
+                dict(num=i, x=i, w=0.5, h=0.4) for i in range(1, 4)])
+            spec = dict(components=[part], traces=[{"from": ".-U > .pin1", "to": ".-U > .pin2"}])
+            source = Path(tmp) / "input.json"
+            source.write_text(json.dumps(spec))
+            data = json.loads(subprocess.check_output([str(self.binary), str(source), tmp], text=True))
+            self.assertIn("unconnected pin -U.3", data["drcWarnings"])
+            for key in ("bomCsv", "cplCsv"):
+                with Path(data["files"][key]).open(newline="") as stream:
+                    row = next(csv.DictReader(stream))
+                    self.assertEqual(row["Designator"], "'-U")
+                    if key == "bomCsv":
+                        self.assertEqual(row["Value"], "' +1")
+            part["noConnect"] = [1]
+            with self.assertRaisesRegex(ValueError, "noConnect pin"):
+                pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
 
 
 if __name__ == "__main__":

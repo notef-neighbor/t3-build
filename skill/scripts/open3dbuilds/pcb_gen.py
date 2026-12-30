@@ -23,10 +23,83 @@ SOURCE = Path(__file__).resolve().parents[1] / "t3_pcb"
 EXE = "t3-pcb.exe" if os.name == "nt" else "t3-pcb"
 LOCAL_BIN = Path.home() / ".local" / "bin" / EXE
 CACHE_BIN = Path.home() / ".cache" / "open3dbuilds" / "t3-pcb" / EXE
-VERSION = "t3-pcb 0.1.0 (pure-rust)"
+VERSION = "t3-pcb 0.2.0 (pure-rust)"
 ENGINE = "t3-pcb (rust)"
 
-# Ready-to-manufacture real-part reference board templates (with real LCSC/JLCPCB part numbers!)
+
+def _imu_servo_controller() -> dict:
+    """12-channel routing example. Bus width is illustrative, not a motor current rating."""
+    parts, traces = [], []
+
+    def part(ref, kind, x, y, code, **attributes):
+        parts.append(dict(name=ref, type=kind, pcbX=x, pcbY=y, lcsc=code, **attributes))
+
+    def connect(*pins, width=None):
+        for start, end in zip(pins, pins[1:]):
+            edge = {"from": "." + start.replace(".", " > ."), "to": "." + end.replace(".", " > .")}
+            if width is not None:
+                edge["widthMm"] = width
+            traces.append(edge)
+
+    # NXP PCA9685, TSSOP28 pinout (section 6). LED12..15 are unused.
+    outputs = [f"PWM{i}" for i in range(16)]
+    part("U1", "tssop", 0, -3, "C2678753", value="PCA9685PW,118", pinCount=28, pitchMm=0.65,
+         bodyWidthMm=4.4, bodyHeightMm=9.7, noConnect=[19, 20, 21, 22],
+         pinLabels=["A0", "A1", "A2", "A3", "A4", *outputs[:8], "VSS", *outputs[8:],
+                    "OE", "A5", "EXTCLK", "SCL", "SDA", "VDD"])
+    # Bosch BST-BMI270-DS000-08 §§7.2.3, 8.3. Use the actual rectangular
+    # land pattern (2.325 x 1.825 mm center spacing), not generic QFN lands.
+    part("U2", "lga", -7, 9, "C2836813", value="BMI270", pinCount=14, pitchMm=0.5,
+         sideCounts=[4, 3, 4, 3], bodyWidthMm=3.0, bodyHeightMm=2.5, rowSpacingMm=2.325,
+         padWidthMm=0.475, padHeightMm=0.25, noConnect=[2, 3, 4, 9, 10, 11],
+         pinLabels=["SDO", "ASDx", "ASCx", "INT1", "VDDIO", "GNDIO", "GND",
+                    "VDD", "INT2", "OCSB", "OSDO", "CSB", "SCL", "SDA"])
+    part("U3", "sot223", 18, -1, "C6186", value="AMS1117-3.3",
+         pinLabels=["GND", "3V3", "5V", "TAB"])
+    part("J_I2C", "pinheader", 3, 17, "C124378", pinCount=4, pinLabels=["3V3", "SDA", "SCL", "GND"])
+    part("J_PWR", "pinheader", 18, -16.27, "C124375", pcbRotation=270, pinCount=2, pinLabels=["5V", "GND"])
+    for ref, x, y, rotation in (("C_PWM", 3, 3.5, 0), ("C_IO", -7.5, 6.25, 0), ("C_IMU", -4, 8, 270)):
+        part(ref, "capacitor", x, y, "C14663", footprint="0603", value="100nF", pcbRotation=rotation)
+    for ref, x, y in (("C_IN", 21, -7), ("C_OUT", 17, 5.5)):
+        part(ref, "capacitor", x, y, "C15850", footprint="0805", value="10uF")
+    for ref, x in (("R_SDA", 1.75), ("R_SCL", 4.25)):
+        part(ref, "resistor", x, 12, "C23162", footprint="0603", value="4.7k", pcbRotation=90)
+    for i, (x, y) in enumerate(((-28, -18), (28, -18), (-28, 18), (28, 18)), 1):
+        parts.append(dict(name=f"MH{i}", type="hole", diameter=3.2, pcbX=x, pcbY=y))
+
+    # Motor supply bypasses the 3.3 V regulator. Keep both supply and return wide.
+    previous = "J_PWR"
+    for i in reversed(range(12)):
+        ref = f"J_S{i+1}"
+        part(ref, "pinheader", (i-7.5)*3, -15, "C5116482", pinCount=3, pcbRotation=270,
+             pinLabels=[outputs[i], "5V", "GND"])
+        connect(f"{previous}.5V", f"{ref}.5V", width=1.0)
+        connect(f"{previous}.GND", f"{ref}.GND", width=1.0)
+        connect(f"U1.{outputs[i]}", f"{ref}.pin1")
+        previous = ref
+    connect("J_PWR.5V", "C_IN.pin1", "U3.5V")
+    connect("J_PWR.GND", "C_IN.pin2", "U3.GND", "C_OUT.pin2", "J_I2C.GND")
+    connect("U3.3V3", "U3.TAB", "C_OUT.pin1", "C_PWM.pin1", "R_SCL.pin1", "R_SDA.pin1", "J_I2C.3V3")
+    connect("C_PWM.pin2", "C_OUT.pin2")
+    connect("J_I2C.SDA", "R_SDA.pin2", "U1.SDA")
+    connect("J_I2C.SCL", "R_SCL.pin2", "U1.SCL")
+    connect("R_SDA.pin2", "U2.SDA")
+    connect("R_SCL.pin2", "U2.SCL")
+    # Straps, logic power and local decoupling use narrow IC fanouts.
+    connect("C_PWM.pin1", "U1.VDD", width=0.18)
+    connect("C_PWM.pin2", "U1.EXTCLK", "U1.A5", "U1.OE", width=0.18)
+    connect("U1.A4", "U1.A3", "U1.A2", "U1.A1", "U1.A0", "C_IO.pin2", width=0.18)
+    connect("U1.VSS", "J_S8.GND", width=0.18)
+    connect("C_IO.pin2", "C_IMU.pin2", "C_PWM.pin2")
+    connect("C_IO.pin1", "C_IMU.pin1", "R_SDA.pin1")
+    connect("U2.SDO", "C_IO.pin2", "U2.GNDIO", "U2.GND", "C_IMU.pin2", width=0.15)
+    connect("U2.VDDIO", "C_IO.pin1", width=0.15)
+    connect("U2.CSB", "C_IMU.pin1", "U2.VDD", width=0.15)
+    return dict(name="t3_imu_servo_controller", label="12-channel PCA9685 + BMI270 I2C servo controller",
+                widthMm=64, heightMm=44, components=parts, traces=traces)
+
+
+# Reference templates with LCSC/JLCPCB part numbers.
 BOARD_TEMPLATES: dict[str, dict] = {
     "pwm_motor_controller": {
         "name": "t3_pwm_motor_controller",
@@ -151,6 +224,7 @@ BOARD_TEMPLATES: dict[str, dict] = {
             {"from": ".SW_ACT > .pin2", "to": ".SW_B > .pin2"},
         ],
     },
+    "imu_servo_controller": _imu_servo_controller(),
 }
 
 
@@ -210,8 +284,12 @@ def ensure_t3_pcb(*, rebuild: bool = False) -> Path:
                     cmd = [rustc, "--edition=2021", "-C", "opt-level=1", "-C", "panic=abort",
                            str(SOURCE / "src/main.rs"), "-o", str(binary)]
                 else:
-                    cmd = [cargo, "build", "--release", "--offline", "--locked", "--target-dir", tmp,
-                           "--manifest-path", str(SOURCE / "Cargo.toml")]
+                    # Cargo needs a writable lockfile when the bundled version changes.
+                    # Keep the offline build entirely inside the install staging directory.
+                    shutil.copyfile(SOURCE / "Cargo.toml", Path(tmp) / "Cargo.toml")
+                    shutil.copytree(SOURCE / "src", Path(tmp) / "src")
+                    cmd = [cargo, "build", "--release", "--offline", "--target-dir", tmp,
+                           "--manifest-path", str(Path(tmp) / "Cargo.toml")]
                     binary = Path(tmp) / "release" / EXE
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
                 if proc.returncode or not _usable(binary):
@@ -238,7 +316,37 @@ def status() -> dict:
 
 
 # LCSC header positions. C492401 is XFCN PZ254V-11-02P, not a four-way header.
-_HEADER_PINS = {"C124375": 2, "C492401": 2, "C124378": 4, "C124381": 8, "C2337": 40}
+_IC_PINS = {"C2678753": 28, "C2836813": 14, "C6186": 4}
+_HEADER_PINS = {"C5116482": 3, "C124375": 2, "C492401": 2, "C124378": 4, "C124381": 8, "C2337": 40}
+# LCSC code -> (kind, nominal value / model / colour, package), for parts used by the templates
+# and common JLCPCB basic parts. A code that is not listed is reported as unverified, not rejected.
+LCSC_CATALOG: dict[str, tuple[str, str, str]] = {
+    **{code: ("resistor", value, "0603") for code, value in (
+        ("C21189", "0"), ("C22775", "100"), ("C22962", "220"), ("C23138", "330"), ("C23179", "470"),
+        ("C21190", "1k"), ("C4190", "2.2k"), ("C23162", "4.7k"), ("C23186", "5.1k"), ("C25804", "10k"),
+        ("C25803", "100k"))},
+    **{code: ("resistor", value, "0805") for code, value in (("C17408", "100"), ("C17513", "1k"), ("C17414", "10k"))},
+    "C14663": ("capacitor", "100nF", "0603"),
+    "C15849": ("capacitor", "1uF", "0603"),
+    "C19702": ("capacitor", "10uF", "0603"),
+    "C49678": ("capacitor", "100nF", "0805"),
+    "C15850": ("capacitor", "10uF", "0805"),
+    "C2286": ("led", "red", "0603"),
+    "C72041": ("led", "blue", "0603"),
+    "C72043": ("led", "green", "0603"),
+    "C8598": ("diode", "B5819W", "sod123"),
+    "C81598": ("diode", "1N4148W", "sod123"),
+    "C2480": ("diode", "SS14", "sma"),
+    "C8678": ("diode", "SS34", "sma"),
+    "C22452": ("diode", "SS54", "sma"),
+    "C20917": ("mosfet", "AO3400A", "sot23"),
+    "C8545": ("mosfet", "2N7002", "sot23"),
+    "C2678753": ("tssop", "PCA9685PW,118", "TSSOP-28"),
+    "C2836813": ("lga", "BMI270", "LGA-14"),
+    "C6186": ("sot223", "AMS1117-3.3", "SOT223"),
+    **{code: ("pinheader", f"{pins} pins", "") for code, pins in _HEADER_PINS.items()},
+}
+
 _PACK_INPUTS = ("bom_jlcpcb.csv", "cpl_jlcpcb.csv", "circuit.json", "gerbers.zip", "jlcpcb_order_pack.zip")
 
 
@@ -283,17 +391,45 @@ def _check_placements(rows, records, issues):
             issues.append(f"CPL {ref}: Layer must be Top or Bottom")
 
 
+_GROUND = re.compile(r"[ADPS]?GND\d*|GROUND\d*|VSS[AD]?\d*|0V|V-|VNEG|V?BAT-")
+_SUPPLY = re.compile(r"[AD]?V(?:CC|DD)\d?|VCCIO|VDDIO|VIN|VBUS|VBAT|VSYS|VMOT|VMOTOR|VM|VPWR|VSUPPLY|V\+|BAT\+")
+_VOLTAGE = re.compile(r"(?:AVCC|DVCC|AVDD|DVDD|VCC|VDD|VIN|VBUS|VBAT|VSYS|V)?\+?(\d+(?:\.\d+)?V|\d+V\d+)(?:IN|OUT)?")
+# Words that may accompany a rail name. Anything else (ENABLE, SENSE, EN ...) makes it a signal.
+_QUALIFIERS = {"IN", "OUT", "USB", "PWR", "POWER", "SYS", "RAIL", "MOTOR", "MOT", "BUS", "SUPPLY", "BAT",
+               "A", "D", "IO", "CORE", "MCU", "SENSOR", "LOGIC", "MAIN", "EXT"}
+
+
 def _rail(label):
-    name = label.strip().upper().removeprefix("+")
-    if name in {"GND", "AGND", "DGND", "PGND", "VSS", "0V"}:
+    """0 for ground, volts for a named supply, "supply" for an unnamed one, None for a signal."""
+    name = re.sub(r"\s+", "", str(label)).upper()
+    if _GROUND.fullmatch(name):
         return 0
-    if name in {"VCC", "VDD", "VIN", "VBUS", "VBAT"}:
+    negative = name.startswith("-")
+    name = name.removeprefix("-").removeprefix("+")
+    if len(name) > 2 and name.endswith("+") and name != "BAT+":
+        name = name[:-1]
+    tokens = [t.removeprefix("+") for t in re.split(r"[_/-]", name) if t]
+    if not negative and _SUPPLY.fullmatch("".join(tokens)):
         return "supply"
-    if re.fullmatch(r"[0-9]+(?:\.[0-9]+V|V[0-9]*)", name):
-        voltage = float(name.removesuffix("V").replace("V", "."))
-        if voltage > 0 and math.isfinite(voltage):
-            return voltage
-    return None
+    ground, supply, volts = False, False, set()
+    for token in tokens:
+        named = _VOLTAGE.fullmatch(token)
+        if _GROUND.fullmatch(token):
+            ground = True
+        elif _SUPPLY.fullmatch(token):
+            supply = True
+        elif named:
+            volts.add(float(named[1].removesuffix("V").replace("V", ".")))
+        elif token not in _QUALIFIERS:
+            return None
+    if ground:
+        return None if supply or volts else 0
+    if volts:
+        value = volts.pop()
+        if volts or value <= 0 or not math.isfinite(value):
+            return None
+        return -value if negative else value
+    return "supply" if supply and not negative else None
 
 
 def _check_rails(records, issues):
@@ -337,25 +473,78 @@ def _check_rails(records, issues):
             issues.append("Power rail short: " + ", ".join(pin for _, pin in pins))
 
 
+# Tolerance, voltage, power and dielectric notes that may follow a nominal value.
+_RATING = re.compile(r"±?\d+(?:\.\d+)?%|\d+(?:\.\d+)?V|\d+(?:\.\d+)?m?W|X[57]R|C0G|NP0|Y5V", re.I)
+
+
 def _part_value(value, kind):
-    # Preserve SI case (milli vs mega), but accept e.g. 10 kΩ, 10K and 10000.
-    text = re.sub(r"\s+", "", str(value)).replace("µ", "u").replace("μ", "u")
-    unit = {"resistor": r"(?:[rRΩΩ]|[Oo][Hh][Mm][Ss]?)?", "capacitor": "[fF]?"}.get(kind, "")
+    # Preserve SI case (milli vs mega), but accept e.g. 10 kΩ, 10K, 4k7 and 10000.
+    words = [w for w in re.split(r"[\s/,]+", str(value)) if w and not _RATING.fullmatch(w)]
+    text = "".join(words).replace("µ", "u").replace("μ", "u")
+    unit = {"resistor": r"(?:[rRΩΩ]|[Oo][Hh][Mm][Ss]?)?", "capacitor": "[fF]?"}.get(kind, "")
+    power = {"": 0, "p": -12, "n": -9, "u": -6, "m": -3, "k": 3, "K": 3, "M": 6, "G": 9, "R": 0, "r": 0}
     match = re.fullmatch(r"(\d+(?:\.\d+)?)([pnumkKMG]?)" + unit, text)
     if match:
-        power = {"": 0, "p": -12, "n": -9, "u": -6, "m": -3, "k": 3, "K": 3, "M": 6, "G": 9}
         return Decimal(match[1]).scaleb(power[match[2]])
+    infix = re.fullmatch(r"(\d+)([pnukKMGRr])(\d+)" + unit, text)
+    if infix:
+        return Decimal(f"{infix[1]}.{infix[3]}").scaleb(power[infix[2]])
     return text.casefold()
 
 
-def _check_supplier_parts(rows, records, issues):
+_FORMULA = ("=", "+", "-", "@")
+
+
+def _cell(value: str) -> str:
+    """Keep a spreadsheet from running a BOM/CPL cell as a formula."""
+    return "'" + value if value.lstrip().startswith(_FORMULA) else value
+
+
+def _uncell(value: str) -> str:
+    return value[1:] if value.startswith("'") and value[1:].lstrip().startswith(_FORMULA) else value
+
+
+def _compact(text) -> str:
+    return re.sub(r"[-\s]", "", str(text)).casefold()
+
+
+def _catalog_mismatch(code, row, part):
+    """(wrong fields, checkable) of one BOM row against the catalog entry of its LCSC code."""
+    kind, nominal, package = LCSC_CATALOG[code]
+    actual = "pinheader" if part.get("ftype") == "simple_pin_header" else part.get("ftype")
+    if actual != kind:
+        return ["kind"], True
+    wrong, checkable = [], True
+    value = str(row.get("Value") or "")
+    if kind in ("resistor", "capacitor"):
+        given = _part_value(value, kind)
+        if isinstance(given, str):
+            checkable = False
+        elif given != _part_value(nominal, kind):
+            wrong.append("value")
+    elif kind == "led":
+        colors = set(re.findall(r"red|green|blue|yellow|orange|white", value.casefold()))
+        if colors and nominal not in colors:
+            wrong.append("colour")
+    elif kind in ("diode", "mosfet"):
+        models = {_compact(v) for k, v, _ in LCSC_CATALOG.values() if k == kind}
+        if _compact(value) in models and _compact(value) != _compact(nominal):
+            wrong.append("model")
+    if package and _compact(row.get("Footprint")) != _compact(package):
+        wrong.append("package")
+    return wrong, checkable
+
+
+def _check_supplier_parts(rows, records, issues) -> list[str]:
+    """Append wrong-part issues; return the parts whose LCSC code could not be verified."""
     components = {x["name"]: x for x in records if x.get("type") == "source_component"}
     groups = defaultdict(dict)
+    wrong_parts, unverified = [], []
     for row in rows:
         code = (row.get("JLCPCB Part #") or "").strip()
         if not code:
             continue
-        for ref in re.split(r"[,;\s]+", (row.get("Designator") or "").strip()):
+        for ref in re.split(r"[,;\s]+", _uncell((row.get("Designator") or "").strip())):
             part = components.get(ref, {})
             prefix = re.split(r"[\d_]", ref, 1)[0].upper()
             kind = part.get("ftype") or prefix
@@ -364,15 +553,60 @@ def _check_supplier_parts(rows, records, issues):
             groups[code][ref] = {
                 "kind": (kind, row.get("Comment"), prefix if prefix in ("R", "C", "L") else ""),
                 "value": (_part_value(row.get("Value"), kind), _part_value(part.get("value"), kind)),
-                "package": tuple(re.sub(r"[-\s]", "", str(v)).casefold()
-                                 for v in (row.get("Footprint"), part.get("footprint"))),
+                "package": tuple(_compact(v) for v in (row.get("Footprint"), part.get("footprint"))),
                 "pin count": part.get("pin_count"),
             }
+            if not part:
+                continue
+            if code not in LCSC_CATALOG:
+                unverified.append(f"{ref} ({code})")
+                continue
+            wrong, checkable = _catalog_mismatch(code, row, part)
+            if not checkable:
+                unverified.append(f"{ref} ({code}, value {row.get('Value')!r})")
+            if wrong:
+                listed_kind, nominal, package = LCSC_CATALOG[code]
+                actual = "pinheader" if part.get("ftype") == "simple_pin_header" else part.get("ftype")
+                wrong_parts.append(
+                    f"LCSC {code} is a {f'{nominal} {listed_kind} {package}'.strip()}, but {ref} is a "
+                    f"{row.get('Value')} {actual} {row.get('Footprint')} (wrong {', '.join(wrong)})")
     for code, parts in groups.items():
         fields = [key for key in next(iter(parts.values()))
                   if len({part[key] for part in parts.values()}) > 1]
         if fields:
             issues.append(f"LCSC {code}: conflicting {', '.join(fields)} for {', '.join(parts)}")
+    issues.extend(wrong_parts)
+    return unverified
+
+
+def _finish_csv(files: dict, board_spec) -> None:
+    """Give diodes, LEDs and MOSFETs a descriptive BOM value and neutralise formula cells."""
+    listed = board_spec.get("components") if isinstance(board_spec, dict) else None
+    specs = {c.get("name"): c for c in listed or [] if isinstance(c, dict)}
+    for key, columns in (("bomCsv", ("Designator", "Comment", "Value", "Footprint", "JLCPCB Part #")),
+                         ("cplCsv", ("Designator",))):
+        path = Path(files[key])
+        with path.open(encoding="utf-8", newline="") as stream:
+            reader = csv.DictReader(stream)
+            fields, rows = reader.fieldnames, list(reader)
+        for row in rows:
+            if key == "bomCsv" and row["Value"] == row["Comment"]:  # the engine had no value
+                kind = row["Comment"]
+                part = specs.get(_uncell(row["Designator"]), {})
+                entry = LCSC_CATALOG.get(row["JLCPCB Part #"])
+                listed_value = entry[1] if entry and entry[0] == kind else None
+                if kind == "led":
+                    color = part.get("color") or listed_value
+                    row["Value"] = f"{color} LED" if color else kind
+                elif kind in ("diode", "mosfet"):
+                    row["Value"] = str(part.get("model") or part.get("partNumber") or part.get("mpn")
+                                       or listed_value or kind)
+            for column in columns:
+                row[column] = _cell(row[column])
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields, quoting=csv.QUOTE_ALL, lineterminator="\r\n")
+            writer.writeheader()
+            writer.writerows(rows)
 
 
 def preflight(project: Path) -> dict:
@@ -382,11 +616,12 @@ def preflight(project: Path) -> dict:
     issues = []
     parts = {}
     bom_rows = []
+    unverified = []
     try:
         with (mfg / "bom_jlcpcb.csv").open(encoding="utf-8-sig", newline="") as f:
             bom_rows = list(csv.DictReader(f, strict=True))
             for row in bom_rows:
-                refs = (row.get("Designator") or "").strip()
+                refs = _uncell((row.get("Designator") or "").strip())
                 code = (row.get("JLCPCB Part #") or "").strip()
                 if not refs or not re.fullmatch(r"C[0-9]+", code):
                     issues.append(f"BOM {refs or '(unnamed)'}: missing or invalid JLCPCB Part #")
@@ -403,7 +638,7 @@ def preflight(project: Path) -> dict:
     try:
         with (mfg / "cpl_jlcpcb.csv").open(encoding="utf-8-sig", newline="") as f:
             placements = list(csv.DictReader(f, strict=True))
-        if Counter(row["Designator"] for row in placements) != Counter(parts.keys()):
+        if Counter(_uncell(row["Designator"]) for row in placements) != Counter(parts.keys()):
             issues.append("CPL designators differ from BOM")
     except (OSError, ValueError, KeyError, csv.Error) as exc:
         issues.append(f"Invalid CPL: {exc}")
@@ -414,14 +649,17 @@ def preflight(project: Path) -> dict:
             raise ValueError("expected an array of circuit elements")
         _check_placements(placements, records, issues)
         _check_rails(records, issues)
-        _check_supplier_parts(bom_rows, records, issues)
-        pins = _HEADER_PINS.copy()
+        unverified = _check_supplier_parts(bom_rows, records, issues)
+        pins = {**_HEADER_PINS, **_IC_PINS}
         if Counter(x["name"] for x in records if x.get("type") == "source_component") != Counter(parts.keys()):
             issues.append("BOM designators differ from circuit")
         connections = Counter(tuple(sorted(x["connected_source_port_ids"])) for x in records if x.get("type") == "source_trace")
         routed = Counter()
         routed_ports = set()
         ports = {x["pcb_port_id"] for x in records if x.get("type") == "pcb_port"}
+        no_connect = {x["pcb_port_id"] for x in records if x.get("type") == "pcb_port"
+                      and x.get("no_connect") is True and x.get("net") == 0}
+        actual_pins = Counter(port.rsplit(".", 1)[0] for port in ports)
         for x in records:
             kind = x.get("type", "")
             if re.search("error|warning", kind, re.I):
@@ -441,8 +679,10 @@ def preflight(project: Path) -> dict:
             supplied = (x.get("supplier_part_numbers") or {}).get("jlcpcb")
             if supplied and code not in supplied:
                 issues.append(f"{ref}: BOM {code} differs from circuit part")
-            if x.get("ftype") == "simple_pin_header":
+            if x.get("ftype") == "simple_pin_header" or x.get("ftype") in _PACKAGE_HEIGHTS or code in _IC_PINS:
                 count = x.get("pin_count")
+                if count != actual_pins[ref]:
+                    issues.append(f"{ref}: pinCount {count} differs from {actual_pins[ref]} PCB pads")
                 if not count or pins.setdefault(code, count) != count:
                     issues.append(f"{ref}: pinCount {count} conflicts with {code} ({pins.get(code)} pins)")
         if not routed:
@@ -451,8 +691,10 @@ def preflight(project: Path) -> dict:
             issues.append("Routed traces differ from specified connections")
         if not ports:
             issues.append("No PCB ports")
-        elif ports - routed_ports:
-            issues.append("Unrouted PCB ports: " + ", ".join(sorted(ports - routed_ports)))
+        elif ports - routed_ports - no_connect:
+            issues.append("Unrouted PCB ports: " + ", ".join(sorted(ports - routed_ports - no_connect)))
+        if no_connect & routed_ports:
+            issues.append("Routed noConnect pins: " + ", ".join(sorted(no_connect & routed_ports)))
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         issues.append(f"Invalid circuit.json: {exc}")
 
@@ -475,7 +717,8 @@ def preflight(project: Path) -> dict:
     except (OSError, KeyError, zipfile.BadZipFile) as exc:
         issues.append(f"Incomplete manufacturing pack: {exc}")
 
-    report = {"version": 3, "ok": not issues, "packReady": not issues, "issues": issues, "sha256": hashes, "mtimeNs": mtimes}
+    report = {"version": 4, "ok": not issues, "packReady": not issues, "issues": issues,
+              "unverifiedParts": unverified, "sha256": hashes, "mtimeNs": mtimes}
     (mfg / "preflight.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
 
@@ -489,8 +732,8 @@ def _read_preflight(mfg: Path) -> tuple[bool, list]:
             return False, report["issues"] or ["Preflight failed"]
         if report.get("mtimeNs") != _pack_mtimes(mfg) or report.get("sha256") != _pack_hashes(mfg):
             return False, ["Manufacturing files changed since preflight"]
-        if report.get("version") != 3:
-            # Old reports predate placement or electrical checks. Validate matching files without changing them.
+        if report.get("version") != 4:
+            # Old reports predate placement, electrical or part catalog checks. Validate matching files without changing them.
             records = json.loads((mfg / "circuit.json").read_text(encoding="utf-8"))
             issues = []
             with (mfg / "cpl_jlcpcb.csv").open(encoding="utf-8-sig", newline="") as stream:
@@ -502,6 +745,39 @@ def _read_preflight(mfg: Path) -> tuple[bool, list]:
         return True, []
     except (OSError, ValueError, KeyError, TypeError, AttributeError, csv.Error):
         return False, ["Missing or invalid preflight report or manufacturing files"]
+
+
+# Estimated maximum Z envelopes in mm. X/Y come from the rotated KiCad
+# F.Fab outline (or the pad envelope for older generated footprints).
+_PACKAGE_HEIGHTS = {
+    "soic": 1.75, "sop": 1.75, "tssop": 1.2, "ssop": 2.0, "msop": 1.1,
+    "qfn": 1.0, "dfn": 1.0, "lga": 1.0, "qfp": 3.4, "lqfp": 1.6, "tqfp": 1.2,
+    "dip": 5.3, "sot223": 1.8, "to252": 2.5, "custom": 2.0,
+}
+
+
+def _package_heights(project, board_spec):
+    parts = {c["name"]: c for c in board_spec["components"] if c["type"] in _PACKAGE_HEIGHTS or "pads" in c}
+    if not parts:
+        return
+    spec = easyeda._load_spec(project)
+    plugs = {p["ref"] for p in spec["connectors"]}
+    for item in spec["components"]:
+        c = parts.get(item["ref"])
+        if not c or item["heightSource"] == "user":
+            continue
+        height = _PACKAGE_HEIGHTS.get(c["type"], 2.0)
+        if c.get("lcsc") == "C2836813":
+            height = 0.87
+        if c.get("type") == "custom" and item["heightSource"] == "package":
+            height = item["height"]
+        height = float(c.get("heightMm", height))
+        item.update(height=height, heightSource="package" if c["type"] != "custom" or "heightMm" in c
+                    else item["heightSource"], keepout=height >= 2 or item["ref"] in plugs)
+        if item["heightSource"] != "default":
+            warning = f"{item['ref']}: height unknown, 2.0 mm assumed"
+            spec["warnings"] = [w for w in spec["warnings"] if w != warning]
+    easyeda._write_spec(project, easyeda.validate_spec(spec))
 
 
 def generate_pcb(
@@ -546,11 +822,17 @@ def generate_pcb(
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip().splitlines()[-8:]
         raise ValueError("PCB generation failed: " + " | ".join(detail))
+    # circuit from-pcb and the BOM read colours and channel types from here.
+    source_text = input_path.read_text(encoding="utf-8")
+    if input_path != mfg_dir / "board_spec.json":
+        (mfg_dir / "board_spec.json").write_text(source_text, encoding="utf-8")
 
     raw = json.loads(proc.stdout)
     if raw.get("ok") is not True or raw.get("engine") != ENGINE:
         raise ValueError("Invalid t3-pcb response")
     files = raw.get("files") or {}
+    board_spec = json.loads(source_text)
+    _finish_csv(files, board_spec)
 
     # Package JLCPCB-ready gerbers.zip + complete jlcpcb_order_pack.zip!
     gerber_files = [Path(p) for p in files.get("gerberFiles") or [] if Path(p).is_file()]
@@ -583,17 +865,23 @@ def generate_pcb(
     # Chain straight into T3 Build ECAD -> MCAD (import .kicad_pcb -> pcb_spec.json -> auto-enclosure!)
     import_result = None
     enclosure_result = None
+    enclosure_skipped = None
     kpcb = files.get("kicadPcb")
     if kpcb and Path(kpcb).is_file():
         import_result = easyeda.import_pcb(proj, Path(kpcb))
+        _package_heights(proj, board_spec)
         if enclosure:
-            enclosure_result = easyeda.scaffold_enclosure(proj, force=force_enclosure)
+            design = proj / "design.py"
+            if (design.exists() or design.is_symlink()) and not force_enclosure:
+                enclosure_skipped = "design.py exists (pass --force to replace)"
+            else:
+                enclosure_result = easyeda.scaffold_enclosure(proj, force=force_enclosure)
 
     # Chain straight into ngspice 47 power-tree simulation!
     sim_result = None
     if simulate and circuit_mod.find_ngspice() and import_result:
         try:
-            sim_result = circuit_mod.simulate_pcb_power_tree(proj, supply_v=5.0)
+            sim_result = circuit_mod.simulate_pcb_power_tree(proj)
         except Exception as exc:
             sim_result = {"ok": False, "error": str(exc)}
 
@@ -601,7 +889,9 @@ def generate_pcb(
         "ok": True,
         "packReady": report["packReady"],
         "preflightIssues": report["issues"],
+        "unverifiedParts": report["unverifiedParts"],
         "engine": raw["engine"],
+        **{key: raw[key] for key in ("version", "gridMm", "clearanceMm", "routingMs", "nets", "traces")},
         "vias": raw["vias"],
         "elapsedMs": raw["elapsedMs"],
         "board": raw.get("board"),
@@ -612,7 +902,9 @@ def generate_pcb(
         "files": files,
         "imported": bool(import_result and import_result.get("ok")),
         "enclosure": enclosure_result,
-        "circuitSim": {"ok": sim_result.get("ok"), "verdict": sim_result.get("verdict"), "metrics": sim_result.get("metrics")} if isinstance(sim_result, dict) else None,
+        **({"enclosureSkipped": enclosure_skipped} if enclosure_skipped else {}),
+        "circuitSim": {key: sim_result.get(key) for key in ("ok", "verdict", "metrics", "checks", "error")
+                       if key in sim_result} if isinstance(sim_result, dict) else None,
     }
 
 

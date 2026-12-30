@@ -39,6 +39,12 @@
    ```
    *(First-time setup installs an isolated Python 3.12 CAD/FEA/MuJoCo engine via `uv` — takes ~1–3 min and ~1.5 GB.)*
 
+   **Updating an existing install (1 command):**
+   ```bash
+   t3build update skill
+   ```
+   *(Studio's top bar and `t3build doctor` notify you automatically when a new version is published; users on `v0.1.x` can re-run the 1-line `install.sh` / `install.ps1` command once.)*
+
 2. **Verify your setup**
    ```bash
    t3build doctor
@@ -94,11 +100,13 @@ No 3D printer yet? Export `.3mf`, `.stl`, or `.step` in 1 click and upload direc
 
 ---
 
-## PCB Generation (`t3-pcb`)
+## PCB Generation (`t3-pcb` v0.2.0)
 
-The native Rust router uses a 0.5 mm grid, two copper layers, 0.25 mm tracks, and 0.65/0.30 mm vias. Supply a JSON board spec with `name`, `widthMm`, `heightMm`, `components`, and `traces` (millimetres from board centre, positive Y up — see generated `pcb_mfg/board_spec.json` for a full example). Supported parts include 2.54 mm headers, resistors, capacitors, LEDs, diodes, SOT-23 MOSFETs, and unplated mounting holes.
+The native Rust router (`t3-pcb`, zero external crates, zero Node.js) routes two-layer PCBs on an **adaptive fine-pitch grid (`0.5 mm`, `0.25 mm`, or `0.125 mm` auto-selected or set via `gridMm`)** with **variable per-trace & high-current power widths** (`0.127–5.0 mm` via `widthMm`, `traceWidthMm`, `powerWidthMm`) and `0.65/0.30 mm` vias.
 
-Use `t3build pcb generate` for ZIP packaging, preflight safety checks (power-rail shorts, LCSC part consistency, oriented pad clearance, CPL bounds), SPICE power simulation, and auto-fitted enclosure generation. Always inspect `packReady`, `preflightIssues`, part polarity, placement rotations, track current ratings, and fab rules before ordering.
+Supported native packages include **SOIC/SOP, TSSOP/SSOP/MSOP (e.g. PCA9685), QFN/DFN/LGA with exposed thermal pad (e.g. BMI270, RP2040), QFP/LQFP/TQFP, DIP (including 40-pin Raspberry Pi Pico), SOT-223/TO-252, SOT-23 MOSFETs, 0603/0805 R/C, LEDs, diodes, 2.54 mm pin headers, mounting holes, and arbitrary `custom` pad arrays** (`pads: [{name, x, y, w, h, drill?}]`). Supply a JSON board spec with `name`, `widthMm`, `heightMm`, `components`, and `traces` (millimetres from board centre, positive Y up — see generated `pcb_mfg/board_spec.json` for a full example).
+
+Use `t3build pcb generate` for ZIP packaging, preflight safety checks (normalized power-rail shorts, LCSC catalog consistency, oriented pad clearance, CPL bounds), board-aware SPICE power simulation, and auto-fitted enclosure generation. Always inspect `packReady`, `preflightIssues`, part polarity, placement rotations, track current ratings, and fab rules before ordering.
 
 ---
 
@@ -112,46 +120,59 @@ The installed skill (`~/.agents/skills/open3dbuilds`) works automatically via CL
 
 ## Quick CLI Reference
 
+Run these examples from a fresh directory with the companion engines installed. Firmware runs as a native program on your computer. Only flash code you trust.
+
 ```bash
-# Health check & companion engine updater
+# Health check & 1-command self-update (skill + t3-pcb + companion engines)
 t3build doctor
-t3build update
+# Update T3 Build skill & rebuild t3-pcb to the latest release:
+# t3build update skill
+# Update companion engines (mujoco, ngspice, easyeda, pcb):
+# t3build update
 
 # Parametric CAD workflow
 t3build init ./my-gearbox --example gears
 t3build build ./my-gearbox
 t3build verify ./my-gearbox
 
-# Real MuJoCo 4.2 mechanism & drop physics
+# Simulate the mechanism and optionally open the live physics server
 t3build physics ./my-gearbox --mode mechanism --rpm 60
-t3build live-physics ./my-gearbox --no-browser
+# t3build live-physics ./my-gearbox --no-browser
+# t3build live-physics ./my-gearbox --stop
 
-# Real ngspice SPICE motor driver & PCB power-tree co-simulation
+# Simulate a motor driver with ngspice
 t3build circuit simulate ./my-gearbox --preset n20_6v --supply-v 6.0 --pwm-duty 75
-t3build circuit from-pcb ./my-pcb-case --supply-v 5.0
 
-# 1-Prompt Code -> PCB (JLCPCB Gerbers/BOM/CPL + KiCad + ngspice + Auto-Enclosure)
+# Generate manufacturing files, a KiCad board and a matching enclosure
 t3build pcb generate ./my-controller --template pwm_motor_controller
 t3build build ./my-controller
 
-# Other templates, custom JSON spec, and standalone Rust binary
-t3build pcb generate ./sensor --template sensor_breakout
-t3build pcb generate ./pocket --template smart_pocket_gadget
-t3build pcb generate ./custom --spec-file board_spec.json
-t3-pcb board_spec.json ./raw-manufacturing
-
-# EasyEDA Pro / KiCad PCB -> Enclosure & outline export
-t3build easyeda import ./my-pcb-case --file board.kicad_pcb --enclosure
+# Import that KiCad board into a separate case project and simulate its power tree
+t3build easyeda import ./my-pcb-case --file ./my-controller/pcb_mfg/kicad/t3_pwm_motor_controller.kicad_pcb --enclosure
+t3build circuit from-pcb ./my-pcb-case --supply-v 5.0
 t3build easyeda export-outline ./my-pcb-case
+
+# Reuse the generated spec with the CLI or the standalone Rust binary
+t3build pcb generate ./custom --spec-file ./my-controller/pcb_mfg/board_spec.json
+t3-pcb ./my-controller/pcb_mfg/board_spec.json ./raw-manufacturing
+
+# Other templates (including PCA9685 TSSOP-28 + BMI270 LGA-14 IMU/servo controller) and virtual firmware
+t3build pcb generate ./sensor --template sensor_breakout
+t3build pcb generate ./imu-servo --template imu_servo_controller
+t3build pcb generate ./pocket --template smart_pocket_gadget
+t3build firmware status ./pocket
+t3build firmware flash ./pocket --lang c
+t3build firmware step ./pocket --btn btn_a --ticks 3 --dt-ms 16.5 --png ./screen.png
 
 # Sculta 4-view studio PNG, 2D SVG blueprint & 20-format conversion
 t3build sculta render ./my-gearbox --size 1200 --view quad
 t3build sculta draw ./my-gearbox
 t3build sculta convert ./my-gearbox --to usdz,obj,blend
 
-# Launch Full-Viewport Studio or export zero-network inline HTML
-t3build studio ./my-gearbox
+# Export a standalone preview, then open Studio
 t3build preview-html ./my-gearbox
+t3build studio ./my-gearbox
+# When finished with Studio, run t3build close ./my-gearbox
 ```
 
 ---

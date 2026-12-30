@@ -4,8 +4,8 @@ Supports four workflows in T3 Build:
 1. Real-part electro-mechanical motor driver simulation (USB-C / LiPo supply, AO3400 / IRLZ44N MOSFET
    PWM stage, 1N5819 flyback diode, N20 / 130 / 370 DC motor R-L-back-EMF model) with thermal,
    overcurrent, and flyback checks + direct steady-state RPM & torque output for MuJoCo 4.2 Live.
-2. Auto-synthesized power-tree & load SPICE simulation directly from an imported EasyEDA / KiCad PCB
-   (`pcb_spec.json`), inspecting real regulator, charger, boost, MOSFET, and decoupling parts.
+2. Power-tree SPICE simulation of the project's board: from its own netlist for boards generated
+   here, otherwise a generic model from part names that never passes.
 3. Custom SPICE netlist evaluation (`inputs/circuit.cir`) returning multi-channel waveforms.
 4. Gadget rail, LED, and GPIO transient checks for firmware feedback.
 """
@@ -44,6 +44,7 @@ MOTOR_PRESETS: dict[str, dict] = {
         "driverPart": "AO3400A NMOS + 1N5819 Schottky",
         "rdsOnOhm": 0.048,
         "maxDriverMw": 600.0,
+        "vdsMaxV": 30.0,
     },
     "dc130_5v": {
         "id": "dc130_5v",
@@ -59,6 +60,7 @@ MOTOR_PRESETS: dict[str, dict] = {
         "driverPart": "AO3400A NMOS + 1N5819 Schottky",
         "rdsOnOhm": 0.048,
         "maxDriverMw": 800.0,
+        "vdsMaxV": 30.0,
     },
     "ga370_12v": {
         "id": "ga370_12v",
@@ -74,6 +76,7 @@ MOTOR_PRESETS: dict[str, dict] = {
         "driverPart": "IRLZ44N Logic MOSFET + SS34",
         "rdsOnOhm": 0.025,
         "maxDriverMw": 1500.0,
+        "vdsMaxV": 55.0,
     },
 }
 
@@ -142,12 +145,24 @@ def status(project: Path | None = None) -> dict:
     return result
 
 
+def _reject_constant(name: str):
+    raise ValueError(f"{name} is not valid JSON")
+
+
+def _finite(name: str, value, low: float, high: float) -> float:
+    number = float(value)
+    if not math.isfinite(number) or not low <= number <= high:
+        raise ValueError(f"{name} must be a number between {low:g} and {high:g}, got {value}")
+    return number
+
+
 def load_result(project: Path) -> dict | None:
     path = Path(project) / "circuit_sim.json"
     if not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        # Studio's JSON.parse rejects NaN and Infinity, so such a file is treated as absent.
+        data = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
         return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
@@ -157,7 +172,7 @@ def _save_result(project: Path, result: dict) -> Path:
     proj = Path(project)
     proj.mkdir(parents=True, exist_ok=True)
     out = proj / "circuit_sim.json"
-    out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    out.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     return out
 
 
@@ -246,14 +261,12 @@ def simulate_motor_driver(
     if spec is None:
         raise ValueError(f"Unknown motor preset {preset!r}. Choose from: {', '.join(MOTOR_PRESETS)}")
 
-    v_sup = float(supply_v if supply_v is not None else spec["ratedV"])
-    if not 1.8 <= v_sup <= 36.0:
-        raise ValueError("supply_v must be between 1.8 V and 36.0 V")
-    duty = max(0.0, min(100.0, float(pwm_duty)))
-    freq = max(200.0, min(50000.0, float(pwm_freq_hz)))
-    load_nm = max(0.0, float(load_torque_mnm)) / 1000.0
-    limit_ma = max(50.0, float(current_limit_ma))
-    dur_ms = max(2.0, min(200.0, float(duration_ms)))
+    v_sup = _finite("supply_v", supply_v if supply_v is not None else spec["ratedV"], 1.8, 36.0)
+    duty = _finite("pwm_duty", pwm_duty, 0.0, 100.0)
+    freq = max(200.0, min(50000.0, _finite("pwm_freq_hz", pwm_freq_hz, 0.0, 1e9)))
+    load_nm = _finite("load_torque_mnm", load_torque_mnm, 0.0, 10000.0) / 1000.0
+    limit_ma = max(50.0, _finite("current_limit_ma", current_limit_ma, 0.0, 1e9))
+    dur_ms = max(2.0, min(200.0, _finite("duration_ms", duration_ms, 0.0, 1e9)))
 
     ra = spec["raOhm"]
     la_h = spec["laMh"] * 1e-3
@@ -406,6 +419,18 @@ quit
         checks.append({
             "id": "flyback_ok", "status": "pass",
             "label": f"Inductive kickback clamped ({peak_vdrain:.2f} V peak)",
+        })
+
+    # 1.5 x rated is a generous ceiling for brushed gearmotors before brushes and gears suffer.
+    if v_sup > spec["ratedV"] * 1.5:
+        checks.append({
+            "id": "motor_overvoltage", "status": "fail",
+            "label": f"Motor over-voltage: {v_sup:g} V on a {spec['ratedV']:g} V motor (max {spec['ratedV'] * 1.5:g} V)",
+        })
+    if max(v_sup, peak_vdrain) > spec["vdsMaxV"]:
+        checks.append({
+            "id": "fet_vds", "status": "fail",
+            "label": f"MOSFET Vds exceeded: {max(v_sup, peak_vdrain):.1f} V > {spec['vdsMaxV']:g} V rating",
         })
 
     if stalled:
@@ -588,217 +613,623 @@ quit
     return result
 
 
-def main(argv: list[str]) -> dict:
-    """CLI entrypoint for `t3build circuit ...`."""
-    import argparse
-
-    parser = argparse.ArgumentParser(prog="t3build circuit", description="ngspice electronic circuit & co-simulation")
-    sub = parser.add_subparsers(dest="sub", required=True)
-
-    p_st = sub.add_parser("status", help="Check ngspice availability and last simulation")
-    p_st.add_argument("project", type=Path, nargs="?")
-
-    p_sim = sub.add_parser("simulate", help="Run real SPICE PWM motor driver transient simulation")
-    p_sim.add_argument("project", type=Path)
-    p_sim.add_argument("--preset", choices=tuple(MOTOR_PRESETS), default="n20_6v")
-    p_sim.add_argument("--supply-v", type=float, default=None)
-    p_sim.add_argument("--pwm-duty", type=float, default=75.0)
-    p_sim.add_argument("--pwm-freq", type=float, default=2000.0)
-    p_sim.add_argument("--load-torque", type=float, default=18.0, help="Mechanical load torque in mN·m")
-    p_sim.add_argument("--current-limit", type=float, default=1500.0, help="Supply current limit in mA")
-    p_sim.add_argument("--no-diode", action="store_true", help="Omit flyback Schottky diode (test kickback fault)")
-    p_sim.add_argument("--duration-ms", type=float, default=12.0)
-
-    p_pcb = sub.add_parser("from-pcb", help="Auto-synthesize and simulate SPICE power tree from pcb_spec.json")
-    p_pcb.add_argument("project", type=Path)
-    p_pcb.add_argument("--supply-v", type=float, default=5.0)
-    p_pcb.add_argument("--load-duty", type=float, default=65.0)
-
-    p_net = sub.add_parser("netlist", help="Run a custom .cir SPICE netlist file")
-    p_net.add_argument("project", type=Path)
-    p_net.add_argument("--file", type=Path, required=True)
-    p_net.add_argument("--probe", action="append", default=[])
-
-    args = parser.parse_args(argv)
-    if args.sub == "status":
-        return status(args.project)
-    if args.sub == "simulate":
-        return simulate_motor_driver(
-            args.project,
-            preset=args.preset,
-            supply_v=args.supply_v,
-            pwm_duty=args.pwm_duty,
-            pwm_freq_hz=args.pwm_freq,
-            load_torque_mnm=args.load_torque,
-            current_limit_ma=args.current_limit,
-            flyback_diode=not args.no_diode,
-            duration_ms=args.duration_ms,
-        )
-    if args.sub == "from-pcb":
-        return simulate_pcb_power_tree(args.project, supply_v=args.supply_v, load_duty=args.load_duty)
-    code = args.file.read_text(encoding="utf-8", errors="replace")
-    return simulate_custom_netlist(args.project, code, probes=args.probe or None)
+LDO_LABEL = re.compile(r"AMS1117|LM1117|AP2112|AP7361|ME6211|XC6206|RT9013|HT73\d\d|SPX3819|MIC5219|TLV7\d|LDO")
+DEFAULT_BUS_V = 5.0
+LOGIC_V = 3.3
+DISPLAY_A = 0.040  # typical small I2C/SPI display module
+GPIO_R_OHM = 25.0
+RESISTOR_RATING_W = {"0603": 0.1, "0805": 0.125}
+# Conventional indicator forward voltages; real parts vary with current and bin.
+LED_VF = {"red": 2.0, "yellow": 2.0, "orange": 2.0, "green": 2.1, "blue": 2.9, "white": 2.9}
+PWR_WINDOW_S = 0.004  # skips the input ramp; leaves three whole 2 ms PWM periods up to 10 ms
 
 
+def _spec_records(spec: dict) -> list[dict]:
+    """Ports and connections as written in a board spec, in the shape of circuit.json."""
+    records: list[dict] = []
+    pins: dict[str, list[tuple[str, str]]] = {}
+    for part in spec.get("components") or []:
+        name, kind = str(part.get("name")), part.get("type")
+        if kind == "hole":
+            continue
+        aliases = {"led": ["cathode", "anode"], "diode": ["cathode", "anode"],
+                   "mosfet": ["gate", "source", "drain"]}.get(kind, [])
+        count = int(part.get("pinCount", 4)) if kind == "pinheader" else 3 if kind == "mosfet" else 2
+        labels = [str(v) for v in part.get("pinLabels") or []]
+        pins[name] = []
+        for i in range(min(count, 128)):
+            label = labels[i] if i < len(labels) else aliases[i] if i < len(aliases) else ""
+            alias = aliases[i] if i < len(aliases) else ""
+            pins[name].append((label, alias))
+            records.append({"type": "source_port", "source_port_id": f"{name}.{i + 1}", "name": label})
 
-def simulate_pcb_power_tree(project: Path, *, supply_v: float = 5.0, load_duty: float = 65.0) -> dict:
-    """Auto-generate and simulate a real SPICE power-tree netlist from the project's `pcb_spec.json`."""
+    def endpoint(selector):
+        name, _, pin = str(selector).partition(">")
+        name, pin = name.strip().lstrip("."), pin.strip().lstrip(".")
+        for i, (label, alias) in enumerate(pins.get(name, [])):
+            if pin and pin in (f"pin{i + 1}", label, alias):
+                return f"{name}.{i + 1}"
+        return None
+
+    for trace in spec.get("traces") or []:
+        a, b = endpoint(trace.get("from")), endpoint(trace.get("to"))
+        if a and b:
+            records.append({"type": "source_trace", "connected_source_port_ids": [a, b]})
+    return records
+
+
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _load_wiring(proj: Path, spec: dict | None) -> dict | None:
+    """The netlist of the board in pcb_mfg, or None when it does not describe the imported board."""
+    from . import pcb_gen  # pcb_gen imports this module
+
+    mfg = proj / "pcb_mfg"
+    records = _read_json(mfg / "circuit.json")
+    if not isinstance(records, list):
+        return None
+    try:
+        board = next(r for r in records if r.get("type") == "pcb_board")
+        parts = {r["name"]: {**r, "pins": {}} for r in records if r.get("type") == "source_component"}
+        if spec is not None:
+            source = spec.get("source") or {}
+            refs = {c.get("ref") for c in (spec.get("components") or []) + (spec.get("connectors") or [])}
+            size = (spec.get("board") or {}).get("size")
+            if source.get("file") != f"{board['name']}.kicad_pcb" or refs != set(parts):
+                return None
+            if size and (abs(size[0] - board["width"]) > 0.1 or abs(size[1] - board["height"]) > 0.1):
+                return None
+        kicad = mfg / "kicad" / f"{board['name']}.kicad_pcb"
+        # The engine writes KiCad before circuit.json, so a newer board was edited by hand.
+        if kicad.is_file() and kicad.stat().st_mtime_ns > (mfg / "circuit.json").stat().st_mtime_ns + 2_000_000_000:
+            return None
+        nets = {r["source_port_id"]: r.get("net", 0) for r in records if r.get("type") == "pcb_port"}
+        for r in records:
+            if r.get("type") == "source_port":
+                pin = r["source_port_id"]
+                parts[pin.rsplit(".", 1)[0]]["pins"][r["pin_number"]] = {"label": r["name"], "net": nets[pin]}
+
+        hazards: list[str] = []
+        pcb_gen._check_rails(records, hazards)
+        hazards += [r["message"] for r in records if r.get("type") == "drc_warning"
+                    and r["message"].startswith(("Power rail short", "short circuit"))]
+        board_spec = _read_json(mfg / "board_spec.json")
+        extra: dict[str, dict] = {}
+        if isinstance(board_spec, dict):
+            extra = {c.get("name"): c for c in board_spec.get("components") or [] if c.get("type") != "hole"}
+            if set(extra) == set(parts):
+                pcb_gen._check_rails(_spec_records(board_spec), hazards)
+            else:
+                extra = {}
+        for name, part in parts.items():
+            part["color"] = str(extra.get(name, {}).get("color") or "")
+            part["pChannel"] = str(extra.get(name, {}).get("channelType") or "").lower().startswith("p")
+            code = next(iter((part.get("supplier_part_numbers") or {}).get("jlcpcb") or []), "")
+            catalog = pcb_gen.LCSC_CATALOG.get(code)
+            if part["ftype"] == "led" and not part["color"] and catalog and catalog[0] == "led":
+                part["color"] = catalog[1]
+        report = _read_json(mfg / "preflight.json")
+        preflight = list(report.get("issues") or []) if isinstance(report, dict) else []
+        hazards += [i for i in preflight if str(i).startswith(("Power rail short", "drc_warning: short circuit"))
+                    and str(i).removeprefix("drc_warning: ") not in hazards]
+        return {"name": board["name"], "parts": parts, "hazards": list(dict.fromkeys(hazards)),
+                "preflight": [str(i) for i in preflight]}
+    except (StopIteration, KeyError, TypeError, AttributeError, ValueError, IndexError, OSError) as exc:
+        raise ValueError(f"Unreadable board netlist in {mfg}: {exc!r}. Run pcb generate again.") from exc
+
+
+def _new_model() -> dict:
+    return {"rails": [], "elements": [], "ldo": None, "hazards": [], "checks": [], "assumptions": []}
+
+
+def _wired_model(wiring: dict, supply_v: float | None) -> dict:
+    """Turn the board's own connections into SPICE rails and elements."""
+    from . import pcb_gen
+
+    model = _new_model()
+    parts = wiring["parts"]
+    model["hazards"] = list(wiring["hazards"])
+    labels: dict[int, list[str]] = {}
+    header_nets: set[int] = set()
+    for part in parts.values():
+        for pin in part["pins"].values():
+            if pin["net"]:
+                labels.setdefault(pin["net"], []).append(pin["label"])
+                if part["ftype"] == "simple_pin_header":
+                    header_nets.add(pin["net"])
+    ground: set[int] = set()
+    rail_v: dict[int, float] = {}
+    for net, names in labels.items():
+        roles = [(pcb_gen._rail(n), n) for n in names]
+        if any(role == 0 for role, _ in roles):
+            ground.add(net)
+            continue
+        found = [(role, n) for role, n in roles if role is not None]
+        if not found:
+            continue
+        nominal = next((role for role, _ in found if role != "supply"), None)
+        if nominal is None or 4.5 <= nominal <= 5.5:
+            volts = DEFAULT_BUS_V if supply_v is None else supply_v
+        elif 3.0 <= nominal <= 3.6 and supply_v is not None and 3.0 <= supply_v <= 3.6:
+            volts = supply_v
+        else:
+            volts = abs(nominal)
+        rail_v[net] = volts
+        name = "/".join(dict.fromkeys(n for _, n in found))
+        model["rails"].append({"key": str(net), "net": net, "name": name, "volts": volts,
+                               "logic": nominal is not None and 3.0 <= nominal <= 3.6, "capUf": 0.0,
+                               "external": False})
+
+    index = {name: i for i, name in enumerate(parts)}  # designators may hold "-", node names may not
+
+    def node(net, ref="", num=0):
+        if not net:
+            return f"x{index[ref]}_{num}"
+        return "0" if net in ground else f"n{net}"
+
+    by_kind = {kind: [p for p in parts.values() if p["ftype"] == kind]
+               for kind in ("resistor", "capacitor", "led", "diode", "mosfet", "simple_pin_header")}
+
+    def two(part):
+        a, b = part["pins"][1], part["pins"][2]
+        return a["net"], b["net"]
+
+    def volts_of(net):
+        return 0.0 if net in ground else rail_v.get(net)
+
+    resistors: dict[int, list[int]] = {}
+    for part in by_kind["resistor"]:
+        a, b = two(part)
+        ohms = pcb_gen._part_value(part["value"], "resistor")
+        if isinstance(ohms, str):
+            model["checks"].append({"id": "value_unreadable", "status": "warn",
+                                    "label": f"{part['name']}: resistance {part['value']!r} is unreadable, left out"})
+            continue
+        ohms = float(ohms)
+        va, vb = volts_of(a), volts_of(b)
+        if ohms <= 1.0 and va is not None and vb is not None and va != vb:
+            model["hazards"].append(f"Power rail short: {part['name']} ({part['value']}) bridges {va:g} V and {vb:g} V")
+        model["elements"].append({"type": "R", "ref": part["name"], "a": node(a, part["name"], 1),
+                                  "b": node(b, part["name"], 2), "ohms": max(ohms, 1e-3),
+                                  "rating": RESISTOR_RATING_W.get(part["footprint"])})
+        if a and b and a != b:
+            resistors.setdefault(a, []).append(b)
+            resistors.setdefault(b, []).append(a)
+
+    for part in by_kind["capacitor"]:
+        a, b = two(part)
+        farads = pcb_gen._part_value(part["value"], "capacitor")
+        if isinstance(farads, str) or not a or not b or a == b:
+            continue
+        rail = next((r for r in model["rails"] if {a, b} - ground == {r["net"]} and {a, b} & ground), None)
+        if rail:
+            rail["capUf"] += float(farads) * 1e6
+        elif float(farads) > 0:
+            model["elements"].append({"type": "C", "ref": part["name"], "a": node(a), "b": node(b),
+                                      "farads": float(farads)})
+
+    def header_drivers(start):
+        """Signal nets reachable through resistors that a header can drive from outside."""
+        seen, todo, found = set(), [start], []
+        while todo:
+            net = todo.pop()
+            if not net or net in seen or net in ground or net in rail_v:
+                continue
+            seen.add(net)
+            if net in header_nets:
+                found.append(net)
+            todo += resistors.get(net, [])
+        return found
+
+    driven: dict[int, str] = {}
+    for part in by_kind["led"]:
+        cathode, anode = two(part)
+        color = part["color"].lower()
+        vf = LED_VF.get(color, 2.1)
+        model["elements"].append({"type": "LED", "ref": part["name"], "a": node(anode, part["name"], 2),
+                                  "b": node(cathode, part["name"], 1), "vf": vf, "color": color})
+        if anode in rail_v and cathode in ground:
+            model["hazards"].append(f"{part['name']}: LED directly across the supply without a series resistor")
+        for net in header_drivers(anode):
+            driven[net] = "source"
+        for net in header_drivers(cathode):
+            driven.setdefault(net, "sink")
+
+    diodes = []
+    for part in by_kind["diode"]:
+        cathode, anode = two(part)
+        diodes.append((anode, cathode))
+        if anode in rail_v and cathode in ground:
+            model["hazards"].append(f"{part['name']}: diode conducts directly from the supply to ground")
+        model["elements"].append({"type": "D", "ref": part["name"], "a": node(anode, part["name"], 2),
+                                  "b": node(cathode, part["name"], 1)})
+
+    drains = set()
+    for part in by_kind["mosfet"]:
+        gate, source, drain = (part["pins"][i]["net"] for i in (1, 2, 3))
+        p_channel = part["pChannel"]
+        if (gate in ground and not p_channel) or (gate in rail_v and p_channel) or not gate:
+            state = "off"
+        elif gate in ground or gate in rail_v:
+            state = "on"
+        else:
+            state = "pwm" if header_drivers(gate) else "off"
+        model["elements"].append({"type": "SW", "ref": part["name"], "a": node(drain, part["name"], 3),
+                                  "b": node(source, part["name"], 2), "state": state})
+        drains.add(drain)
+        va, vb = volts_of(drain), volts_of(source)
+        if state != "off" and va is not None and vb is not None and va != vb:
+            model["hazards"].append(f"Power rail short: {part['name']} switches {va:g} V directly to {vb:g} V")
+        if state == "pwm":
+            model["assumptions"].append(f"{part['name']}: gate driven by an external PWM at the load duty")
+
+    logic = next((r for r in model["rails"] if r["logic"]), None)
+    for part in by_kind["simple_pin_header"]:
+        ref = part["name"]
+        pins = [part["pins"][i] for i in sorted(part["pins"])]
+        text = " ".join([ref, *(p["label"] for p in pins)]).upper()
+        nets = [p["net"] for p in pins]
+        if len(pins) == 2 and re.search(r"(?<![A-Z])M(?:OT|_)", text) and all(nets) and nets[0] != nets[1]:
+            ohms = MOTOR_PRESETS["n20_6v"]["raOhm"]
+            model["elements"].append({"type": "R", "ref": ref, "a": node(nets[0]), "b": node(nets[1]),
+                                      "ohms": ohms, "rating": None})
+            model["assumptions"].append(f"{ref}: external motor as a stalled N20 winding, {ohms} ohm (worst case)")
+            for drain, other in (nets, nets[::-1]):
+                if drain in drains and drain not in ground and drain not in rail_v:
+                    clamped = any(a == drain and (c == other or c in rail_v) for a, c in diodes)
+                    model["checks"].append({
+                        "id": "flyback_ok" if clamped else "flyback_missing",
+                        "status": "pass" if clamped else "fail",
+                        "label": f"{ref}: flyback diode {'present' if clamped else 'missing across the switched motor'}"})
+        elif re.search(r"TFT|OLED|LCD|DISP", ref.upper()):
+            rail = next((n for n in nets if n in rail_v), None)
+            if rail is not None and any(n in ground for n in nets):
+                model["elements"].append({"type": "R", "ref": ref, "a": f"n{rail}", "b": "0",
+                                          "ohms": rail_v[rail] / DISPLAY_A, "rating": None})
+                model["assumptions"].append(f"{ref}: external display module drawing {DISPLAY_A * 1000:.0f} mA")
+
+    if driven:
+        if logic is None and "source" in driven.values():
+            logic = {"key": "gpio", "net": None, "name": "external GPIO", "volts": LOGIC_V, "logic": False,
+                     "capUf": 0.0, "external": True}
+            model["rails"].append(logic)
+        for net, direction in driven.items():
+            a = f"n{logic['net']}" if logic and logic["net"] else "ngpio"
+            model["elements"].append({"type": "R", "ref": f"GPIO_{net}", "a": a if direction == "source" else f"n{net}",
+                                      "b": f"n{net}" if direction == "source" else "0", "ohms": GPIO_R_OHM,
+                                      "rating": None, "driver": True})
+            model["assumptions"].append(
+                f"{'/'.join(dict.fromkeys(filter(None, labels[net])))}: GPIO held {'high' if direction == 'source' else 'low'}"
+                " so the LED is lit")
+
+    for rail in model["rails"]:
+        if rail["logic"]:
+            model["assumptions"].append(
+                f"{rail['name']}: no on-board regulator, fed at {rail['volts']:g} V from outside through the header")
+    model["assumptions"].append("Buttons released, I2C and other signal lines idle")
+    model["hazards"] = list(dict.fromkeys(model["hazards"]))
+    return model
+
+
+def _generic_model(refs: list[tuple[str, str]], supply_v: float | None) -> dict:
+    """A rough load model from part names when the board's wiring is not available."""
+    model = _new_model()
+    volts = DEFAULT_BUS_V if supply_v is None else supply_v
+    bus = {"key": "bus", "net": "bus", "name": "VBUS", "volts": volts, "logic": False, "capUf": 0.0,
+           "external": False}
+    model["rails"].append(bus)
+    bus["capUf"] = min(470.0, 10.0 * sum(1 for ref, _ in refs if ref.startswith("C")))
+    load = "nbus"
+    load_v = volts
+    if any(LDO_LABEL.search(label) for _, label in refs):
+        load, load_v = "nv33", LOGIC_V
+        model["ldo"] = {"in": "nbus", "out": "nv33", "capUf": 10.0}
+    for ref, label in refs:
+        amps = 0.0
+        if ref.startswith(("LED", "D_LED")) or label.startswith("LED"):
+            amps = (load_v - 2.1) / 1000
+        elif re.search(r"ESP32|ESP8266|STM32|RP2040|ATMEGA|NRF5|MCU", label) or ref.startswith("MCU"):
+            amps = 0.045
+        elif re.search(r"TFT|OLED|LCD|DISP", f"{ref} {label}"):
+            amps = DISPLAY_A
+        elif "MAX983" in label or ref.startswith(("AMP", "SPK")):
+            amps = 0.100
+        if amps > 0:
+            model["elements"].append({"type": "R", "ref": ref, "a": load, "b": "0", "ohms": load_v / amps,
+                                      "rating": None})
+            model["assumptions"].append(f"{ref}: assumed {amps * 1000:.1f} mA")
+    for ref, label in refs:
+        if ref.startswith("Q") or "AO3400" in label:
+            model["elements"] += [
+                {"type": "R", "ref": f"{ref}_load", "a": "nbus", "b": f"nsw_{len(model['elements'])}",
+                 "ohms": 45.0, "rating": None},
+                {"type": "SW", "ref": ref, "a": f"nsw_{len(model['elements'])}", "b": "0", "state": "pwm"}]
+            model["assumptions"].append(f"{ref}: assumed to switch a 45 ohm external load at the load duty")
+    model["checks"].append({
+        "id": "wiring_unverified", "status": "warn",
+        "label": "Generic power model from part names: this board's wiring is NOT checked "
+                 "(shorts and connections are unverified)"})
+    return model
+
+
+def _emit_power_netlist(model: dict, title: str, duty: float) -> tuple[str, list[str]]:
+    """Netlist plus the names of the probed vectors, in wrdata column order."""
+    on_s = 0.002 * duty / 100.0 - 10e-6  # the switch crosses its threshold on both 10 us ramps
+    pwm = "DC 3.3" if duty >= 99.5 else "DC 0" if on_s <= 0 else f"PULSE(0 3.3 2.5m 10u 10u {on_s:.6e} 2m)"
+    lines = [f"* T3 Build PCB Power Tree — {title}"]
+    lines += [f"* Assumption: {re.sub(r'[^ -~]', '?', text)}" for text in model["assumptions"]]
+    probes: list[str] = []
+    values: list[str] = []
+    nodes: set[str] = set()
+
+    def volts(a, b):
+        return f"v({a})" if b == "0" else f"v({a},{b})"
+
+    def probe(key, vector):
+        probes.append(key)
+        values.append(vector)
+
+    for k, rail in enumerate(model["rails"]):
+        load = "ngpio" if rail["external"] else f"n{rail['net']}"
+        nodes.add(load)
+        lines += [f"Vsrc{k} s{k} 0 PULSE(0 {rail['volts']:.3f} 0.2m 0.3m 0.3m 12m 20m)",
+                  f"Rsrc{k} s{k} r{k} 0.18",
+                  f"Cbus{k} r{k} 0 {max(1.0, rail['capUf']):.3f}u IC=0",
+                  f"Vload{k} r{k} {load} 0"]
+        probe(f"src{k}", f"v(s{k})")
+        probe(f"rail{k}", f"v({load})")
+        probe(f"isrc{k}", f"i(Vsrc{k})")
+        probe(f"iload{k}", f"i(Vload{k})")
+    ldo = model["ldo"]
+    if ldo:
+        nodes.add(ldo["out"])
+        lines += [f"Vpass {ldo['in']} passin 0",
+                  f"Bldo passin ldoout I=max(0,(min(3.3,v({ldo['in']})-0.25)-v(ldoout))/0.22)",
+                  f"Cldo ldoout 0 {ldo['capUf']:.1f}u IC=0",
+                  f"Vldoload ldoout {ldo['out']} 0"]
+        probe("ldoin", f"v({ldo['in']})")
+        probe("ldoout", f"v({ldo['out']})")
+        probe("ipass", "i(Vpass)")
+        probe("ildoload", "i(Vldoload)")
+    for i, el in enumerate(model["elements"]):
+        a, b = el["a"], el["b"]
+        nodes.update((a, b))
+        if a == b:
+            continue
+        tag = re.sub(r"[^A-Za-z0-9_-]", "_", el["ref"])
+        if el["type"] == "R":
+            lines.append(f"R{i} {a} {b} {el['ohms']:.6g} ; {tag}")
+            probe(f"r{i}", volts(a, b) if a != "0" else f"v({b})")
+        elif el["type"] == "C":
+            lines.append(f"C{i} {a} {b} {el['farads']:.6g} IC=0 ; {tag}")
+        elif el["type"] == "LED":
+            nodes.add(f"led{i}")
+            lines += [f"Vled{i} {a} led{i} 0 ; {tag}",
+                      f"Bled{i} led{i} {b} I=max(0,({volts(f'led{i}', b)}-{el['vf']})/10)"]
+            probe(f"led{i}", f"i(Vled{i})")
+        elif el["type"] == "D":
+            lines.append(f"D{i} {a} {b} D_GEN ; {tag}")
+        elif el["type"] == "SW":
+            drive = {"off": "DC 0", "on": "DC 3.3", "pwm": pwm}[el["state"]]
+            lines += [f"Vg{i} g{i} 0 {drive}", f"S{i} {a} {b} g{i} 0 SW_FET ; {tag}"]
+    lines += [f"Rleak_{n} {n} 0 1e9" for n in sorted(nodes - {"0"})]
+    lines += [".model SW_FET SW(Vt=1.4 Vh=0.1 Ron=0.055 Roff=1e6)",
+              ".model D_GEN D(Is=1e-5 N=1.05 Rs=0.06)",
+              "", ".control", "set wr_singlescale", "set wr_vecnames", "tran 25u 10m 0 25u uic",
+              f"wrdata pcb_wave.dat {' '.join(values)}", "quit", ".endc", ".end", ""]
+    return "\n".join(lines), probes
+
+
+def _stub_netlist(title: str, note: str, volts: float, short: bool) -> str:
+    """A replayable file for boards that are not simulated, so no older passing netlist remains."""
+    load = "Rshort rail 0 0.01" if short else "Ropen rail 0 1e9"
+    return "\n".join([
+        f"* T3 Build PCB Power Tree — {title}", f"* {re.sub(r'[^ -~]', '?', note)}",
+        f"Vsrc src 0 DC {volts:.3f}", "Rsrc src rail 0.18", load, "", ".control", "set wr_singlescale",
+        "set wr_vecnames", "tran 25u 10m 0 25u", "wrdata pcb_wave.dat v(rail) i(Vsrc)", "quit", ".endc", ".end", ""])
+
+
+def simulate_pcb_power_tree(project: Path, *, supply_v: float | None = None, load_duty: float = 65.0) -> dict:
+    """Simulate the power tree of the project's board.
+
+    A board generated here is modelled from its own netlist, and a short fails it without
+    simulating. Any other board gets a generic model that can never pass.
+    """
+    if supply_v is not None:
+        supply_v = _finite("supply_v", supply_v, 3.0, 20.0)
+    duty = _finite("load_duty", load_duty, 0.0, 100.0)
     proj = Path(project)
     spec = easyeda._load_spec(proj)
-    if spec is None:
+    wiring = _load_wiring(proj, spec)
+    if spec is None and wiring is None:
         raise ValueError("No pcb_spec.json found in this project. Import a KiCad/EasyEDA board first.")
 
-    comps = spec.get("components") or []
-    labels = [(c.get("ref", ""), (c.get("label") or c.get("package") or "").upper()) for c in comps]
-
-    has_usb = any("USB" in lbl or c.get("kind") == "usb_c" for c in (spec.get("connectors") or []) for _, lbl in [(0, "")]) or any("USB" in lbl or "CC1" in ref.upper() for ref, lbl in labels)
-    has_chg = any("CHG" in ref.upper() or "BQ24" in lbl or "TP4056" in lbl for ref, lbl in labels)
-    has_bst = any("BST" in ref.upper() or "TPS61" in lbl or "BOOST" in lbl for ref, lbl in labels)
-    has_amp = any("AMP" in ref.upper() or "MAX983" in lbl or "SPK" in ref.upper() for ref, lbl in labels)
-    has_fet = any(ref.upper().startswith("Q") or "AO3400" in lbl for ref, lbl in labels)
-    cap_count = sum(1 for ref, _ in labels if ref.upper().startswith("C"))
-    res_count = sum(1 for ref, _ in labels if ref.upper().startswith("R"))
-
-    v_in = max(3.3, min(20.0, float(supply_v)))
-    duty = max(5.0, min(100.0, float(load_duty)))
-    c_bulk_u = max(22.0, min(470.0, 22.0 + cap_count * 10.0))
-    r_3v3_load = 26.0 if not has_amp else 16.0  # ~125–200 mA logic + amp rail
-    r_aux_load = 22.0 if has_bst else 45.0
-    # The switch crosses its threshold on both 10 us ramps.
-    t_pw = 0.002 * (duty / 100.0) - 10e-6
-    pwm = "DC 3.3" if duty == 100 else f"PULSE(0 3.3 2.5m 10u 10u {t_pw:.6e} 2m)"
-
-    board_name = spec.get("source", {}).get("board") or spec.get("source", {}).get("file") or proj.name
-
-    with tempfile.TemporaryDirectory(prefix="t3build_pcb_spice_") as tmp:
-        wr_path = Path(tmp) / "pcb_wave.dat"
-        netlist = f"""* T3 Build Auto-Synthesized PCB Power Tree — {board_name}
-* Detected: {len(comps)} parts ({res_count} R, {cap_count} C) | USB={has_usb} CHG={has_chg} BST={has_bst} AMP={has_amp} FET={has_fet}
-Vusb vbus_src 0 PULSE(0 {v_in:.3f} 0.2m 0.3m 0.3m 12m 20m)
-Rusb vbus_src vbus 0.18
-Cbus vbus 0 {c_bulk_u:.1f}u IC=0
-
-* LDO pass current from VBUS, 250 mV dropout and 0.22 ohm output resistance
-Vpass vbus passin 0
-Bldo passin v3v3 I=max(0,(min(3.3,v(vbus)-0.25)-v(v3v3))/0.22)
-C3v3 v3v3 0 {max(10.0, cap_count * 4.7):.1f}u IC=0
-Rload_3v3 v3v3 0 {r_3v3_load:.2f}
-
-* Switched Peripheral / Backlight / Audio Load (PWM MOSFET stage)
-Vpwm pwm_g 0 {pwm}
-Sload vbus load_sw pwm_g 0 SW_FET
-Rload_aux load_sw 0 {r_aux_load:.2f}
-
-.model SW_FET SW(Vt=1.4 Vh=0.1 Ron=0.055 Roff=1e6)
-
-.control
-set wr_singlescale
-set wr_vecnames
-tran 25u 10m 0 25u uic
-wrdata {wr_path.name} v(vbus) v(v3v3) i(Vusb) v(load_sw) i(Vpass) v(vbus_src)
-quit
-.endc
-.end
-"""
-        rows, _log = _run_ngspice(netlist, wr_path)
-
-    if len(rows[-1]) != 7 or rows[-1][0] < 0.009999:
-        raise ValueError("Incomplete PCB power transient")
-    times, v_bus, v_3v3, source_i, v_sw, pass_i, v_src = zip(*rows)
-    times_ms = [t * 1000 for t in times]
-    i_bus_ma = [-i * 1000 for i in source_i]
-    # Ignore USB ramp and first switching transient. Measure three complete 2 ms periods.
-    start = 0.004
-    vbus_avg = _time_average(times, v_bus, start)
-    v33_avg = _time_average(times, v_3v3, start)
-    v33_min = min(v for t, v in zip(times, v_3v3) if t >= start)
-    ibus_avg = _time_average(times, i_bus_ma, start)
-    ibus_peak = max(i_bus_ma)
-    startup_peak = max(i for t, i in zip(times, i_bus_ma) if t < start)
-    input_mw = _time_average(times, [v * i for v, i in zip(v_src, i_bus_ma)], start)
-    load_mw = _time_average(times, [
-        1000 * (v**2 / r_3v3_load + sw**2 / r_aux_load) for v, sw in zip(v_3v3, v_sw)
-    ], start)
-    ldo_mw = _time_average(times, [
-        1000 * (bus - rail) * i for bus, rail, i in zip(v_bus, v_3v3, pass_i)
-    ], start)
-
-    checks = []
-    if 3.15 <= v33_min <= 3.45:
-        checks.append({"id": "rail_3v3", "status": "pass", "label": f"3.3V rail stable ({v33_avg:.2f} V avg, {v33_min:.2f} V min)"})
+    comps = (spec or {}).get("components") or []
+    if wiring:
+        refs = [(name.upper(), str(p.get("value") or "").upper()) for name, p in wiring["parts"].items()]
     else:
-        checks.append({"id": "rail_3v3", "status": "fail", "label": f"3.3V rail brownout ({v33_min:.2f} V min < 3.15 V)"})
+        refs = [(str(c.get("ref") or "").upper(), str(c.get("label") or c.get("package") or "").upper())
+                for c in comps + ((spec or {}).get("connectors") or [])]
+    board_name = wiring["name"] if wiring else (spec.get("source", {}).get("board")
+                                                or spec.get("source", {}).get("file") or proj.name)
+    title = re.sub(r"[^ -~]", "?", str(board_name))
+    model = _wired_model(wiring, supply_v) if wiring else _generic_model(refs, supply_v)
 
-    if ibus_peak > 1500.0:
-        checks.append({"id": "inrush", "status": "warn", "label": f"Inrush / peak current {ibus_peak:.0f} mA — verify USB-C CC & soft-start"})
-    else:
-        checks.append({"id": "bus_current", "status": "pass", "label": f"USB bus draw {ibus_avg:.0f} mA steady avg / {ibus_peak:.0f} mA overall peak"})
+    if wiring:
+        other = [i for i in wiring["preflight"]
+                 if not any(h in i for h in model["hazards"]) and not i.startswith("Power rail short")]
+        if other:
+            model["checks"].append({
+                "id": "preflight", "status": "warn",
+                "label": f"PCB preflight has {len(other)} issue(s): {'; '.join(other[:3])}"})
 
-    if ldo_mw > 500.0:
-        checks.append({"id": "ldo_heat", "status": "warn", "label": f"LDO dissipation {ldo_mw:.0f} mW — check thermal via stitching"})
-    else:
-        checks.append({"id": "ldo_cool", "status": "pass", "label": f"LDO thermal loss {ldo_mw:.0f} mW (safe)"})
-
-    verdict = "fail" if any(c["status"] == "fail" for c in checks) else "warn" if any(c["status"] == "warn" for c in checks) else "pass"
-    packed = _downsample(
-        [[round(times_ms[i], 3), round(v_bus[i], 3), round(v_3v3[i], 3), round(i_bus_ma[i], 1)]
-         for i in range(len(times_ms))]
-    )
-
+    rails = model["rails"]
+    primary = next((r for r in rails if not r["logic"] and not r["external"]), None)
+    logic = next((r for r in rails if r["logic"]), None)
+    main_rail = primary or logic or (rails[0] if rails else None)
+    nominal_v = main_rail["volts"] if main_rail else (DEFAULT_BUS_V if supply_v is None else supply_v)
     result = {
         "ok": True,
         "kind": "pcb_power",
         "engine": ngspice_version(),
         "board": board_name,
         "detected": {
-            "components": len(comps),
-            "resistors": res_count,
-            "capacitors": cap_count,
-            "usb": has_usb,
-            "charger": has_chg,
-            "boost": has_bst,
-            "audioAmp": has_amp,
-            "mosfet": has_fet,
+            "wiring": "board-netlist" if wiring else "unverified",
+            "components": len(wiring["parts"]) if wiring else len(comps),
+            "resistors": sum(1 for r, _ in refs if r.startswith("R")),
+            "capacitors": sum(1 for r, _ in refs if r.startswith("C")),
+            "leds": sum(1 for r, label in refs if r.startswith("LED") or label.startswith("LED")),
+            "mosfet": any(r.startswith("Q") or "AO3400" in label for r, label in refs),
+            "usb": any("USB" in label or "USB" in r for r, label in refs),
+            "charger": any("CHG" in r or "BQ24" in label or "TP4056" in label for r, label in refs),
+            "boost": any("BST" in r or "TPS61" in label or "BOOST" in label for r, label in refs),
+            "audioAmp": any("AMP" in r or "SPK" in r or "MAX983" in label for r, label in refs),
+            "ldo": model["ldo"] is not None,
         },
-        "params": {"supplyV": round(v_in, 2), "loadDuty": round(duty, 1)},
-        "measurement": {
-            "steadyWindowMs": [start * 1000, times_ms[-1]], "pwmCycles": 3,
-            "avgCurrentMa": "Time-weighted steady-state mean",
-            "peakCurrentMa": "Maximum over full transient including startup",
-            "startupPeakCurrentMa": "Maximum before steady-state window",
-        },
-        "metrics": {
-            "startupPeakCurrentMa": round(startup_peak, 1),
-            "inputPowerMw": round(input_mw, 1),
-            "loadPowerMw": round(load_mw, 1),
-            "vBusAvgV": round(vbus_avg, 3),
-            "v3v3AvgV": round(v33_avg, 3),
-            "v3v3MinV": round(v33_min, 3),
-            "avgCurrentMa": round(ibus_avg, 1),
-            "peakCurrentMa": round(ibus_peak, 1),
-            "ldoLossMw": round(ldo_mw, 1),
-            "steadyRpm": 0.0,
-        },
-        "verdict": verdict,
-        "checks": checks,
-        "channels": [
-            {"key": "vBus", "label": "V_bus", "unit": "V", "color": "#38bdf8"},
-            {"key": "v3v3", "label": "V_3V3", "unit": "V", "color": "#4ade80"},
-            {"key": "iBusMa", "label": "I_bus", "unit": "mA", "color": "#d97757"},
-        ],
-        "waveforms": {
-            "tMs": [r[0] for r in packed],
-            "vBus": [r[1] for r in packed],
-            "v3v3": [r[2] for r in packed],
-            "iBusMa": [r[3] for r in packed],
-        },
-        "netlist": netlist,
+        "params": {"supplyV": round(nominal_v, 2), "loadDuty": round(duty, 1)},
+        "assumptions": model["assumptions"],
     }
-    inputs = proj / "inputs"
-    inputs.mkdir(parents=True, exist_ok=True)
-    (inputs / "circuit.cir").write_text(netlist, encoding="utf-8")
-    _save_result(proj, result)
-    return result
+    dash = "—"  # shown by Studio as is, for rails this board does not have
+    metrics = dict.fromkeys(("startupPeakCurrentMa", "inputPowerMw", "loadPowerMw", "vBusAvgV", "v3v3AvgV",
+                             "v3v3MinV", "avgCurrentMa", "peakCurrentMa", "ldoLossMw"), dash)
+    metrics["steadyRpm"] = 0.0
+
+    def finish(checks, netlist, channels, waveforms):
+        status_order = ("pass", "warn", "fail")
+        result.update({
+            "metrics": metrics, "checks": checks,
+            "verdict": max((c["status"] for c in checks), key=status_order.index, default="warn"),
+            "channels": channels, "waveforms": waveforms, "netlist": netlist,
+        })
+        inputs = proj / "inputs"
+        inputs.mkdir(parents=True, exist_ok=True)
+        (inputs / "circuit.cir").write_text(netlist, encoding="utf-8")
+        _save_result(proj, result)
+        return result
+
+    if model["hazards"]:
+        checks = [{"id": "power_short", "status": "fail", "label": f"SHORT CIRCUIT — do not power this board. {h}"}
+                  for h in model["hazards"]]
+        return finish(checks + model["checks"],
+                      _stub_netlist(title, f"SHORT CIRCUIT: {model['hazards'][0]}", nominal_v, True), [], {})
+    if not rails:
+        checks = model["checks"] + [{
+            "id": "no_rail", "status": "warn",
+            "label": "No pin is labelled as a supply rail (VBUS, 5V, 3V3, VCC ...): nothing to simulate"}]
+        return finish(checks, _stub_netlist(title, "No labelled supply rail", nominal_v, False), [], {})
+
+    netlist, probes = _emit_power_netlist(model, title, duty)
+    with tempfile.TemporaryDirectory(prefix="t3build_pcb_spice_") as tmp:
+        rows, _log = _run_ngspice(netlist, Path(tmp) / "pcb_wave.dat")
+    if len(rows[-1]) != len(probes) + 1 or rows[-1][0] < 0.009999:
+        raise ValueError("Incomplete PCB power transient")
+    columns = list(zip(*rows))
+    times = columns[0]
+    data = dict(zip(probes, columns[1:]))
+    count = range(len(times))
+    steady = [i for i in count if times[i] >= PWR_WINDOW_S]
+
+    def mean(values):
+        return _time_average(times, values, PWR_WINDOW_S)
+
+    i_in = [-1000 * sum(data[f"isrc{k}"][i] for k in range(len(rails))) for i in count]
+    input_mw = mean([-1000 * sum(data[f"src{k}"][i] * data[f"isrc{k}"][i] for k in range(len(rails))) for i in count])
+    loads = [1000 * sum(data[f"rail{k}"][i] * data[f"iload{k}"][i] for k in range(len(rails))) for i in count]
+    ldo_mw = 0.0
+    if model["ldo"]:
+        ldo_mw = mean([1000 * (data["ldoin"][i] - data["ldoout"][i]) * data["ipass"][i] for i in count])
+        # The regulator's output loads replace its input current in the delivered power.
+        loads = [loads[i] - 1000 * data["ldoin"][i] * data["ipass"][i]
+                 + 1000 * data["ldoout"][i] * data["ildoload"][i] for i in count]
+    metrics.update({
+        "startupPeakCurrentMa": round(max(i for t, i in zip(times, i_in) if t < PWR_WINDOW_S), 2),
+        "inputPowerMw": round(input_mw, 2),
+        "loadPowerMw": round(mean(loads), 2),
+        "avgCurrentMa": round(mean(i_in), 2),
+        "peakCurrentMa": round(max(i_in), 2),
+        "ldoLossMw": round(ldo_mw, 2),
+    })
+
+    checks = list(model["checks"])
+    waves: dict[str, tuple] = {}
+    channels = []
+    if primary:
+        key = f"rail{rails.index(primary)}"
+        metrics["vBusAvgV"] = round(mean(data[key]), 3)
+        waves["vBus"] = data[key]
+        channels.append({"key": "vBus", "label": "V_bus", "unit": "V", "color": "#38bdf8"})
+    v33 = data["ldoout"] if model["ldo"] else data[f"rail{rails.index(logic)}"] if logic else None
+    if v33 is not None:
+        metrics["v3v3AvgV"] = round(mean(v33), 3)
+        metrics["v3v3MinV"] = round(min(v33[i] for i in steady), 3)
+        waves["v3v3"] = v33
+        channels.append({"key": "v3v3", "label": "V_3V3", "unit": "V", "color": "#4ade80"})
+    waves["iBusMa"] = i_in
+    channels.append({"key": "iBusMa", "label": "I_bus", "unit": "mA", "color": "#d97757"})
+
+    rail_report = []
+    for k, rail in enumerate(rails):
+        low = min(data[f"rail{k}"][i] for i in steady)
+        rail_report.append({"name": rail["name"], "sourceV": round(rail["volts"], 3), "minV": round(low, 3),
+                            "avgMa": round(-1000 * mean(data[f"isrc{k}"]), 2), "external": rail["external"]})
+        if not rail["logic"] and not rail["external"]:
+            ok = low >= 0.9 * rail["volts"]
+            checks.append({"id": "rail_input", "status": "pass" if ok else "fail",
+                           "label": f"{rail['name']} rail {low:.2f} V min from {rail['volts']:g} V"})
+    if v33 is not None:
+        low = metrics["v3v3MinV"]
+        checks.append({"id": "rail_3v3", "status": "pass" if 3.0 <= low <= 3.6 else "fail",
+                       "label": f"3.3V rail {metrics['v3v3AvgV']:.2f} V avg, {low:.2f} V min"})
+    result["rails"] = rail_report
+
+    loads_report = []
+    for i, el in enumerate(model["elements"]):
+        if el["type"] == "LED" and f"led{i}" in data:
+            current = 1000 * data[f"led{i}"]
+            avg = 1000 * mean(data[f"led{i}"])
+            peak = 1000 * max(data[f"led{i}"][j] for j in steady)
+            loads_report.append({"ref": el["ref"], "kind": "led", "avgMa": round(avg, 3)})
+            status, detail = (("fail", "over 20 mA, add or raise the series resistor") if peak > 20 else
+                              ("warn", "stays dark") if avg < 0.1 else ("pass", "within 20 mA"))
+            checks.append({"id": {"fail": "led_overcurrent", "warn": "led_dim", "pass": "led_ok"}[status],
+                           "status": status, "label": f"{el['ref']}: {avg:.2f} mA, {detail}"})
+        elif el["type"] == "R" and f"r{i}" in data and not el.get("driver"):
+            watts = mean([v * v / el["ohms"] for v in data[f"r{i}"]])
+            loads_report.append({"ref": el["ref"], "kind": "resistive",
+                                 "ohms": round(el["ohms"], 3), "avgMw": round(1000 * watts, 2)})
+            if el["rating"] and watts > el["rating"]:
+                checks.append({"id": "resistor_power", "status": "fail",
+                               "label": f"{el['ref']}: {1000 * watts:.0f} mW exceeds its "
+                                        f"{1000 * el['rating']:.0f} mW package rating"})
+    result["loads"] = loads_report
+
+    if metrics["peakCurrentMa"] > 1500.0:
+        checks.append({"id": "inrush", "status": "warn",
+                       "label": f"Inrush / peak current {metrics['peakCurrentMa']:.0f} mA — verify the supply"})
+    else:
+        checks.append({"id": "bus_current", "status": "pass",
+                       "label": f"Supply draw {metrics['avgCurrentMa']:.1f} mA avg / "
+                                f"{metrics['peakCurrentMa']:.1f} mA peak"})
+    if model["ldo"]:
+        checks.append({"id": "ldo_heat" if ldo_mw > 500 else "ldo_cool", "status": "warn" if ldo_mw > 500 else "pass",
+                       "label": f"LDO dissipation {ldo_mw:.0f} mW"})
+
+    names = list(waves)
+    packed = _downsample([[round(times[i] * 1000, 3), *[round(waves[n][i], 3) for n in names]] for i in count])
+    waveforms = {"tMs": [r[0] for r in packed]}
+    waveforms.update({name: [r[1 + j] for r in packed] for j, name in enumerate(names)})
+    result["measurement"] = {
+        "steadyWindowMs": [PWR_WINDOW_S * 1000, times[-1] * 1000], "pwmCycles": 3,
+        "avgCurrentMa": "Time-weighted steady-state mean",
+        "peakCurrentMa": "Maximum over full transient including startup",
+        "startupPeakCurrentMa": "Maximum before steady-state window",
+    }
+    return finish(checks, netlist, channels, waveforms)
 
 
 def simulate_custom_netlist(project: Path | None, netlist: str, probes: list[str] | None = None) -> dict:
@@ -866,6 +1297,7 @@ quit
         rows, _log = _run_ngspice(wrapped, wr_path)
 
     n_sig = min(len(chosen), len(rows[0]) - 1) if rows else 0
+    times = [r[0] for r in rows]
     packed = _downsample([[round(r[0] * 1000.0, 4), *[round(r[1 + k], 4) for k in range(n_sig)]] for r in rows])
     colors = ("#38bdf8", "#d97757", "#4ade80")
     channels = []
@@ -878,8 +1310,12 @@ quit
         wf[key] = vals
         unit = "A" if lbl.lower().startswith("i(") else "V"
         channels.append({"key": key, "label": lbl, "unit": unit, "color": colors[k % len(colors)]})
-        metrics[f"{lbl}_avg"] = round(sum(vals) / max(len(vals), 1), 4)
-        metrics[f"{lbl}_peak"] = round(max(vals, key=abs), 4)
+        # Measured on every solver point: the display samples can miss a short pulse.
+        raw = [r[1 + k] for r in rows]
+        avg = _time_average(times, raw, times[0]) if times[-1] > times[0] else sum(raw) / len(raw)
+        metrics[f"{lbl}_avg"] = round(avg, 4)
+        metrics[f"{lbl}_peak"] = round(max(raw, key=abs), 4)
+        metrics[f"{lbl}_min"] = round(min(raw), 4)
 
     result = {
         "ok": True,
@@ -922,9 +1358,9 @@ def main(argv: list[str]) -> dict:
     p_sim.add_argument("--no-diode", action="store_true", help="Omit flyback Schottky diode (test kickback fault)")
     p_sim.add_argument("--duration-ms", type=float, default=12.0)
 
-    p_pcb = sub.add_parser("from-pcb", help="Auto-synthesize and simulate SPICE power tree from pcb_spec.json")
+    p_pcb = sub.add_parser("from-pcb", help="Simulate the SPICE power tree of the project's board")
     p_pcb.add_argument("project", type=Path)
-    p_pcb.add_argument("--supply-v", type=float, default=5.0)
+    p_pcb.add_argument("--supply-v", type=float, default=None)
     p_pcb.add_argument("--load-duty", type=float, default=65.0)
 
     p_net = sub.add_parser("netlist", help="Run a custom .cir SPICE netlist file")

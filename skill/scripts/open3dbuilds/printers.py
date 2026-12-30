@@ -206,7 +206,9 @@ def configure(settings, default_bed=None):
     options = record["nozzles"]
     if nozzle is None:
         nozzle = 0.4 if not options or 0.4 in options else min(options, key=lambda a: abs(a - 0.4))
-    if not numeric(nozzle) or not 0.05 <= nozzle <= 5 or (options and nozzle not in options):
+    if not numeric(nozzle) or not 0.05 <= nozzle <= 5:
+        raise ValueError(f"{record['name']}: nozzle {nozzle} mm is outside the supported range 0.05–5 mm")
+    if options and nozzle not in options:
         raise ValueError(f"{record['name']}: nozzle {nozzle} mm not listed. Available {options}")
     margin = settings.get("margin", 9)
     if not numeric(margin) or not 0 <= margin <= 100:

@@ -95,7 +95,7 @@ t3build firmware step ./pocket --btn btn_a --ticks 3 --dt-ms 16.5 --png ./screen
 - **パラメトリック B-Rep CAD（`Editor`）**: CadQuery + OpenCASCADE 厳密ソリッド、分解表示、2 点計測、**Pin-to-Edit**（`Change`）、`Following Agent` ライブ追従
 - **500 Hz 物理シミュレーション（`Try it`）**: **MuJoCo 4.2** による歯車・スライド・カム・クランク連動＆落下・傾斜・3D ハンド掴み操作
 - **3D 四面体 FEA 強度解析**: **gmsh + scikit-fem** によるフォン・ミーゼス応力ヒートマップ、ピーク基準安全率、MPa カラー凡例、`Find weak point`
-- **1 プロンプト Pure-Rust PCB（`PCB` / `t3-pcb` v0.2.0）**: Node.js 不要のネイティブ Rust 配線エンジン（**SOIC / TSSOP / QFN・LGA / QFP / DIP・Pico 40ピン / SOT-223 / 任意 `custom` パッド**・**0.125〜0.5 mm 自動ファインピッチグリッド**・**0.15 mm〜大電流 1.0–2.0 mm+ 可変配線幅**・広範電源短絡＆LCSC 実品番台帳ガード付き）で **JLCPCB 発注 ZIP**・**KiCad プロジェクト**・SVG・自動筐体を一括生成（PCA9685＋BMI270 搭載の `imu_servo_controller` テンプレ同梱）＋**EasyEDA Pro** ライブ連携
+- **1 プロンプト Pure-Rust PCB（`PCB` / `t3-pcb` v0.2.1）**: Node.js 不要のネイティブ Rust 配線エンジン（**SOIC / TSSOP / QFN・LGA / QFP / DIP・Pico 40ピン / SOT-223 / 任意 `custom` パッド**・**0.125〜0.5 mm 自動ファインピッチグリッド**・**0.15 mm〜大電流 1.0–2.0 mm+ 可変配線幅**・広範電源短絡＆LCSC 実品番台帳ガード付き）で **JLCPCB 発注 ZIP**・**KiCad プロジェクト**・SVG・自動筐体を一括生成（PCA9685＋BMI270 搭載の `imu_servo_controller` テンプレ同梱）＋**EasyEDA Pro** ライブ連携
 - **SPICE 回路連成（`Circuit`）**: **ngspice 47** によるモータードライバ＆電力保存 PCB 電源ツリー過渡解析（単独再実行可能な `circuit.cir`）
 - **実コンパイル C / Rust ファームウェア HIL（`Firmware`）**: `clang` / `rustc` でネイティブコンパイルし、3D WebGL 2 液晶＋物理 3D ボタン＋`ngspice` 連動 3.3V 電圧降下再起動をライブ動作
 - **3D プリンタ稼働プレビュー＆組立手順（`Build it`）**: 0% → 100% 造形プレビュー、印刷性警告（空中開始・重心外・薄壁）、ステップ別 3D 組立、1 クリック 3MF / STEP / STL(ZIP) / GLB / BOM / 手順書書き出し

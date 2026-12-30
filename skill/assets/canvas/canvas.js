@@ -1181,9 +1181,24 @@ function everything() {
   measure();
 }
 
+const store = {
+  get: (k) => {
+    try {
+      return sessionStorage.getItem(k);
+    } catch {
+      return null;
+    }
+  },
+  set: (k, v) => {
+    try {
+      sessionStorage.setItem(k, v);
+    } catch {}
+  },
+};
+
 /** The page follows the language of the design until the person chooses one. */
 function speak(wanted) {
-  if (!wanted || wanted === lang || sessionStorage.getItem('lang')) return paint();
+  if (!wanted || wanted === lang || store.get('lang')) return paint();
   lang = wanted;
   everything();
 }
@@ -1257,7 +1272,7 @@ const actions = {
   },
   lang() {
     lang = lang === 'zh' ? 'en' : 'zh';
-    sessionStorage.setItem('lang', lang);
+    store.set('lang', lang);
     everything();
   },
   tab(name) {
@@ -1331,7 +1346,7 @@ document.addEventListener('visibilitychange', () => (document.hidden ? world.set
 
 // Start ---------------------------------------------------------------------------------------
 
-if (sessionStorage.getItem('lang')) lang = sessionStorage.getItem('lang');
+if (store.get('lang')) lang = store.get('lang');
 everything();
 if (recorded) {
   recorded.events.forEach(receive);
@@ -1365,8 +1380,8 @@ if (recorded) {
     // The agent stops waiting for a picture after 20 seconds.
     const waiting = backlog.filter((e) => e.type !== 'look' || Date.now() / 1000 - e.t < 20),
       key = 'seen ' + waiting.find((e) => e.type === 'session')?.id;
-    const fresh = !sessionStorage.getItem(key) && waiting.some((e) => e.type === 'op');
-    sessionStorage.setItem(key, '1');
+    const fresh = !store.get(key) && waiting.some((e) => e.type === 'op');
+    store.set(key, '1');
     started = true;
     backlog = [];
     instant = !fresh;

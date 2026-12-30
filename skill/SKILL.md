@@ -78,8 +78,8 @@ t3build physics DIR --mode mechanism --torque 0.0002  # N·m, or N if the driver
 t3build pcb generate builds/gadget --template pwm_motor_controller
 t3build build builds/gadget
 ```
-- Compiles a board template (`pwm_motor_controller`, `sensor_breakout`, `smart_pocket_gadget`, `imu_servo_controller`) or custom JSON spec (`--spec-file`) via the Pure-Rust native `t3-pcb` v0.2.0 engine (zero Node.js) into an autorouted PCB, **JLCPCB Order Pack** (`pcb_mfg/jlcpcb_order_pack.zip` with `gerbers.zip`, LCSC `bom_jlcpcb.csv`, Pick & Place `cpl_jlcpcb.csv`), real **KiCad** `.kicad_pcb`/`.kicad_sch`/`.kicad_pro`, `pcb_layout.svg`, `schematic.svg`, **`ngspice 47`** power-tree check, and auto-fitted CadQuery `design.py`.
-- `t3-pcb` v0.2.0 natively supports **SOIC/SOP, TSSOP/SSOP/MSOP (e.g. PCA9685), QFN/DFN/LGA (e.g. BMI270, RP2040), QFP/LQFP/TQFP, DIP (incl. 40-pin Raspberry Pi Pico), SOT-223/TO-252, and arbitrary `custom` pad arrays**, with adaptive fine-pitch routing grids (`0.125–0.5 mm`) and per-trace / high-current power trace widths (`widthMm`, `powerWidthMm`, `0.127–5.0 mm`).
+- Compiles a board template (`pwm_motor_controller`, `sensor_breakout`, `smart_pocket_gadget`, `imu_servo_controller`) or custom JSON spec (`--spec-file`) via the Pure-Rust native `t3-pcb` v0.2.1 engine (zero Node.js) into an autorouted PCB, **JLCPCB Order Pack** (`pcb_mfg/jlcpcb_order_pack.zip` with `gerbers.zip`, LCSC `bom_jlcpcb.csv`, Pick & Place `cpl_jlcpcb.csv`), real **KiCad** `.kicad_pcb`/`.kicad_sch`/`.kicad_pro`, `pcb_layout.svg`, `schematic.svg`, **`ngspice 47`** power-tree check, and auto-fitted CadQuery `design.py`.
+- `t3-pcb` v0.2.1 natively supports **SOIC/SOP, TSSOP/SSOP/MSOP (e.g. PCA9685), QFN/DFN/LGA (e.g. BMI270, RP2040), QFP/LQFP/TQFP, DIP (incl. 40-pin Raspberry Pi Pico), SOT-223/TO-252, and arbitrary `custom` pad arrays**, with adaptive fine-pitch routing grids (`0.125–0.5 mm`) and per-trace / high-current power trace widths (`widthMm`, `powerWidthMm`, `0.127–5.0 mm`).
 
 **Existing PCB -> Enclosure (EasyEDA Pro / KiCad / STEP):**
 ```sh

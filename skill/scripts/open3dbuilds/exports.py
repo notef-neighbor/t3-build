@@ -363,10 +363,16 @@ def plates(lines, d, report, t):
         f"Usable volume {dim(d.bed)} mm, margin {m['margin']:g} mm, spacing {d.gap:g} mm.",
     )
     if m["reserve"]:
-        setup += t(
-            f"每件每侧另留 {m['reserve']:g} mm。",
-            f" Another {m['reserve']:g} mm is kept free on each side of a part.",
-        )
+        if d.settings.get("assembled"):
+            setup += t(
+                f"装配组外周每侧另留 {m['reserve']:g} mm（内部零件保持装配间隙）。",
+                f" Another {m['reserve']:g} mm is kept free around the outer perimeter of the assembled group (internal parts keep their assembled gaps).",
+            )
+        else:
+            setup += t(
+                f"每件每侧另留 {m['reserve']:g} mm。",
+                f" Another {m['reserve']:g} mm is kept free on each side of a part.",
+            )
     if any(m["origin"]):
         setup += t(f"床面左下角坐标 {m['origin']} mm。", f" The bed starts at {m['origin']} mm.")
     if m["exclude"]:
@@ -407,13 +413,29 @@ def plates(lines, d, report, t):
     if d.settings.get("embedSettings") and any(
         p.info.get("setup") and p.info.get("bed") for p in d.parts.values()
     ):
-        lines.append(
-            t(
-                "3MF 附有逐件壁数和填充建议。拓竹及 Orca 格式另含合适的层高范围。导入后核对参数，若未生效请按下表设置。",
-                "The 3MF files include walls and infill per part, and layer heights for Bambu Studio and "
-                "OrcaSlicer. Check them after importing, and enter the values below if they were not read.",
-            )
+        has_layers = any(
+            p.info.get("bed")
+            and isinstance(p.info.get("setup"), dict)
+            and p.info["setup"].get("layer")
+            and p.info["setup"]["layer"] <= m["nozzle"] * 0.8 + 1e-9
+            for p in d.parts.values()
         )
+        if has_layers:
+            lines.append(
+                t(
+                    "3MF 附有逐件壁数和填充建议。拓竹及 Orca 格式另含合适的层高范围。导入后核对参数，若未生效请按下表设置。",
+                    "The 3MF files include walls and infill per part, and layer heights for Bambu Studio and "
+                    "OrcaSlicer. Check them after importing, and enter the values below if they were not read.",
+                )
+            )
+        else:
+            lines.append(
+                t(
+                    "3MF 附有逐件壁数和填充建议（超出喷嘴上限的层高已省略，请在切片软件中手动调整）。",
+                    "The 3MF files include walls and infill per part (layer heights exceeding the nozzle limit "
+                    "were omitted — adjust layer height manually in your slicer).",
+                )
+            )
     lines.append(
         t(
             "壁数、填充和层高是建议值，请在切片软件里核对。悬空面指比 45° 更平、下面没有材料的面。短的可以"

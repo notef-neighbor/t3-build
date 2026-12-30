@@ -392,7 +392,28 @@ def replay(live, target):
         "part.gone",
     )
     keep += ("checks", "motion", "plates", "release", "note", "note.read", "note.done")
-    events = [{k: v for k, v in e.items() if k not in ("n", "pid")} for e in live.events(*keep)]
+    raw_events = [{k: v for k, v in e.items() if k not in ("n", "pid")} for e in live.events(*keep)]
+    proj_str = str(live.project.resolve())
+    home_str = str(Path.home().resolve())
+    events = []
+    open_runs = {}
+    for ev in raw_events:
+        cleaned = dict(ev)
+        # Never embed local source code snippets or local filesystem paths in a shared replay HTML.
+        if cleaned.get("type") == "run.end":
+            open_runs.pop(cleaned.get("run"), None)
+            if isinstance(cleaned.get("error"), dict):
+                err = {k: v for k, v in cleaned["error"].items() if k != "source"}
+                for field in ("message", "file", "where"):
+                    if isinstance(err.get(field), str):
+                        val = err[field].replace(proj_str, "<project>").replace(home_str, "~")
+                        err[field] = val
+                cleaned["error"] = err
+        elif cleaned.get("type") == "run.start":
+            open_runs[cleaned.get("run")] = cleaned
+        events.append(cleaned)
+    for run_id, start_ev in open_runs.items():
+        events.append({"type": "run.end", "run": run_id, "ok": False, "t": start_ev.get("t", 0)})
     names = set(re.findall(r'"(?:mesh|removed|added)":"([0-9a-f]{20})"', live.log.read_text("utf-8")))
     meshes = {
         name: base64.b64encode(

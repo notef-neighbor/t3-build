@@ -1,6 +1,6 @@
 ---
 name: open3dbuilds
-description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it · Try it · Build it). Design parametric CAD (CadQuery) on a live 3D canvas with Pin-to-Edit notes and sliders; generate Pure-Rust autorouted PCBs (JLCPCB & KiCad) or turn an existing circuit board (EasyEDA Pro, KiCad, STEP) into a fitting enclosure and send the outline back; simulate circuits with ngspice 47 and live C/Rust firmware HIL; model quickly from Sculta scripts; test with FEA stress analysis and MuJoCo 4.2 physics, driving gears, slides and cranks or dropping, tilting and grabbing free parts; show it in T3 Code (html_render, preview_open); export 3MF print plates, STL, STEP, blueprints, BOM, assembly steps and 21 other formats. Use whenever the user asks in English or Japanese to design, simulate, stress-test, convert or 3D-print physical objects, brackets, PCB cases, enclosures, hooks, gears, holders, stands, mechanisms or CAD parts."
+description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it · Try it · Build it). Design parametric CAD (CadQuery) on a live 3D canvas with Pin-to-Edit notes and sliders; generate Pure-Rust autorouted PCBs (JLCPCB & KiCad) or turn an existing circuit board (EasyEDA Pro, KiCad, STEP) into a fitting enclosure and send the outline back; simulate circuits with ngspice 47 and live C/Rust firmware HIL; model quickly from Sculta scripts; test with FEA stress analysis and MuJoCo 4.2 physics, driving gears, slides and cranks or dropping, tilting and grabbing free parts; ALWAYS present the interactive 3D Studio GUI automatically in T3 Code's sidebar (preview_open, leave tab open) AND inline in chat (preview-html + html_preview + html_render); export 3MF print plates, STL, STEP, blueprints, BOM, assembly steps and 21 other formats. Use whenever the user asks in English or Japanese to design, simulate, stress-test, convert or 3D-print physical objects, brackets, PCB cases, enclosures, hooks, gears, holders, stands, mechanisms or CAD parts."
 license: Apache-2.0
 compatibility: "Python 3.9+ CLI and WebGL 2 browser (isolated Python 3.12 engine via uv for CadQuery, Manifold3D, gmsh + scikit-fem, MuJoCo 4.2; optional Sculta, ngspice, Rust t3-pcb, clang/rustc, and EasyEDA Pro bridge)."
 metadata:
@@ -10,6 +10,17 @@ metadata:
 # T3 Build — Design it · Try it · Build it
 
 You write a parametric CAD model in `design.py`. The person watches it grow on a 3D canvas, points at faces to leave notes, tries its motion, physics and strength, and downloads the files to make it.
+
+## Always show the 3D Studio GUI (Required)
+
+**NEVER finish a T3 Build design, build, PCB, or simulation turn with plain text or file paths alone.** Showing the interactive 3D GUI is an essential part of every hardware/3D request — do it **automatically without waiting for the user to ask**.
+
+- **In T3 Code** (call `tool_search` first if `preview_open`, `html_preview`, or `html_render` are deferred tools):
+  1. **Sidebar Preview (Live Studio — Required)**: After `build`, start `t3build studio DIR --no-browser` (or `open3dbuilds_studio`) and immediately open the returned `url` in T3 Code's side-by-side Preview pane via `preview_open({ url })`. **Keep the Studio tab open** — do NOT close it before replying, because the user uses it directly to inspect, rotate, run MuJoCo/PCB/Circuit/Firmware, and leave Pin-to-Edit notes.
+  2. **Inline Chat Card (Interactive 3D — Required)**: Also run `t3build preview-html DIR` (or `open3dbuilds_preview_html`, which writes `t3_preview.html`) and call `html_preview` → `html_render` on that file so the interactive 3D viewer appears right inside the chat even when the sidebar is closed.
+  3. **While designing step-by-step**: Open the live canvas first with `t3build open DIR --title "…" --no-browser` → `preview_open({ url: canvas })` so the user watches each `step` live, then switch the Preview pane to `studio` after `build`.
+- **Outside T3 Code** (Codex / Claude Code / Gemini CLI standalone without `preview_open` / `html_render`):
+  - Run `t3build studio DIR` (without `--no-browser`) so the live Studio opens automatically in the desktop browser, and share both the live `http://127.0.0.1:<port>/` URL and the offline `versions/vNNN/index.html` path.
 
 The CLI and MCP tools return the same JSON for shared commands.
 
@@ -31,20 +42,23 @@ See [docs/API-REFERENCE.md](docs/API-REFERENCE.md) for CLI options, MCP tools an
 
 Prefer CadQuery in `design.py` for anything with fits, sliders or a STEP file as the goal. Sculta gives meshes: fast, but its only parameter is the scale.
 
-After every `build`, in any order:
+After every `build` (**always run `verify` + open BOTH the sidebar Studio AND inline chat card**):
 
-| To | Run | Show it |
+| To | Run | Show it (Required on every build) |
 | --- | --- | --- |
 | Check the files | `verify DIR` | |
-| Let the person explore | `studio DIR --no-browser` | `preview_open` with its `port` |
+| Open live 3D Studio in sidebar | `studio DIR --no-browser` | **Required in T3 Code**: `preview_open` with its `url` (leave tab open!) |
+| Embed 3D Studio card in chat | `preview-html DIR` | **Required in T3 Code**: `html_preview`, then `html_render` |
 | Turn the mechanism, or test a fall | `physics DIR --mode mechanism` / `--mode drop` | Refreshes `t3_preview.html` |
-| Put a 3D view into the chat | `preview-html DIR` | `html_preview`, check the picture, then `html_render` |
 | See it yourself without a browser | `sculta render DIR` | Open the PNG |
 | Get a dimensioned drawing | `sculta draw DIR [--part ID]` | SVG in mm |
 | Get another format | `sculta convert DIR --to glb,usdz,blend` | |
 
 ## In T3 Code
 
+- **Mandatory GUI presentation**: Whenever a user asks to build or edit a 3D model, PCB, or enclosure, **always open BOTH**:
+  1. `studio DIR --no-browser` → `preview_open({ url })` in the sidebar Preview pane (**leave open for the user**, do NOT close it before replying), AND
+  2. `preview-html DIR` → `html_preview` → `html_render` inline in the chat.
 - **While you design**: `open DIR --title "…" --no-browser`, then `preview_open` with the returned `canvas` URL (including its session token path).
 - **When it is built**: `studio` is the full page with `Editor`, `Try it`, a strength result if the design has one, `Build it`, `PCB`, `Circuit`, `Firmware` and `Sculta`. In `Try it` the switch `MuJoCo 4.2 Live` / `Offline JS` shows which engine runs. While you work, the page shows `Following Agent` with your last `doing` or `--say` text. Notes from `Change` arrive like those of the canvas.
 - **EasyEDA and Sculta are embedded in the studio**, so the person can work there without you. Tab `PCB`: connect and pull, import a board file, correct component heights, generate the enclosure, export the outline. Tab `Sculta`: edit and run a script, 4-view PNG, blueprint SVG, convert to other formats. `Build it` has buttons for the pictures and the outline too. These builds make new versions and may replace a generated `design.py`, so read `status DIR` and the files again before you continue.
@@ -247,7 +261,7 @@ Starting values for a 0.4 mm nozzle. Read [printing](references/printing.md) bef
 
 ## Before you hand over
 
-Look at the model once more and compare it with what was asked. Then tell the person in a few sentences:
+**First, make sure the interactive 3D Studio GUI is visible to the user** (in T3 Code: live Studio open in the Preview sidebar via `studio` + `preview_open` left open, AND inline 3D card rendered in chat via `preview-html` + `html_preview` + `html_render`; outside T3 Code: `t3build studio DIR` opened in browser). Look at the model once more and compare it with what was asked. Then tell the person in a few sentences:
 
 - what it does, its size, and which dimensions you assumed and they should measure. Mention values they set on the canvas that differ from what they wrote in the chat,
 - how to print it: material, orientation, supports, number of plates, what to buy,

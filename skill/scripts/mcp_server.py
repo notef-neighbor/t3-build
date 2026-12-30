@@ -87,7 +87,10 @@ TOOLS = [
         "name": "open3dbuilds_build",
         "description": (
             "Publish a complete version (versions/vNNN/): runs motion & FEA stress checks (d.stress), "
-            "arranges print plates, and exports 3MF, STL, STEP, BOM, make.md, and offline Studio index.html."
+            "arranges print plates, and exports 3MF, STL, STEP, BOM, make.md, and offline Studio index.html. "
+            "REQUIRED after build: always show the 3D GUI automatically — start open3dbuilds_studio and open its "
+            "url in T3 Code's sidebar via preview_open (keep tab open for the user), AND run open3dbuilds_preview_html "
+            "+ html_preview + html_render to show the interactive 3D card inline in chat."
         ),
         "inputSchema": {
             "type": "object",
@@ -182,7 +185,7 @@ TOOLS = [
         "description": (
             "Start or stop the full-viewport T3 Build 3D Studio server (Editor / Try it / "
             "Stress FEA / Build it / PCB / Circuit / Firmware / Sculta tabs, Pin-to-Edit comments, and 1-click 3MF/STEP downloads). "
-            "Pass the returned port to T3 Code's preview_open to view it side-by-side with the chat."
+            "ALWAYS call this after building and pass the returned url to T3 Code's preview_open (leave the tab open for the user)."
         ),
         "inputSchema": {
             "type": "object",
@@ -199,7 +202,7 @@ TOOLS = [
         "name": "open3dbuilds_preview_html",
         "description": (
             "Generate a compact, self-contained interactive 3D WebGL 2 HTML file (Design + Stress FEA + MuJoCo Physics) "
-            "ready to display inline in T3 Code via html_preview and html_render."
+            "ready to display inline in T3 Code via html_preview and html_render. ALWAYS call this and render it inline in chat after building."
         ),
         "inputSchema": {
             "type": "object",

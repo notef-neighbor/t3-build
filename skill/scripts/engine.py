@@ -384,6 +384,12 @@ def main(argv):
                 dict(label=q["driver"]["label"], **q["interference"]) for q in result["scenes"]
             ],
             "studies": result["studies"],
+            "showGui": (
+                "REQUIRED: Show the 3D Studio GUI to the user now — (1) run `t3build studio <project> --no-browser` "
+                "and open its url in T3 Code's sidebar via preview_open (leave the tab open), AND (2) run "
+                "`t3build preview-html <project>` and render t3_preview.html inline in chat via html_preview + html_render. "
+                "Outside T3 Code, run `t3build studio <project>` to open in browser."
+            ),
         }
     except Exception as exc:
         if args.debug:

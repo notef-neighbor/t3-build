@@ -281,7 +281,11 @@ def open_live_physics(args, live):
         "port": info["port"],
         "pid": info["pid"],
         "project": str(live.project),
-        "browser": "opened" if opened else "open in T3 Preview with preview_open(port)",
+        "browser": "opened" if opened else "open in T3 Preview with preview_open(url)",
+        "nextAction": (
+            "Show the 3D Studio GUI now: call T3 Code preview_open with this url (leave the tab open for the user), "
+            "and also run `t3build preview-html` + html_preview + html_render to show the interactive 3D card in chat."
+        ),
     }
 
 
@@ -344,7 +348,11 @@ def open_studio(args, live):
         "port": info["port"],
         "pid": info["pid"],
         "project": str(live.project),
-        "browser": "opened" if opened else "open in T3 Preview with preview_open(port)",
+        "browser": "opened" if opened else "open in T3 Preview with preview_open(url)",
+        "nextAction": (
+            "Show the 3D Studio GUI now: call T3 Code preview_open with this url (leave the tab open for the user), "
+            "and also run `t3build preview-html` + html_preview + html_render to show the interactive 3D card in chat."
+        ),
     }
 
 

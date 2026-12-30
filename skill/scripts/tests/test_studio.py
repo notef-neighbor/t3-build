@@ -1487,8 +1487,9 @@ class CarrierTest(BrowserCase):
         self.assertEqual(page.js("document.querySelector('#dl-menu > *').id"), "dl-offline-kit")
         self.assertGreater(page.js("document.querySelectorAll('#dl-menu .disabled').length"), 0)
 
-    def simulated(self, verdict, board="t3_imu_servo_controller", kind="pcb_power"):
-        checks = [{"id": "power_short", "status": verdict, "label": "Power rail short: R_J <b>(0)</b> bridges 5 V and 0 V"}]
+    def simulated(self, verdict, board="t3_imu_servo_controller", kind="pcb_power",
+                  label="Power rail short: R_J <b>(0)</b> bridges 5 V and 0 V"):  # fmt: skip
+        checks = [{"id": "power_short", "status": verdict, "label": label}]
         (self.project / "circuit_sim.json").write_text(json.dumps({
             "ok": True, "kind": kind, "engine": "ngspice", "board": board, "verdict": verdict, "checks": checks,
             "params": {"supplyV": 5, "loadDuty": 40}, "metrics": {}, "channels": [], "waveforms": {}}))  # fmt: skip
@@ -1516,6 +1517,84 @@ class CarrierTest(BrowserCase):
                 self.assertTrue(page.js("(() => { const d = document.querySelector('#drawer .drawer-scroll'); return d.scrollWidth <= d.clientWidth; })()"))
         page("click", sel="#pcb-see-circuit")
         self.assertEqual(page.js("[activeTab, tools.cirMode, document.querySelector('.cir-head .state-pill').textContent]"), ["circuit", "pcb", "FAIL"])
+
+    def test_shorted_supply_says_do_not_power_the_board(self):
+        page = self.page
+        label = "SHORT CIRCUIT — do not power this board. Power rail short: U1.4 (GND), U2.3 (5V)"
+        alarm = "document.getElementById('pcb-circuit-alarm').innerText"
+        self.addCleanup(page, "size", width=1100, height=720)
+        for version, title, words, pill in (
+            ("v002", "Shorted stand", ["SHORT CIRCUIT — do not power or order this board", label], "Circuit Fail — Do not order"),
+            ("v003", "短絡したスタンド", ["電源が短絡しています。通電・発注しないでください", "短絡箇所: U1.4 (GND), U2.3 (5V)"], "回路エラー — 通電・発注禁止"),
+        ):
+            publish(self.project, version, title=title)
+            self.carrier()
+            self.simulated("fail", label=label)
+            for width in (1280, 390):
+                with self.subTest(title, width=width):
+                    page("size", width=width, height=844)
+                    self.open("pcb")
+                    page.wait("tools.pcbGen?.generated")
+                    text = page.js(alarm)
+                    for w in words:
+                        self.assertIn(w, text)
+                    self.assertEqual(page.js("document.getElementById('pcb-gen-state').textContent"), pill)
+                    self.assertTrue(page.js("(() => { const d = document.querySelector('#drawer .drawer-scroll'); return d.scrollWidth <= d.clientWidth; })()"))
+        self.assertNotIn("SHORT CIRCUIT", page.js(alarm))
+        page("click", sel="#pcb-see-circuit")
+        self.assertIn("電源が短絡しています", page.js("document.getElementById('cir-out').innerText"))
+        # A failure of another kind is no short.
+        page.js("takeBoardSim({ ...tools.boardSim, checks: [{ id: 'v3v3_low', status: 'fail', label: 'Rail too low' }] })")
+        page("click", sel="[data-tab=pcb]")
+        self.assertNotIn("短絡", page.js(alarm))
+        self.assertIn("Rail too low", page.js(alarm))
+
+    def test_order_links_of_both_tabs_follow_the_circuit(self):
+        page = self.page
+        self.carrier()
+        self.simulated("pass")
+        build = "(() => { const a = [...document.querySelectorAll('#dl-menu a')].find(a => a.href.endsWith('jlcpcb_order_pack.zip')); return [a.className.split(' ').filter(Boolean).slice(1), a.querySelector('b').textContent]; })()"
+        board = "(() => { const a = document.querySelector('#pcb-mfg-links a'); return [a.classList.contains('blocked'), a.textContent]; })()"
+        good, bad = "JLCPCB Order Pack (ZIP)", "⚠️ Circuit Fail — Do not order (Inspect ZIP)"
+        self.open("build")
+        page.wait("tools.simAskedAt > 0")
+        self.assertEqual(page.js(build), [["primary"], good])
+        self.simulated("fail")  # by the agent, while this tab stays open
+        page("click", sel="#btn-dl-menu")
+        page.wait("circuitFailed()")
+        self.assertEqual(page.js(build), [["blocked"], bad])
+        page("click", sel="[data-tab=pcb]")
+        page.wait("tools.pcbGen?.generated")
+        self.assertEqual(page.js(board), [True, bad])
+        self.simulated("pass")
+        # Somebody repairs the board and simulates it on this page.
+        page.js("circuitDone('pcb', '', { ...tools.boardSim, verdict: 'pass', checks: [] })")
+        self.assertEqual(page.js(board), [False, good])
+        page("click", sel="[data-tab=build]")
+        self.assertEqual(page.js(build), [["primary"], good])
+
+    def test_labels_are_japanese_for_a_japanese_model(self):
+        page = self.page
+        publish(self.project, "v002", title="卓上スタンド")
+        seen = "document.getElementById('drawer').innerText"
+        self.open("pcb")
+        page.wait("document.getElementById('pcb-gen-state').textContent === '準備OK'")
+        for words in ("PCB と JLCPCB データを生成", "取り込んでビルド", "ケースを生成してビルド"):
+            self.assertIn(words, page.js(seen))
+        self.carrier()
+        self.open("pcb")
+        page.wait("document.getElementById('pcb-gen-state').textContent === '発注準備OK'")
+        page.js("(() => { tools.pcbGen = { ...tools.pcbGen, packReady: false }; paintPcbGen(); })()")
+        self.assertEqual(page.js("document.getElementById('pcb-gen-state').textContent"), "DRC/BOM を確認")
+        self.open("circuit")
+        page("click", sel="[data-cmode=pcb]")
+        self.assertIn("基板の電源系統をシミュレート", page.js(seen))
+        self.open("firmware")
+        self.assertIn("コンパイルして書き込み", page.js(seen))
+        self.open("sculta")
+        self.assertIn("実行してビルド", page.js(seen))
+        self.open("build")
+        self.assertIn("4 面図 PNG", page.js(seen))
 
     def test_pack_stays_ready_unless_its_own_circuit_failed(self):
         page = self.page

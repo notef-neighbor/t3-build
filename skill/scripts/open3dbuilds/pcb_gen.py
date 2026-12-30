@@ -823,11 +823,11 @@ _PACKAGE_HEIGHTS = {
 }
 
 
-def _package_heights(project, board_spec):
+def _finalize_import(project, board_spec):
     parts = {c["name"]: c for c in board_spec["components"] if c["type"] in _PACKAGE_HEIGHTS or "pads" in c}
-    if not parts:
-        return
     spec = easyeda._load_spec(project)
+    # Generated boards also arrive through the KiCad importer. Keep the format and record provenance separately.
+    spec["source"]["generator"] = "t3-pcb"
     plugs = {p["ref"] for p in spec["connectors"]}
     for item in spec["components"]:
         c = parts.get(item["ref"])
@@ -890,7 +890,7 @@ def _save_spec(staged: Path, dest: Path, board_name: str):
 def generate_pcb(
     project: Path,
     *,
-    template: str = "pwm_motor_controller",
+    template: str | None = None,
     spec: dict | None = None,
     board_file: Path | None = None,
     enclosure: bool = True,
@@ -899,6 +899,18 @@ def generate_pcb(
 ) -> dict:
     """Compile a board spec into JLCPCB Gerber ZIP + BOM + CPL + KiCad + SVGs + SPICE + Enclosure."""
     proj = Path(project).resolve()
+    if template is None:
+        # Studio explicitly passes the chosen template after its replacement confirmation.
+        # Refuse an implicit template before touching even the previous preflight result.
+        if spec is None and board_file is None and not force_enclosure:
+            existing = easyeda._load_spec(proj)
+            if existing and existing["source"].get("generator") != "t3-pcb":
+                raise ValueError(
+                    "Refusing to replace an imported pcb_spec.json with the default template. "
+                    "Run `t3build easyeda enclosure <project>` to keep this board. "
+                    "To replace it, choose --template or --spec-file, or pass --force."
+                )
+        template = "pwm_motor_controller"
     proj.mkdir(parents=True, exist_ok=True)
     mfg_dir = proj / "pcb_mfg"
     mfg_dir.mkdir(parents=True, exist_ok=True)
@@ -974,7 +986,7 @@ def generate_pcb(
     kpcb = files.get("kicadPcb")
     if kpcb and Path(kpcb).is_file():
         import_result = easyeda.import_pcb(proj, Path(kpcb))
-        _package_heights(proj, board_spec)
+        _finalize_import(proj, board_spec)
         if enclosure:
             design = proj / "design.py"
             if (design.exists() or design.is_symlink()) and not force_enclosure:
@@ -1065,12 +1077,12 @@ def main(argv: list[str]) -> dict:
 
     g = sub.add_parser("generate", help="Generate autorouted PCB (Gerbers, JLCPCB BOM/CPL, KiCad, SVG, SPICE, enclosure)")
     g.add_argument("project", type=Path)
-    g.add_argument("--template", default="pwm_motor_controller", choices=sorted(BOARD_TEMPLATES))
+    g.add_argument("--template", choices=sorted(BOARD_TEMPLATES), help="Board template (default: pwm_motor_controller)")
     g.add_argument("--spec-file", type=Path, help="JSON board specification file")
     g.add_argument("--board-file", type=Path, help="JSON board specification file (alias)")
     g.add_argument("--no-enclosure", action="store_true", help="Do not scaffold CadQuery enclosure")
     g.add_argument("--no-simulate", action="store_true", help="Skip ngspice power-tree simulation")
-    g.add_argument("--force", action="store_true", help="Replace existing design.py with auto-generated enclosure")
+    g.add_argument("--force", action="store_true", help="Allow replacing an imported board and existing enclosure design.py")
 
     args = parser.parse_args(argv)
     if args.sub == "status":

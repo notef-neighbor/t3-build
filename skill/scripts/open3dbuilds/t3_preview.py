@@ -324,6 +324,33 @@ def _board_counts(project: Path) -> dict | None:
     return {key: len(re.findall(rf'"type"\s*:\s*"{kind}"', text)) for key, kind in (("traces", "pcb_trace"), ("vias", "pcb_via"))}
 
 
+def _order_download(pcb, mfg, circuit, lang):
+    # Match the PCB panel: the imported board and the KiCad file in the pack may have different names.
+    source = (pcb or {}).get("source") or {}
+    kicad = mfg.get("files", {}).get("kicadPcb", {}).get("name")
+    names = {name for name in (source.get("board") or source.get("file"), Path(kicad).stem if kicad else None) if name}
+    sim = circuit.get("lastSim") or {}
+    circuit_failed = sim.get("verdict") == "fail" and (
+        not sim.get("board") or not names or sim["board"] in names
+    )
+    pcb_blocked = circuit_failed or mfg.get("packReady") is False
+    circuit_warning = ("⚠️ 回路エラー — 通電・発注禁止（調査用 ZIP）" if lang == "ja"
+                       else "⚠️ Circuit Fail — Do not order (Inspect ZIP)")
+    preflight_warning = ("⚠️ 基板チェック未通過 — 確認用 ZIP" if lang == "ja"
+                         else "⚠️ DRC/Preflight Fail — Inspect ZIP only")
+    return {
+        "path": "pcb_mfg/jlcpcb_order_pack.zip",
+        "url": "/artifact/pcb_mfg/jlcpcb_order_pack.zip",
+        "group": "pcb",
+        "blocked": pcb_blocked,
+        "primary": not pcb_blocked,
+        "label": circuit_warning if circuit_failed else preflight_warning if pcb_blocked else "JLCPCB Order Pack (ZIP)",
+        "circuitWarning": circuit_warning,
+        "preflightWarning": preflight_warning,
+        "desc": "Gerbers, LCSC BOM, Pick & Place CPL & KiCad project",
+    }
+
+
 def _collect_scene_data(
     project: Path,
     live_server: bool = False,
@@ -416,14 +443,6 @@ def _collect_scene_data(
         ):
             if (files_dir / rel).is_file():
                 downloads.append({"path": f"files/{rel}", "url": f"/download/files/{rel}", "label": label, "group": group, "desc": desc})
-        if (project / "pcb_mfg" / "jlcpcb_order_pack.zip").is_file():
-            downloads.append({
-                "path": "pcb_mfg/jlcpcb_order_pack.zip",
-                "url": "/artifact/pcb_mfg/jlcpcb_order_pack.zip",
-                "label": "JLCPCB Order Pack (ZIP)",
-                "group": "pcb",
-                "desc": "Gerbers, LCSC BOM, Pick & Place CPL & KiCad project",
-            })
 
         glb = files_dir / "model.glb"
         assembled_meshes = {}
@@ -559,8 +578,7 @@ def _collect_scene_data(
             if (project / "pcb_spec.json").is_file() or (project / "inputs" / "pcb_spec.json").is_file():
                 raise ValueError(
                     f"No built version and no design.py in {project}. "
-                    "Generate a 3D enclosure first (e.g. `t3build easyeda enclosure <project>` or "
-                    "`t3build pcb generate <project> --enclosure`) before opening Studio."
+                    "Run `t3build easyeda enclosure <project>` to create design.py from the existing board before opening Studio."
                 )
             raise ValueError(f"No built version and no design.py in {project}")
         d = Design(project, saved_settings(project), None)
@@ -603,18 +621,21 @@ def _collect_scene_data(
                 }
             )
 
+    lang = _page_language(
+        project, title,
+        [summary, *(p["label"] for p in parts_data), *(p.get("label") for p in params.values()),
+         *(_step_text(s) for s in steps)],
+    )
+    pcb = board_summary(project)
+    circuit = circuit_summary(project)
+    if ver is not None and (project / "pcb_mfg" / "jlcpcb_order_pack.zip").is_file():
+        from .pcb_gen import mfg_summary
+
+        mfg = (pcb or {}).get("mfg") or mfg_summary(project)
+        downloads.append(_order_download(pcb, mfg, circuit, lang))
     return {
         "title": title,
-        "lang": _page_language(
-            project,
-            title,
-            [
-                summary,
-                *(p["label"] for p in parts_data),
-                *(p.get("label") for p in params.values()),
-                *(_step_text(s) for s in steps),
-            ],
-        ),
+        "lang": lang,
         "summary": summary,
         "projectId": hashlib.sha256(str(project.resolve()).encode("utf-8")).hexdigest()[:16],
         "version": resolved_version,
@@ -631,11 +652,11 @@ def _collect_scene_data(
         "parts": parts_data,
         "studies": studies_data,
         "physics": _last_physics(project / "try_physics.json"),
-        "pcbSpec": board_summary(project),
+        "pcbSpec": pcb,
         "boardCounts": _board_counts(project),
         "boardImages": {} if live_server else _board_images(project),
         "sculta": sculta_source(project),
-        "circuit": circuit_summary(project),
+        "circuit": circuit,
         "firmware": firmware_summary(project),
     }
 
@@ -929,6 +950,8 @@ HTML_TEMPLATE = """<!doctype html>
   .dl-item span { font: 400 11px/1.3 var(--font-sans, sans-serif); color: var(--c-muted); }
   .dl-item.primary { background: rgba(217,119,87,0.15); border: 1px solid rgba(217,119,87,0.35); }
   .dl-item.disabled { opacity: 0.6; cursor: default; }
+  .dl-item.blocked { background: rgba(248,113,113,0.12); border: 1px solid var(--c-red); opacity: 1; }
+  .dl-item.blocked b { color: var(--c-red); }
   .dl-item.cut { flex-direction: row; align-items: center; gap: 6px; cursor: default; }
   .dl-item.cut b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .dl-item.cut:hover { background: transparent; }
@@ -3704,13 +3727,18 @@ function renderDrawer() {
             return `<div class="dl-item cut"><b title="${name}">${name}</b>${cutFilesHtml(d.part)}</div>`;
           }
           const href = d.url || `/download/${d.path}`;
+          // A simulation or preflight can also finish after this page was loaded.
+          const warning = d.group !== 'pcb' ? '' : circuitFailed() ? d.circuitWarning
+            : d.blocked ? d.label : pcbPack()?.packReady === false ? d.preflightWarning : '';
+          const label = esc(warning || d.label);
+          const style = warning ? 'blocked' : i === 0 || d.primary ? 'primary' : '';
           if (DATA.liveServer) {
-            return `<a class="dl-item ${i === 0 || d.group === 'pcb' ? 'primary' : ''}" href="${esc(href)}" download><b>${esc(d.label)}</b><span>${esc(d.desc || '')}</span></a>`;
+            return `<a class="dl-item ${style}" href="${esc(href)}" download><b>${label}</b><span>${esc(d.desc || '')}</span></a>`;
           }
           if (isKit(d)) {
             return `<button type="button" class="dl-item primary" id="dl-offline-kit"><b>${esc(d.label)}</b><span>${esc(d.desc || '')}</span></button>`;
           }
-          return `<div class="dl-item disabled"><b>${esc(d.label)}</b><span>${esc(d.desc || 'Open in Studio to download')}</span></div>`;
+          return `<div class="dl-item disabled ${warning ? 'blocked' : ''}"><b>${label}</b><span>${esc(d.desc || 'Open in Studio to download')}</span></div>`;
         }).join('') + (DATA.liveServer
           ? ''
           : hasOfflineKit

@@ -16,11 +16,13 @@ import secrets
 import signal
 import threading
 import time
+import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from .live import Live, read_json, remove, running, write_private
+from .pcb_gen import _PACK_INPUTS
 from .pipeline import versions
 from .studio_tools import Tools, artifact
 from .t3_preview import render_html
@@ -42,8 +44,18 @@ PAGE_SOURCES = (
     "inputs/firmware.rs",
     "inputs/sculta_source.sculta",
     "inputs/sculta_model.sculta",
+    "pcb_mfg/preflight.json",
+    *("pcb_mfg/" + name for name in _PACK_INPUTS),
 )
 INLINE_TYPES = {".png": "image/png", ".svg": "image/svg+xml"}
+
+
+def _kit_name(title, version):
+    """Match fileStem() in the offline preview, including the 60 code point limit."""
+    title = unicodedata.normalize("NFC", title or "")
+    clean = "".join(c if c in "_-" or unicodedata.category(c)[0] in "LMN" else " " for c in title)
+    stem = re.sub(" +", "-", clean)[:60].strip("-") or "t3-build"
+    return f"{stem}-{version}.zip"
 
 
 def create_engine(project: Path):
@@ -377,15 +389,20 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
                     target = None
             if not target:
                 return self.refuse(404, "No such file in this version")
+            if target == root / "kit.zip":
+                report = read_json(root / "files" / "report.json", {})
+                return self.attach(target, _kit_name(report.get("title", pages.project.name), latest.name))
             return self.attach(target)
 
-        def attach(self, target):
-            label = re.sub(r"[^\w .-]+", "_", target.name, flags=re.ASCII)
+        def attach(self, target, filename=None):
+            filename = filename or target.name
+            label = re.sub(r"[^\w .-]+", "_", filename, flags=re.ASCII)
+            encoded = quote(filename, safe="")
             return self.reply(
                 200,
                 target.read_bytes(),
                 "application/octet-stream",
-                Content_Disposition=f'attachment; filename="{label}"',
+                Content_Disposition=f"attachment; filename=\"{label}\"; filename*=UTF-8''{encoded}",
             )
 
         def artifact(self, name):

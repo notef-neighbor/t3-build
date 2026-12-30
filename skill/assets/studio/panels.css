@@ -13,6 +13,8 @@
     background: rgba(245,158,11,0.13); border: 1px solid rgba(245,158,11,0.45); color: #fde68a;
   }
   .pcb-issues.alarm { background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.5); color: #fecaca; }
+  .pcb-issues .pcb-short { display: block; margin-bottom: 3px; font-size: 13px; color: #fff; }
+  .dl-pill.blocked { line-height: 1.35; background: rgba(248,113,113,0.12); border: 1px solid var(--c-red); color: var(--c-red); }
   .pcb-issues .action-btn { margin: 6px 0 0; padding: 6px 8px; }
   .pcb-issues[hidden] { display: none; }
   .pcb-issues ul { margin: 3px 0 0; padding-left: 15px; }

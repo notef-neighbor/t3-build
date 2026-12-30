@@ -4,9 +4,9 @@
 const MAX_BOARD_MB = 25; // as in studio_tools.py
 const BRIDGE_POLL_MS = 5000;
 const FORMATS = ['usdz', 'obj', 'stl', '3mf', 'step', 'dxf', 'ply', 'vox'];
-const STATES = { connected: ['good', 'Connected'], bridge_only: ['half', 'Bridge Ready'], offline: ['', 'Offline'] };
-const HEIGHT_FROM = { user: 'set by you', step: 'from STEP', package: 'typical', default: 'assumed' };
-const STUDIO_ONLY = 'Read-only preview. Launch Studio (t3build studio) for interactive tools.';
+const STATES = { connected: ['good', T('接続済み', 'Connected')], bridge_only: ['half', T('ブリッジ準備OK', 'Bridge Ready')], offline: ['', T('オフライン', 'Offline')] };
+const HEIGHT_FROM = { user: T('手入力', 'set by you'), step: T('STEP の値', 'from STEP'), package: T('標準値', 'typical'), default: T('仮の値', 'assumed') };
+const STUDIO_ONLY = T('閲覧専用です。操作するには Studio（t3build studio）で開いてください。', 'Read-only preview. Launch Studio (t3build studio) for interactive tools.');
 const SAMPLE = `units("mm")
 _base = box(60, 40, 4, z0=0)
   | cut(cyl(2.2, 12), at=[(24, 14, 2), (24, -14, 2)])
@@ -15,6 +15,9 @@ _stand = box(4, 30, 22, z0=3.5, at=(-10, 0, 0))
 bracket = union([_base, _stand])
   | mat("clay", color=(0.85, 0.47, 0.34), roughness=0.6)
 `;
+const LID_NAME = { auto: T('自動', 'Auto'), screw: T('ねじ', 'Screw'), snap: T('はめ込み', 'Snap') };
+const verdictText = v => T({ pass: '合格', warn: '注意', fail: '異常' }[v], null) || v.toUpperCase();
+const builtText = answer => T(`${answer.built} をビルドしました。`, `Built ${answer.built}.`);
 const script = () => tools.draft ?? (DATA.sculta?.code || '');
 // An exported page has no server: its panels show results first, and the controls that cannot work come last.
 const IS_STUDIO = Boolean(DATA.liveServer);
@@ -26,6 +29,7 @@ const PCB_TEMPLATES = [
   { id: 'imu_servo_controller', label: 'PCA9685 TSSOP-28 + BMI270 LGA-14 IMU & Servo Controller', sizeMm: [64, 44], board: 't3_imu_servo_controller' },
 ];
 const FIRST_TEMPLATE = 'pwm_motor_controller';
+const SIM_ASK_MS = 3000; // 1000 to 10000 is fine: opening the list of downloads always asks
 const CONFIRM_MS = 6000; // long enough to read what gets replaced, short enough that a forgotten click is harmless
 const inOrder = (results, controls) => IS_STUDIO ? controls + results : results + offlineNote() + controls;
 const isModelTab = () => ['editor', 'pcb', 'circuit', 'firmware', 'sculta'].includes(activeTab);
@@ -48,7 +52,7 @@ const tools = {
   // Per mode: the last result, and the inputs it was made with.
   cirRes: lastCirMode ? { [lastCirMode]: lastCircuit } : {}, cirRan: {},
   // The result that says whether the board may be ordered. A later motor or netlist run does not replace it.
-  boardSim: lastCircuit,
+  boardSim: lastCircuit, simAskedAt: -Infinity,
   fwLang: DATA.firmware?.language === 'rust' ? 'rust' : 'c',
   fwDrafts: {}, fwDraft: null, fwState: DATA.firmware?.lastState || null, fwElec: null, fwLedR: 330, fwBusy: false, fwSerial: [], fwCompiled: Boolean(DATA.firmware?.compiled),
   // What runs on the simulated chip. fwLang is only the language in the editor.
@@ -66,7 +70,7 @@ async function callTool(path, body) {
       : { cache: 'no-store' });
     const answer = await res.json().catch(() => null);
     return answer || { ok: false, error: `HTTP ${res.status}` };
-  } catch { return { ok: false, error: 'Cannot connect to Studio server' }; }
+  } catch { return { ok: false, error: T('Studio サーバーに接続できません', 'Cannot connect to Studio server') }; }
 }
 // One action at a time, with a running clock: a build takes several seconds.
 async function runTool(label, path, body) {
@@ -79,8 +83,8 @@ async function runTool(label, path, body) {
   clearInterval(clock);
   tools.job = null;
   if (!answer.ok) {
-    const where = answer.stage === 'build' ? 'Build failed: ' : '';
-    tools.say = { bad: true, text: where + (answer.error || 'Could not complete action'), list: [answer.hint, ...Object.values(answer.failed || {})].filter(Boolean) };
+    const where = answer.stage === 'build' ? T('ビルド失敗: ', 'Build failed: ') : '';
+    tools.say = { bad: true, text: where + (answer.error || T('操作を完了できませんでした', 'Could not complete action')), list: [answer.hint, ...Object.values(answer.failed || {})].filter(Boolean) };
   }
   paintTools();
   return answer;
@@ -90,7 +94,7 @@ function succeed(text, list = []) {
   paintTools();
 }
 function askReplace(text, yes, no = () => { tools.say = null; paintSay(); }) {
-  tools.say = { text, list: ['Your current design.py will be backed up to design.py.bak-<timestamp>'], yes, no };
+  tools.say = { text, list: [T('今の design.py は design.py.bak-<日時> に控えを残します', 'Your current design.py will be backed up to design.py.bak-<timestamp>')], yes, no };
   paintTools();
 }
 
@@ -176,10 +180,10 @@ function paintSay() {
   if (!say) return;
   const more = say.full && !say.open;
   box.innerHTML = `${esc(say.text)}${say.full && say.open ? `<pre class="say-full" id="say-full" tabindex="0">${esc(say.full)}</pre>` : say.list?.length ? `<ul>${say.list.slice(0, 8).map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}`
-    + (say.yes ? '<div class="tool-row"><button class="action-btn strong" id="say-yes">Replace design.py</button><button class="action-btn" id="say-no">Cancel</button></div>' : '')
-    + (say.full ? `<div class="tool-row"><button class="action-btn" id="say-more" aria-expanded="${!more}">${more ? 'Show full error' : 'Show less'}</button><button class="action-btn" id="say-copy">Copy</button></div>` : '');
+    + (say.yes ? `<div class="tool-row"><button class="action-btn strong" id="say-yes">${T('design.py を置き換える', 'Replace design.py')}</button><button class="action-btn" id="say-no">${T('やめる', 'Cancel')}</button></div>` : '')
+    + (say.full ? `<div class="tool-row"><button class="action-btn" id="say-more" aria-expanded="${!more}">${more ? T('エラー全文を表示', 'Show full error') : T('閉じる', 'Show less')}</button><button class="action-btn" id="say-copy">${T('コピー', 'Copy')}</button></div>` : '');
   document.getElementById('say-more')?.addEventListener('click', () => { say.open = !say.open; paintSay(); });
-  document.getElementById('say-copy')?.addEventListener('click', async () => showToast(await copyText(say.full) ? 'Error copied' : 'Could not copy. Select the text instead'));
+  document.getElementById('say-copy')?.addEventListener('click', async () => showToast(await copyText(say.full) ? T('エラーをコピーしました', 'Error copied') : T('コピーできません。文字を選んでコピーしてください', 'Could not copy. Select the text instead')));
   document.getElementById('say-yes')?.addEventListener('click', say.yes);
   document.getElementById('say-no')?.addEventListener('click', say.no);
 }
@@ -199,7 +203,7 @@ const onClick = (id, fn) => document.getElementById(id)?.addEventListener('click
 // Links to generated files ------------------------------------------------------------------------
 const baseName = f => f.name.split('/').pop();
 function pill(f) {
-  return `<a class="dl-pill sec ${f.stale ? 'old' : ''}" href="${esc(f.url)}" download="${esc(baseName(f))}"${f.stale ? ' title="Generated from a previous version"' : ''}>${esc(baseName(f))}</a>`;
+  return `<a class="dl-pill sec ${f.stale ? 'old' : ''}" href="${esc(f.url)}" download="${esc(baseName(f))}"${f.stale ? ` title="${T('前のバージョンから作られたファイルです', 'Generated from a previous version')}"` : ''}>${esc(baseName(f))}</a>`;
 }
 function paintLinks(id, files) {
   const box = document.getElementById(id);
@@ -235,12 +239,12 @@ async function pollBridge() {
 function paintBridge() {
   const state = document.getElementById('ee-state'), b = tools.bridge;
   if (!state) return;
-  const [cls, label] = b ? STATES[b.state] || STATES.offline : ['', DATA.liveServer ? 'Checking…' : 'Offline'];
+  const [cls, label] = b ? STATES[b.state] || STATES.offline : ['', DATA.liveServer ? T('確認中…', 'Checking…') : T('オフライン', 'Offline')];
   state.className = `state-pill ${cls}`; state.textContent = label;
   document.getElementById('ee-hint').textContent = !b ? ''
-    : b.state === 'connected' ? 'Open a PCB in EasyEDA Pro and click Pull'
-    : b.state === 'bridge_only' ? 'Open EasyEDA Pro and enable the Run API Gateway extension'
-    : 'Click Start Bridge to connect, or import a PCB file below';
+    : b.state === 'connected' ? T('EasyEDA Pro で基板を開いてから「EasyEDA から取得」を押してください', 'Open a PCB in EasyEDA Pro and click Pull')
+    : b.state === 'bridge_only' ? T('EasyEDA Pro を開き、Run API Gateway 拡張を有効にしてください', 'Open EasyEDA Pro and enable the Run API Gateway extension')
+    : T('「ブリッジを開始」で接続するか、下から PCB ファイルを取り込んでください', 'Click Start Bridge to connect, or import a PCB file below');
   const pick = document.getElementById('ee-window'), ids = (b?.windows || []).map(w => w.windowId);
   pick.hidden = ids.length < 2;
   if (b && pick.dataset.ids !== ids.join()) {
@@ -256,17 +260,17 @@ function boardArrived(answer, text) {
   if (!answer) return;
   const warnings = answer.warnings || [];
   if (answer.needsForce) {
-    askReplace('Board imported. Your existing design.py is a custom design, so the enclosure was not written yet. Replace it with the generated enclosure?', () => buildCase(true), () => reopen(null));
+    askReplace(T('基板を取り込みました。今の design.py は独自の設計なので、ケースはまだ書き込んでいません。生成したケースに置き換えますか？', 'Board imported. Your existing design.py is a custom design, so the enclosure was not written yet. Replace it with the generated enclosure?'), () => buildCase(true), () => reopen(null));
     return;
   }
-  if (answer.ok) return reopen({ text: answer.built ? `${text} Built ${answer.built}.` : text, list: warnings });
+  if (answer.ok) return reopen({ text: answer.built ? `${text} ${builtText(answer)}` : text, list: warnings });
   // The board counts although the case could not be built from it.
   if (answer.stage === 'build') reopen({ ...tools.say, list: warnings });
 }
 async function buildCase(force = false) {
-  const answer = await runTool('Generating enclosure', '/easyeda/enclosure', { lid: tools.lid, force, build: true });
-  if (answer?.needsForce) return askReplace('Your existing design.py is a custom design. Replace it with the generated enclosure?', () => buildCase(true));
-  if (answer?.ok) reopen({ text: `Enclosure built (${answer.lid} lid) · ${answer.built}`, list: answer.warnings });
+  const answer = await runTool(T('ケースを生成中', 'Generating enclosure'), '/easyeda/enclosure', { lid: tools.lid, force, build: true });
+  if (answer?.needsForce) return askReplace(T('今の design.py は独自の設計です。生成したケースに置き換えますか？', 'Your existing design.py is a custom design. Replace it with the generated enclosure?'), () => buildCase(true));
+  if (answer?.ok) reopen({ text: T(`ケースをビルドしました（ふた: ${LID_NAME[answer.lid] || answer.lid}）· ${answer.built}`, `Enclosure built (${answer.lid} lid) · ${answer.built}`), list: answer.warnings });
 }
 function readBase64(file) {
   return new Promise((done, failed) => {
@@ -280,42 +284,43 @@ const buildsToo = () => tools.enclosure || Boolean(DATA.pcbSpec?.used);
 async function importBoard() {
   const file = tools.file;
   if (file.size > MAX_BOARD_MB * 1048576) {
-    tools.say = { bad: true, text: `${file.name} exceeds the ${MAX_BOARD_MB} MB limit` };
+    tools.say = { bad: true, text: T(`${file.name} は上限の ${MAX_BOARD_MB} MB を超えています`, `${file.name} exceeds the ${MAX_BOARD_MB} MB limit`) };
     return paintTools();
   }
   let content;
   try { content = await readBase64(file); }
-  catch { tools.say = { bad: true, text: `Could not read ${file.name}` }; return paintTools(); }
+  catch { tools.say = { bad: true, text: T(`${file.name} を読み込めませんでした`, `Could not read ${file.name}`) }; return paintTools(); }
   const thickness = parseFloat(document.getElementById('pcb-thickness').value);
-  boardArrived(await runTool('Importing PCB', '/easyeda/import', {
+  boardArrived(await runTool(T('PCB を取り込み中', 'Importing PCB'), '/easyeda/import', {
     filename: file.name, content_b64: content, enclosure: tools.enclosure, build: buildsToo(),
     board: document.getElementById('pcb-board').value.trim() || null, thickness: Number.isFinite(thickness) ? thickness : null,
-  }), `Imported ${file.name}.`);
+  }), T(`${file.name} を取り込みました。`, `Imported ${file.name}.`));
 }
 async function exportOutline() {
-  const answer = await runTool('Exporting board outline', '/easyeda/export-outline', {});
+  const answer = await runTool(T('基板の外形を書き出し中', 'Exporting board outline'), '/easyeda/export-outline', {});
   if (!answer?.ok) return null;
   tools.outline = mergeFiles(tools.outline, answer.links);
   paintLinks('pcb-links', tools.outline);
-  succeed(`Exported ${answer.size.map(x => x.toFixed(1)).join(' × ')} mm outline. EasyEDA board left untouched.`, answer.warnings);
+  const size = answer.size.map(x => x.toFixed(1)).join(' × ');
+  succeed(T(`${size} mm の外形を書き出しました。EasyEDA の基板は変更していません。`, `Exported ${size} mm outline. EasyEDA board left untouched.`), answer.warnings);
   return answer.links;
 }
 
 function heightRow(c) {
   const guess = c.heightSource === 'default' ? 'guess' : '';
   return `<label class="h-row"><span class="h-name"><b>${esc(c.ref)}</b><span class="${guess}" title="${esc(c.label || c.package)}">${HEIGHT_FROM[c.heightSource]}${c.label || c.package ? ' · ' + esc(c.label || c.package) : ''}</span></span>
-    <input class="field num" type="number" min="0.01" max="500" step="any" value="${c.height}" data-ref="${esc(c.ref)}" data-live aria-label="${esc(c.ref)} height in mm"></label>`;
+    <input class="field num" type="number" min="0.01" max="500" step="any" value="${c.height}" data-ref="${esc(c.ref)}" data-live aria-label="${esc(c.ref)} ${T('の高さ（mm）', 'height in mm')}"></label>`;
 }
 function boardHtml(s) {
   if (!s) return `<div class="caption" style="margin:0">${hasPcb() ? T('基板の寸法データはまだ読み込まれていません。', 'The size and parts of this board are not loaded.') : T('基板はまだありません。', 'No board loaded yet. Generate, pull or import one above.')}</div>`;
   if (s.error) return `<div class="caption" style="margin:0;color:var(--c-red)">${esc(s.error)}</div>`;
-  const plugs = s.connectors.map(c => `${esc(c.ref)} ${esc(c.kind.replace('_', '-'))} ${esc(c.side)}`).join('<br>') || 'none';
+  const plugs = s.connectors.map(c => `${esc(c.ref)} ${esc(c.kind.replace('_', '-'))} ${esc(c.side)}`).join('<br>') || T('なし', 'none');
   return `
-    <div class="kv"><span>Source</span><b>${esc(s.source.file || s.source.kind)}</b></div>
-    <div class="kv"><span>Thickness</span><b>${s.thickness} mm${s.thicknessSource === 'default' ? ' (assumed)' : ''}</b></div>
-    <div class="kv"><span>Mounting holes</span><b>${s.holes}</b></div>
-    <div class="kv" style="align-items:flex-start"><span>Connectors</span><b>${plugs}</b></div>
-    ${s.warnings.length ? `<details class="tool-more" style="margin-top:8px"><summary>${s.warnings.length} warnings</summary><ul>${s.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></details>` : ''}`;
+    <div class="kv"><span>${T('読み込み元', 'Source')}</span><b>${esc(s.source.file || s.source.kind)}</b></div>
+    <div class="kv"><span>${T('板厚', 'Thickness')}</span><b>${s.thickness} mm${s.thicknessSource === 'default' ? T('（仮の値）', ' (assumed)') : ''}</b></div>
+    <div class="kv"><span>${T('取り付け穴', 'Mounting holes')}</span><b>${s.holes}</b></div>
+    <div class="kv" style="align-items:flex-start"><span>${T('コネクタ', 'Connectors')}</span><b>${plugs}</b></div>
+    ${s.warnings.length ? `<details class="tool-more" style="margin-top:8px"><summary>${T(`警告 ${s.warnings.length} 件`, `${s.warnings.length} warnings`)}</summary><ul>${s.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></details>` : ''}`;
 }
 
 const pcbPack = () => tools.pcbGen || DATA.pcbSpec?.mfg || null;
@@ -340,16 +345,36 @@ function templateOptions() {
 function takePcbStatus(mfg) {
   const had = hasPcb();
   tools.pcbGen = mfg;
+  paintOrderLink();
   if (hasPcb() !== had && activeTab === 'pcb') renderDrawer();
 }
 function takeBoardSim(res) {
   if (!res || (res.kind !== 'pcb_power' && tools.boardSim?.kind === 'pcb_power')) return;
   tools.boardSim = res;
   if (activeTab === 'pcb') paintPcbGen();
+  paintOrderLink();
+}
+// Why the order pack may not be ordered, or an empty text.
+const CIRCUIT_WARNING = T('⚠️ 回路エラー — 通電・発注禁止（調査用 ZIP）', '⚠️ Circuit Fail — Do not order (Inspect ZIP)');
+const PREFLIGHT_WARNING = T('⚠️ 基板チェック未通過 — 確認用 ZIP', '⚠️ DRC/Preflight Fail — Inspect ZIP only');
+const orderWarning = () => circuitFailed() ? CIRCUIT_WARNING : pcbPack()?.packReady === false ? PREFLIGHT_WARNING : '';
+const ORDER_PACK = 'JLCPCB Order Pack (ZIP)';
+// `Build it` was drawn with what the page knew when it was loaded. Its link follows every later result.
+function paintOrderLink() {
+  const d = (DATA.downloads || []).find(q => q.group === 'pcb');
+  if (!d) return;
+  // Without the state of the pack, a link that was blocked at the start is not declared good.
+  const warning = orderWarning() || (d.blocked && !pcbPack() ? PREFLIGHT_WARNING : '');
+  Object.assign(d, { blocked: Boolean(warning), primary: !warning, label: warning || ORDER_PACK });
+  const link = [...document.querySelectorAll('#dl-menu a.dl-item')].find(a => a.getAttribute('href') === d.url);
+  if (!link) return;
+  link.classList.toggle('blocked', d.blocked); link.classList.toggle('primary', d.primary);
+  link.querySelector('b').textContent = d.label;
 }
 // The agent may have simulated the board since this page was opened.
 async function loadBoardSim() {
   if (!IS_STUDIO) return;
+  tools.simAskedAt = performance.now();
   const answer = await callTool('/circuit/status');
   if (answer.ok) takeBoardSim(answer.lastSim);
 }
@@ -359,11 +384,16 @@ function circuitFailed() {
   // A result names its board. After a new board without a simulation, it speaks about the old one.
   return !sim.board || !hasPcb() || [pcbName(), packBoard()].includes(sim.board);
 }
+// A supply that is shorted can burn the board and what feeds it, so it gets words of its own.
+const isShort = c => c.id === 'power_short' && c.status === 'fail';
+const SHORTED = () => T('電源が短絡しています。通電・発注しないでください', 'SHORT CIRCUIT — do not power or order this board');
+// The engine writes its checks in English. The pins behind the warning read the same in both languages.
+const checkLabel = c => JAPANESE && isShort(c) ? `短絡箇所: ${c.label.replace(/^SHORT CIRCUIT[^.]*\.\s*/, '').replace(/^Power rail short:\s*/, '')}` : c.label;
 function circuitAlarmHtml() {
   if (!circuitFailed()) return '';
   const failed = (tools.boardSim.checks || []).filter(c => c.status === 'fail');
-  return `<b>⚠ ${T('回路シミュレーションで異常が見つかりました', 'Electrical simulation failed')}</b>
-    ${failed.length ? `<ul>${failed.slice(0, ISSUES_SHOWN).map(c => `<li>${esc(c.label)}</li>`).join('')}</ul>` : ''}
+  return `${failed.some(isShort) ? `<b class="pcb-short">⚠ ${SHORTED()}</b>` : ''}<b>${failed.some(isShort) ? '' : '⚠ '}${T('回路シミュレーションで異常が見つかりました', 'Electrical simulation failed')}</b>
+    ${failed.length ? `<ul>${failed.slice(0, ISSUES_SHOWN).map(c => `<li>${esc(checkLabel(c))}</li>`).join('')}</ul>` : ''}
     <div>${T('JLCPCB に発注する前に、回路タブを確認してください。', 'Review the Circuit tab before ordering JLCPCB fabrication.')}</div>
     <button class="action-btn" id="pcb-see-circuit">${T('回路タブを開く', 'Open Circuit tab')}</button>`;
 }
@@ -404,11 +434,11 @@ function paintPcbGen() {
   const mfg = pcbPack(), st = document.getElementById('pcb-gen-state');
   if (st) {
     const ready = mfg?.packReady !== undefined ? Boolean(mfg.packReady) : Boolean(mfg?.generated);
-    const [cls, label] = mfg?.generated && circuitFailed() ? ['bad', T('回路エラー — 発注前に要確認', 'Circuit Fail — Do not order')]
-      : mfg?.generated ? (ready ? ['good', 'Pack Ready'] : ['half', 'Review DRC/BOM'])
-      : !IS_STUDIO ? ['', 'Studio Only']
+    const [cls, label] = mfg?.generated && circuitFailed() ? ['bad', T('回路エラー — 通電・発注禁止', 'Circuit Fail — Do not order')]
+      : mfg?.generated ? (ready ? ['good', T('発注準備OK', 'Pack Ready')] : ['half', T('DRC/BOM を確認', 'Review DRC/BOM')])
+      : !IS_STUDIO ? ['', T('Studio 専用', 'Studio Only')]
       : hasPcb() ? ['', T('製造データなし', 'No order pack')]
-      : mfg && !mfg.available ? ['', 'Not Installed'] : ['good', 'Ready'];
+      : mfg && !mfg.available ? ['', T('未インストール', 'Not Installed')] : ['good', T('準備OK', 'Ready')];
     st.className = `state-pill ${cls}`; st.textContent = label;
   }
   const select = document.getElementById('pcb-tpl');
@@ -441,7 +471,7 @@ function paintPcbGen() {
   other.hidden = !hasBoard() || !packBoard() || packBoard() === pcbName();
   if (!other.hidden) other.textContent = T(`下の図と製造データは別の基板 ${packBoard()} のものです。`, `The drawing and files below belong to another board, ${packBoard()}.`);
   const pills = [];
-  if (f.jlcpcbOrderPack) pills.push(`<a class="dl-pill" href="${esc(f.jlcpcbOrderPack.url)}" download="jlcpcb_order_pack.zip">JLCPCB Order Pack (ZIP)</a>`);
+  if (f.jlcpcbOrderPack) pills.push(`<a class="dl-pill ${orderWarning() ? 'blocked' : ''}" href="${esc(f.jlcpcbOrderPack.url)}" download="jlcpcb_order_pack.zip">${orderWarning() || ORDER_PACK}</a>`);
   if (f.kicadPcb) pills.push(`<a class="dl-pill sec" href="${esc(f.kicadPcb.url)}" download="${esc(baseName(f.kicadPcb))}">KiCad PCB</a>`);
   if (f.gerbersZip) pills.push(`<a class="dl-pill sec" href="${esc(f.gerbersZip.url)}" download="gerbers.zip">Gerbers</a>`);
   if (f.bomCsv) pills.push(`<a class="dl-pill sec" href="${esc(f.bomCsv.url)}" download="bom_jlcpcb.csv">BOM CSV</a>`);
@@ -461,7 +491,7 @@ function askOverwrite(on) {
   const next = pcbTemplates().find(t => t.id === chosenTemplate());
   note.textContent = on ? T(`もう一度押すと ${pcbName()} が「${templateName(next)}」に置き換わります。`, `Click again to replace ${pcbName()} with ${templateName(next)}.`) : '';
 }
-const GENERATE = () => T('基板と JLCPCB 発注データを生成', 'Generate PCB & JLCPCB Pack');
+const GENERATE = () => T('PCB と JLCPCB データを生成', 'Generate PCB & JLCPCB Pack');
 function clickGenerate(e) {
   const template = chosenTemplate();
   if (!template) {
@@ -477,7 +507,7 @@ function clickGenerate(e) {
 }
 
 async function generatePcbPack(template, force = false) {
-  const answer = await runTool('Autorouting PCB & JLCPCB pack', '/pcb/generate', {
+  const answer = await runTool(T('自動配線と JLCPCB データを作成中', 'Autorouting PCB & JLCPCB pack'), '/pcb/generate', {
     template,
     enclosure: tools.enclosure,
     simulate: tools.pcbSim,
@@ -485,7 +515,7 @@ async function generatePcbPack(template, force = false) {
     build: tools.enclosure,
   });
   if (!answer) return;
-  if (answer.mfg) tools.pcbGen = answer.mfg;
+  if (answer.mfg) { tools.pcbGen = answer.mfg; paintOrderLink(); }
   if (answer.circuitSim?.verdict) takeBoardSim({ kind: 'pcb_power', ...answer.circuitSim });
   tools.shotAt = Date.now();
   if (answer.summary) {
@@ -497,15 +527,17 @@ async function generatePcbPack(template, force = false) {
   }
   if (answer.needsForce) {
     askReplace(
-      `Generated ${answer.board} (${answer.components} parts, ${answer.routedTraces} traces) + JLCPCB Pack. Your existing design.py is custom — replace it with the auto-fitted enclosure?`,
+      T(`${answer.board} を生成しました（部品 ${answer.components}、配線 ${answer.routedTraces}）。JLCPCB データも作成済みです。今の design.py は独自の設計です。基板に合わせたケースに置き換えますか？`,
+        `Generated ${answer.board} (${answer.components} parts, ${answer.routedTraces} traces) + JLCPCB Pack. Your existing design.py is custom — replace it with the auto-fitted enclosure?`),
       () => generatePcbPack(template, true),
     );
     return;
   }
   if (answer.ok) {
-    const check = circuitFailed() ? 'the circuit simulation failed. Review the Circuit tab before you order.' : answer.packReady === false ? 'review the listed issues before you order.' : 'JLCPCB Gerbers + BOM + CPL + KiCad ready.';
-    const msg = `Generated ${answer.board} (${answer.components} parts, ${answer.routedTraces} routed traces) · ${check}`;
-    if (answer.built) return reopen({ text: `${msg} Built ${answer.built}.` });
+    const check = circuitFailed() ? T('回路エラーがあります。通電・発注しないでください。', 'the circuit simulation failed. Review the Circuit tab before you order.')
+      : answer.packReady === false ? T('発注前に、表示された問題を確認してください。', 'review the listed issues before you order.') : T('JLCPCB 用の Gerber・BOM・CPL・KiCad が揃いました。', 'JLCPCB Gerbers + BOM + CPL + KiCad ready.');
+    const msg = T(`${answer.board} を生成しました（部品 ${answer.components}、配線 ${answer.routedTraces}）· ${check}`, `Generated ${answer.board} (${answer.components} parts, ${answer.routedTraces} routed traces) · ${check}`);
+    if (answer.built) return reopen({ text: `${msg} ${builtText(answer)}` });
     succeed(msg);
   }
 }
@@ -527,17 +559,17 @@ function pcbCardHtml() {
             <div class="caption pcb-tap">${T('図をタップして拡大表示', 'Tap diagram to open full-size SVG')}</div>
           </div>
           <div class="tool-links" id="pcb-mfg-links"></div>
-          ${s && !s.used ? '<div class="caption">This carrier is a separate board. The model on screen does not read it, so its fit is not checked.</div>' : ''}
+          ${s && !s.used ? `<div class="caption">${T('この基板は別の部品です。画面のモデルは読み込んでいないため、収まりは確認していません。', 'This carrier is a separate board. The model on screen does not read it, so its fit is not checked.')}</div>` : ''}
         </div>
       </section>`;
 }
 function pcbGeneratorHtml(exists) {
   const form = `
         <div class="tool-stack">
-          <select class="field" id="pcb-tpl" data-live aria-label="PCB template"></select>
+          <select class="field" id="pcb-tpl" data-live aria-label="${T('基板テンプレート', 'PCB template')}"></select>
           <div class="tool-row" style="gap:10px">
-            <label class="tool-check"><input type="checkbox" id="pcb-gen-enc" data-live ${tools.enclosure ? 'checked' : ''}> Auto-Enclosure</label>
-            <label class="tool-check"><input type="checkbox" id="pcb-gen-sim" data-live ${tools.pcbSim ? 'checked' : ''}> Run SPICE</label>
+            <label class="tool-check"><input type="checkbox" id="pcb-gen-enc" data-live ${tools.enclosure ? 'checked' : ''}>${T(' ケースも自動生成', ' Auto-Enclosure')}</label>
+            <label class="tool-check"><input type="checkbox" id="pcb-gen-sim" data-live ${tools.pcbSim ? 'checked' : ''}>${T(' SPICE も実行', ' Run SPICE')}</label>
           </div>
           <button class="action-btn ${exists ? '' : 'strong'}" id="pcb-gen-btn" data-live>${esc(GENERATE())}</button>
         </div>
@@ -550,7 +582,7 @@ function pcbGeneratorHtml(exists) {
         </details>
       </section>` : `
       <section class="tool-sec">
-        <h3>Code → PCB (JLCPCB) <span class="state-pill" id="pcb-gen-state"></span></h3>${form}
+        <h3>${T('コード → PCB（JLCPCB）', 'Code → PCB (JLCPCB)')} <span class="state-pill" id="pcb-gen-state"></span></h3>${form}
       </section>`;
 }
 
@@ -559,7 +591,7 @@ function renderPcbPanel(el) {
   const lid = (id, label) => `<button data-lid="${id}" data-live id="lid-${id}" class="${tools.lid === id ? 'on' : ''}" aria-pressed="${tools.lid === id}">${label}</button>`;
   const summary = `
       <section class="tool-sec">
-        <h3>Board Summary</h3>
+        <h3>${T('基板の概要', 'Board Summary')}</h3>
         ${boardHtml(DATA.pcbSpec)}
       </section>`;
   el.innerHTML = `
@@ -569,43 +601,43 @@ function renderPcbPanel(el) {
       <section class="tool-sec">
         <h3>EasyEDA Pro <span class="state-pill" id="ee-state"></span></h3>
         <div class="tool-stack">
-          <select class="field" id="ee-window" aria-label="EasyEDA window" hidden></select>
+          <select class="field" id="ee-window" aria-label="${T('EasyEDA のウィンドウ', 'EasyEDA window')}" hidden></select>
           <div class="tool-row">
-            <button class="action-btn" id="ee-start" data-live>Start Bridge</button>
-            <button class="action-btn" id="ee-pull" data-live>Pull from EasyEDA</button>
+            <button class="action-btn" id="ee-start" data-live>${T('ブリッジを開始', 'Start Bridge')}</button>
+            <button class="action-btn" id="ee-pull" data-live>${T('EasyEDA から取得', 'Pull from EasyEDA')}</button>
           </div>
         </div>
         <div class="caption" id="ee-hint"></div>
       </section>
       <section class="tool-sec">
-        <h3>Import PCB File</h3>
+        <h3>${T('PCB ファイルを取り込む', 'Import PCB File')}</h3>
         <div class="tool-stack">
-          <input class="tool-file" type="file" id="pcb-file" data-live aria-label="PCB file" accept=".epro,.epro2,.json,.kicad_pcb,.step,.stp">
-          <label class="tool-check"><input type="checkbox" id="pcb-enclosure" data-live ${tools.enclosure ? 'checked' : ''}> Auto-generate Enclosure</label>
-          <details class="tool-more"><summary>Options</summary><div class="tool-stack">
-            <label class="tool-label">Board name<input class="field" id="pcb-board" data-live placeholder="several boards"></label>
-            <label class="tool-label">Thickness, mm<input class="field num" id="pcb-thickness" type="number" min="0.1" max="10" step="any" data-live placeholder="file"></label>
+          <input class="tool-file" type="file" id="pcb-file" data-live aria-label="${T('PCB ファイル', 'PCB file')}" accept=".epro,.epro2,.json,.kicad_pcb,.step,.stp">
+          <label class="tool-check"><input type="checkbox" id="pcb-enclosure" data-live ${tools.enclosure ? 'checked' : ''}>${T(' ケースも自動生成', ' Auto-generate Enclosure')}</label>
+          <details class="tool-more"><summary>${T('オプション', 'Options')}</summary><div class="tool-stack">
+            <label class="tool-label">${T('基板名', 'Board name')}<input class="field" id="pcb-board" data-live placeholder="${T('基板が複数ある時だけ', 'several boards')}"></label>
+            <label class="tool-label">${T('板厚 mm', 'Thickness, mm')}<input class="field num" id="pcb-thickness" type="number" min="0.1" max="10" step="any" data-live placeholder="${T('ファイルの値', 'file')}"></label>
           </div></details>
-          <button class="action-btn strong" id="pcb-import" data-live>Import &amp; Build</button>
+          <button class="action-btn strong" id="pcb-import" data-live>${T('取り込んでビルド', 'Import &amp; Build')}</button>
         </div>
       </section>
       ${IS_STUDIO && !exists ? summary : ''}
       ${s?.components.length ? `<section class="tool-sec">
-        <h3>Component Height <span class="pmat">mm</span></h3>
+        <h3>${T('部品の高さ', 'Component Height')} <span class="pmat">mm</span></h3>
         <div id="pcb-heights">${s.components.map(heightRow).join('')}</div>
-        ${s.componentCount > s.components.length ? `<div class="caption">Showing tall parts, connectors &amp; assumed heights (${s.componentCount} total)</div>` : ''}
-        <button class="action-btn" id="pcb-save" data-live style="margin-top:8px">Save &amp; Rebuild</button>
+        ${s.componentCount > s.components.length ? `<div class="caption">${T(`背の高い部品・コネクタ・高さが仮の部品を表示（全 ${s.componentCount} 個）`, `Showing tall parts, connectors &amp; assumed heights (${s.componentCount} total)`)}</div>` : ''}
+        <button class="action-btn" id="pcb-save" data-live style="margin-top:8px">${T('保存して再ビルド', 'Save &amp; Rebuild')}</button>
       </section>` : ''}
       <section class="tool-sec">
-        <h3>Enclosure</h3>
+        <h3>${T('ケース', 'Enclosure')}</h3>
         <div class="tool-stack">
-          <div class="tool-label">Lid<span class="seg" role="group" aria-label="Lid">${lid('auto', 'Auto')}${lid('screw', 'Screw')}${lid('snap', 'Snap')}</span></div>
-          <button class="action-btn strong" id="pcb-enclose" data-live>Generate &amp; Build Enclosure</button>
+          <div class="tool-label">${T('ふた', 'Lid')}<span class="seg" role="group" aria-label="${T('ふた', 'Lid')}">${['auto', 'screw', 'snap'].map(id => lid(id, LID_NAME[id])).join('')}</span></div>
+          <button class="action-btn strong" id="pcb-enclose" data-live>${T('ケースを生成してビルド', 'Generate &amp; Build Enclosure')}</button>
         </div>
       </section>
       <section class="tool-sec">
         <h3>MCAD → EasyEDA</h3>
-        <button class="action-btn" id="pcb-outline" data-live style="margin:0">Export Outline (DXF / JSON / JS)</button>
+        <button class="action-btn" id="pcb-outline" data-live style="margin:0">${T('外形を書き出す（DXF / JSON / JS）', 'Export Outline (DXF / JSON / JS)')}</button>
         <div class="tool-links" id="pcb-links"></div>
       </section>
       ${exists ? pcbGeneratorHtml(true) : ''}
@@ -627,14 +659,14 @@ function renderPcbPanel(el) {
   document.getElementById('pcb-file').addEventListener('change', e => { tools.file = e.target.files[0] || null; paintTools(); });
   document.getElementById('pcb-enclosure').addEventListener('change', e => { tools.enclosure = e.target.checked; document.getElementById('pcb-gen-enc').checked = tools.enclosure; });
   onClick('ee-start', async () => {
-    const answer = await runTool('Starting bridge', '/easyeda/start-bridge', {});
-    if (answer?.ok) { tools.bridge = answer; paintBridge(); succeed(answer.state === 'connected' ? 'Connected to EasyEDA Pro' : 'Bridge started. Waiting for EasyEDA Pro…'); }
+    const answer = await runTool(T('ブリッジを開始中', 'Starting bridge'), '/easyeda/start-bridge', {});
+    if (answer?.ok) { tools.bridge = answer; paintBridge(); succeed(answer.state === 'connected' ? T('EasyEDA Pro に接続しました', 'Connected to EasyEDA Pro') : T('ブリッジを開始しました。EasyEDA Pro を待っています…', 'Bridge started. Waiting for EasyEDA Pro…')); }
   });
   onClick('ee-pull', async () => {
     const pick = document.getElementById('ee-window');
-    boardArrived(await runTool('Pulling from EasyEDA', '/easyeda/pull', {
+    boardArrived(await runTool(T('EasyEDA から取得中', 'Pulling from EasyEDA'), '/easyeda/pull', {
       window: pick.hidden ? null : pick.value, enclosure: tools.enclosure, build: buildsToo(),
-    }), 'Pulled board from EasyEDA.');
+    }), T('EasyEDA から基板を取得しました。', 'Pulled board from EasyEDA.'));
   });
   onClick('pcb-import', importBoard);
   el.querySelectorAll('#pcb-heights input').forEach(i => i.addEventListener('input', () => {
@@ -643,8 +675,8 @@ function renderPcbPanel(el) {
   }));
   onClick('pcb-save', async () => {
     const heights = Object.fromEntries(changedInputs().map(i => [i.dataset.ref, Number(i.value)]));
-    const answer = await runTool('Saving heights & rebuilding', '/easyeda/update-heights', { heights, rebuild: Boolean(DATA.pcbSpec.used) });
-    boardArrived(answer, `Saved heights for ${Object.keys(heights).join(', ')}.`);
+    const answer = await runTool(T('高さを保存して再ビルド中', 'Saving heights & rebuilding'), '/easyeda/update-heights', { heights, rebuild: Boolean(DATA.pcbSpec.used) });
+    boardArrived(answer, T(`${Object.keys(heights).join('、')} の高さを保存しました。`, `Saved heights for ${Object.keys(heights).join(', ')}.`));
   });
   el.querySelectorAll('[data-lid]').forEach(b => b.addEventListener('click', () => {
     tools.lid = b.dataset.lid;
@@ -676,7 +708,7 @@ async function loadOutputs() {
   if (!answer.ok) return;
   tools.outputs = answer.outputs;
   const state = document.getElementById('sc-state');
-  if (state) { state.className = `state-pill ${answer.available ? 'good' : ''}`; state.textContent = answer.available ? answer.version || 'Ready' : 'Not installed'; }
+  if (state) { state.className = `state-pill ${answer.available ? 'good' : ''}`; state.textContent = answer.available ? answer.version || T('準備OK', 'Ready') : T('未インストール', 'Not installed'); }
   paintOutputs();
 }
 function paintOutputs() {
@@ -691,30 +723,30 @@ function paintOutputs() {
   if (shot.dataset.url === url) return;
   shot.dataset.url = url; shot.href = url;
   const img = document.createElement('img');
-  img.alt = '4-view render of the latest version'; img.src = url;
+  img.alt = T('最新バージョンの 4 面図', '4-view render of the latest version'); img.src = url;
   shot.replaceChildren(img);
 }
 async function draw(kind, body = {}) {
   const quad = kind === 'quad';
   const answer = quad
-    ? await runTool('Rendering 4-view studio PNG', '/sculta/render', { size: 1024, view: 'quad' })
-    : await runTool('Generating 2D blueprint SVG', '/sculta/draw', body);
+    ? await runTool(T('4 面図 PNG を描画中', 'Rendering 4-view studio PNG'), '/sculta/render', { size: 1024, view: 'quad' })
+    : await runTool(T('2D 図面 SVG を生成中', 'Generating 2D blueprint SVG'), '/sculta/draw', body);
   if (!answer?.ok) return null;
   if (quad) tools.shotAt = Date.now();
   tools.outputs = mergeFiles(tools.outputs, [answer]);
   paintOutputs();
-  succeed(`Generated ${answer.name} from ${answer.version}`);
+  succeed(T(`${answer.version} から ${answer.name} を生成しました`, `Generated ${answer.name} from ${answer.version}`));
   return [answer];
 }
 async function evalScript(force = false) {
   const scale = parseFloat(document.getElementById('sc-scale').value);
-  const answer = await runTool('Evaluating Sculta & building', '/sculta/eval', {
+  const answer = await runTool(T('Sculta を実行してビルド中', 'Evaluating Sculta & building'), '/sculta/eval', {
     code: script(), scale: Number.isFinite(scale) ? scale : 1, force, build: true,
   });
-  if (answer?.needsForce) return askReplace('Script evaluated. Your existing design.py is a custom design. Replace it with the Sculta model?', () => evalScript(true));
+  if (answer?.needsForce) return askReplace(T('スクリプトを実行しました。今の design.py は独自の設計です。Sculta のモデルに置き換えますか？', 'Script evaluated. Your existing design.py is a custom design. Replace it with the Sculta model?'), () => evalScript(true));
   if (!answer?.ok) return;
   tools.draft = null;
-  reopen({ text: `${answer.sizeMm.map(x => Number(x.toFixed(2))).join(' × ')} mm · ${answer.parts.length} part${answer.parts.length > 1 ? 's' : ''} · ${answer.built}`, list: answer.warnings });
+  reopen({ text: `${answer.sizeMm.map(x => Number(x.toFixed(2))).join(' × ')} mm · ${count(answer.parts.length, 'part', '部品')} · ${answer.built}`, list: answer.warnings });
 }
 
 function renderScultaPanel(el) {
@@ -722,38 +754,38 @@ function renderScultaPanel(el) {
   el.innerHTML = `
     <div class="drawer-scroll">
       <section class="tool-sec">
-        <h3>Sculta-Pipe <span class="state-pill ${can.available ? 'good' : ''}" id="sc-state">${can.available ? 'Ready' : 'Not installed'}</span></h3>
+        <h3>Sculta-Pipe <span class="state-pill ${can.available ? 'good' : ''}" id="sc-state">${can.available ? T('準備OK', 'Ready') : T('未インストール', 'Not installed')}</span></h3>
         <div class="tool-stack">
-          <textarea class="code-box" id="sc-code" aria-label="Sculta script" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" placeholder="${IS_STUDIO ? 'Write a Sculta script here' : 'No Sculta script in this model'}" ${DATA.liveServer ? '' : 'readonly'}></textarea>
-          ${IS_STUDIO ? '<button class="action-btn" id="sc-sample" data-live style="margin:0" hidden>Load sample bracket</button>' : ''}
+          <textarea class="code-box" id="sc-code" aria-label="Sculta script" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" placeholder="${IS_STUDIO ? T('ここに Sculta スクリプトを書く', 'Write a Sculta script here') : T('このモデルに Sculta スクリプトはありません', 'No Sculta script in this model')}" ${DATA.liveServer ? '' : 'readonly'}></textarea>
+          ${IS_STUDIO ? `<button class="action-btn" id="sc-sample" data-live style="margin:0" hidden>${T('見本のブラケットを読み込む', 'Load sample bracket')}</button>` : ''}
           <div class="tool-row">
-            <label class="tool-label" style="flex-shrink:0">Scale<input class="field num" id="sc-scale" type="number" min="0.0001" step="any" value="${Number(can.scale) || 1}" data-live></label>
-            <button class="action-btn strong" id="sc-eval" data-live title="⌘ / Ctrl + Enter">Eval &amp; Build</button>
+            <label class="tool-label" style="flex-shrink:0">${T('倍率', 'Scale')}<input class="field num" id="sc-scale" type="number" min="0.0001" step="any" value="${Number(can.scale) || 1}" data-live></label>
+            <button class="action-btn strong" id="sc-eval" data-live title="⌘ / Ctrl + Enter">${T('実行してビルド', 'Eval &amp; Build')}</button>
           </div>
         </div>
-        <div class="caption">${can.tooLong ? 'Saved script is too large to display here. Eval &amp; Build will replace it with what you write here.' : 'Start with units("mm") when modeling in millimeters.'}</div>
+        <div class="caption">${can.tooLong ? T('保存済みのスクリプトは大きすぎて表示できません。「実行してビルド」を押すと、ここに書いた内容に置き換わります。', 'Saved script is too large to display here. Eval &amp; Build will replace it with what you write here.') : T('ミリ単位で作る時は units("mm") から始めてください。', 'Start with units("mm") when modeling in millimeters.')}</div>
       </section>
       ${offlineNote()}
       <section class="tool-sec">
-        <h3>Studio Render &amp; Drawing</h3>
+        <h3>${T('レンダリングと図面', 'Studio Render &amp; Drawing')}</h3>
         <div class="tool-stack">
-          ${made.length > 1 ? `<label class="tool-label">Part<select class="field" id="sc-part" data-live><option value="">Whole model</option>${made.map(p => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('')}</select></label>` : ''}
+          ${made.length > 1 ? `<label class="tool-label">${T('部品', 'Part')}<select class="field" id="sc-part" data-live><option value="">${T('モデル全体', 'Whole model')}</option>${made.map(p => `<option value="${esc(p.id)}">${esc(p.label)}</option>`).join('')}</select></label>` : ''}
           <div class="tool-row">
-            <button class="action-btn" id="sc-quad" data-live>4-View Quad PNG</button>
-            <button class="action-btn" id="sc-draw" data-live>2D Blueprint SVG</button>
+            <button class="action-btn" id="sc-quad" data-live>${T('4 面図 PNG', '4-View Quad PNG')}</button>
+            <button class="action-btn" id="sc-draw" data-live>${T('2D 図面 SVG', '2D Blueprint SVG')}</button>
           </div>
         </div>
         <a class="shot" id="sc-shot" target="_blank" hidden></a>
         <div class="tool-links" id="sc-drawn"></div>
       </section>
       <section class="tool-sec">
-        <h3>Convert</h3>
+        <h3>${T('形式を変換', 'Convert')}</h3>
         <div class="tool-stack">
-          <div class="chips" role="group" aria-label="Formats">${FORMATS.map(f => `<button class="chip" data-live data-format="${f}" aria-pressed="${tools.formats.has(f)}">${f}</button>`).join('')}</div>
-          <button class="action-btn strong" id="sc-convert" data-live style="margin:0">Convert &amp; Download</button>
+          <div class="chips" role="group" aria-label="${T('形式', 'Formats')}">${FORMATS.map(f => `<button class="chip" data-live data-format="${f}" aria-pressed="${tools.formats.has(f)}">${f}</button>`).join('')}</div>
+          <button class="action-btn strong" id="sc-convert" data-live style="margin:0">${T('変換してダウンロード', 'Convert &amp; Download')}</button>
         </div>
         <div class="tool-links" id="sc-files"></div>
-        ${isBuilt() ? '' : '<div class="caption">Build the model once before converting.</div>'}
+        ${isBuilt() ? '' : `<div class="caption">${T('変換する前に、モデルを一度ビルドしてください。', 'Build the model once before converting.')}</div>`}
       </section>
     </div>${SAY_BOX}`;
   const code = document.getElementById('sc-code');
@@ -778,12 +810,12 @@ function renderScultaPanel(el) {
     paintTools();
   }));
   onClick('sc-convert', async () => {
-    const answer = await runTool('Converting formats', '/sculta/convert', { formats: FORMATS.filter(f => tools.formats.has(f)), part: part() });
+    const answer = await runTool(T('形式を変換中', 'Converting formats'), '/sculta/convert', { formats: FORMATS.filter(f => tools.formats.has(f)), part: part() });
     if (!answer?.links?.length) return;
     tools.outputs = mergeFiles(tools.outputs, answer.links);
     paintOutputs();
     save(answer.links);
-    if (answer.ok) succeed(`Exported ${answer.links.length} files from ${answer.version}`);
+    if (answer.ok) succeed(T(`${answer.version} から ${answer.links.length} 個のファイルを書き出しました`, `Exported ${answer.links.length} files from ${answer.version}`));
   });
   paintOutputs(); paintTools(); loadOutputs();
 }
@@ -793,7 +825,7 @@ function quickStripHtml() {
   if (!DATA.liveServer) return '';
   const button = (id, label) => `<button class="dl-pill sec" id="${id}" data-live>${label}</button>`;
   return `<div class="quick-strip"><div class="dl-row">
-      ${button('q-quad', '4-View PNG (Sculta)')}${button('q-draw', 'Blueprint SVG')}${DATA.pcbSpec ? button('q-outline', 'Export PCB Outline') : ''}
+      ${button('q-quad', T('4 面図 PNG（Sculta）', '4-View PNG (Sculta)'))}${button('q-draw', T('図面 SVG', 'Blueprint SVG'))}${DATA.pcbSpec ? button('q-outline', T('PCB の外形を書き出す', 'Export PCB Outline')) : ''}
     </div><div class="tool-links" id="q-links"></div></div>`;
 }
 function bindQuickStrip() {
@@ -809,6 +841,9 @@ function bindQuickStrip() {
   onClick('q-outline', async () => offer(await exportOutline()));
   paintLinks('q-links', tools.links);
   paintTools();
+  if (!DATA.pcbSpec) return;
+  if (performance.now() - tools.simAskedAt > SIM_ASK_MS) loadBoardSim(); // Every step that is opened draws this tab anew.
+  document.getElementById('btn-dl-menu')?.addEventListener('click', loadBoardSim);
 }
 
 // Circuit (ngspice SPICE + MuJoCo 4.2 Co-Simulation) ----------------------------------------------
@@ -875,27 +910,28 @@ function circuitConditions(res) {
 }
 
 function circuitMetricsHtml(res) {
-  if (!res) return '<div class="caption" style="margin:0">Run SPICE to inspect waveforms, thermal margins, and coupled motor RPM.</div>';
+  if (!res) return `<div class="caption" style="margin:0">${T('SPICE を実行すると、波形・発熱の余裕・モーターの回転数が表示されます。', 'Run SPICE to inspect waveforms, thermal margins, and coupled motor RPM.')}</div>`;
   const m = res.metrics || {}, on = res.detected || {};
   // "—" stands for a rail or a regulator that this board does not have.
   const has = v => v !== undefined && v !== null && v !== '—';
-  const badge = res.verdict === 'pass' ? ['good', 'PASS'] : res.verdict === 'warn' ? ['half', 'WARN'] : ['bad', 'FAIL'];
+  const badge = res.verdict === 'pass' ? ['good', verdictText('pass')] : res.verdict === 'warn' ? ['half', verdictText('warn')] : ['bad', verdictText('fail')];
   const kvs = res.kind === 'motor_driver' ? [
-    ['Avg motor V', `${m.avgMotorV} V`],
-    ['Avg / Peak I', `${m.avgCurrentMa} / ${m.peakCurrentMa} mA`],
-    ['Peak drain V', `${m.peakDrainV} V`],
-    ['MOSFET loss', `${m.driverPowerMw} mW`],
-    ['Coupled RPM', `${m.steadyRpm} RPM`],
-    ['Motor torque', `${m.outputTorqueMnm} mN·m`],
+    [T('モーター平均電圧', 'Avg motor V'), `${m.avgMotorV} V`],
+    [T('平均 / 最大電流', 'Avg / Peak I'), `${m.avgCurrentMa} / ${m.peakCurrentMa} mA`],
+    [T('ドレイン最大電圧', 'Peak drain V'), `${m.peakDrainV} V`],
+    [T('MOSFET の損失', 'MOSFET loss'), `${m.driverPowerMw} mW`],
+    [T('連動時の回転数', 'Coupled RPM'), `${m.steadyRpm} RPM`],
+    [T('モータートルク', 'Motor torque'), `${m.outputTorqueMnm} mN·m`],
   ] : res.kind === 'pcb_power' ? [
     has(m.vBusAvgV) && [on.usb === false ? 'V_bus' : 'USB V_bus', `${m.vBusAvgV} V`],
-    has(m.v3v3AvgV) && ['3.3V rail', `${m.v3v3AvgV} V${has(m.v3v3MinV) ? ` (min ${m.v3v3MinV} V)` : ''}`],
-    has(m.avgCurrentMa) && ['Avg / Peak I', `${m.avgCurrentMa} / ${m.peakCurrentMa} mA`],
-    on.ldo !== false && has(m.ldoLossMw) && ['LDO loss', `${m.ldoLossMw} mW`],
+    has(m.v3v3AvgV) && [T('3.3V 電源', '3.3V rail'), `${m.v3v3AvgV} V${has(m.v3v3MinV) ? ` (min ${m.v3v3MinV} V)` : ''}`],
+    has(m.avgCurrentMa) && [T('平均 / 最大電流', 'Avg / Peak I'), `${m.avgCurrentMa} / ${m.peakCurrentMa} mA`],
+    on.ldo !== false && has(m.ldoLossMw) && [T('LDO の損失', 'LDO loss'), `${m.ldoLossMw} mW`],
   ].filter(Boolean) : Object.entries(m).slice(0, 6).map(([k, v]) => [k, String(v)]);
-  const checks = (res.checks || []).map(c => `<div class="cir-chk ${esc(c.status)}">${esc(c.label)}</div>`).join('');
+  const checks = (res.checks || []).map(c => `<div class="cir-chk ${esc(c.status)}">${esc(checkLabel(c))}</div>`).join('');
   return `
-    <div class="cir-head"><span class="state-pill ${badge[0]}">${badge[1]}</span><span class="cir-stale" id="cir-stale" role="status" hidden>${T('入力が変わりました。Simulate を押すと更新されます', 'Inputs changed — click Simulate to update')}</span><span class="pmat">${esc(res.engine || 'ngspice')}</span></div>
+    ${JAPANESE && (res.checks || []).some(isShort) ? `<div class="pcb-issues alarm" role="alert"><b>⚠ ${SHORTED()}</b></div>` : ''}
+    <div class="cir-head"><span class="state-pill ${badge[0]}">${badge[1]}</span><span class="cir-stale" id="cir-stale" role="status" hidden>${T('入力が変わりました。もう一度シミュレートすると更新されます', 'Inputs changed — click Simulate to update')}</span><span class="pmat">${esc(res.engine || 'ngspice')}</span></div>
     ${circuitConditions(res) ? `<div class="kv cir-for"><span>${T('計算した条件', 'Simulated at')}</span><b>${esc(circuitConditions(res))}</b></div>` : ''}
     ${scopeSvg(res)}
     ${kvs.map(([k, v]) => `<div class="kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')}
@@ -930,12 +966,12 @@ async function driveMechanismFromCircuit(res) {
     while (!mj.on && performance.now() < deadline) await new Promise(r => setTimeout(r, 60));
     if (mj.on) {
       sendCmd(rpm > 0.5 ? { cmd: 'drive', value: true, rpm } : { cmd: 'drive', value: false });
-      showToast(rpm > 0.5 ? `Circuit → MuJoCo 4.2 Live: ${rpm.toFixed(1)} RPM` : 'Circuit fault / 0% PWM — mechanism stopped');
+      showToast(rpm > 0.5 ? T(`回路 → MuJoCo 4.2 Live: ${rpm.toFixed(1)} RPM`, `Circuit → MuJoCo 4.2 Live: ${rpm.toFixed(1)} RPM`) : T('回路の異常または PWM 0% — 機構を停止しました', 'Circuit fault / 0% PWM — mechanism stopped'));
       return;
     }
   }
   mech.auto = rpm > 0.5;
-  showToast(rpm > 0.5 ? `Circuit driving model at ${rpm.toFixed(1)} RPM` : 'Mechanism stopped');
+  showToast(rpm > 0.5 ? T(`回路の結果でモデルを ${rpm.toFixed(1)} RPM で駆動中`, `Circuit driving model at ${rpm.toFixed(1)} RPM`) : T('機構を停止しました', 'Mechanism stopped'));
 }
 
 function renderCircuitPanel(el) {
@@ -945,34 +981,34 @@ function renderCircuitPanel(el) {
 
   const bodyHtml = tools.cirMode === 'motor' ? `
     <section class="tool-sec">
-      <h3>Motor Driver Co-Sim</h3>
+      <h3>${T('モータードライバー連成シミュレーション', 'Motor Driver Co-Sim')}</h3>
       <div class="tool-stack">
-        <label class="tool-label">Motor<select class="field" id="cir-preset" data-live>${presets.map(p => `<option value="${esc(p.id)}" ${tools.cirPreset===p.id?'selected':''}>${esc(p.label)}</option>`).join('')}</select></label>
-        <label class="tool-label">Supply, V<input class="field num" id="cir-v" type="number" min="1.8" max="36" step="0.1" value="${tools.cirV}" data-live></label>
-        <label class="tool-label">PWM Duty<span style="display:inline-flex;align-items:center;gap:6px"><input id="cir-duty" type="range" min="0" max="100" step="1" value="${tools.cirDuty}" style="width:92px;accent-color:var(--c-terra)" data-live><b id="cir-duty-v" style="min-width:34px;text-align:right;font-family:monospace">${tools.cirDuty}%</b></span></label>
-        <label class="tool-label">Load, mN·m<input class="field num" id="cir-load" type="number" min="0" max="500" step="1" value="${tools.cirLoad}" data-live></label>
-        <label class="tool-label">I limit, mA<input class="field num" id="cir-limit" type="number" min="50" max="10000" step="50" value="${tools.cirLimit}" data-live></label>
-        <label class="tool-check"><input type="checkbox" id="cir-diode" data-live ${tools.cirDiode ? 'checked' : ''}> Flyback Schottky diode (1N5819)</label>
+        <label class="tool-label">${T('モーター', 'Motor')}<select class="field" id="cir-preset" data-live>${presets.map(p => `<option value="${esc(p.id)}" ${tools.cirPreset===p.id?'selected':''}>${esc(p.label)}</option>`).join('')}</select></label>
+        <label class="tool-label">${T('電源 V', 'Supply, V')}<input class="field num" id="cir-v" type="number" min="1.8" max="36" step="0.1" value="${tools.cirV}" data-live></label>
+        <label class="tool-label">${T('PWM デューティ', 'PWM Duty')}<span style="display:inline-flex;align-items:center;gap:6px"><input id="cir-duty" type="range" min="0" max="100" step="1" value="${tools.cirDuty}" style="width:92px;accent-color:var(--c-terra)" data-live><b id="cir-duty-v" style="min-width:34px;text-align:right;font-family:monospace">${tools.cirDuty}%</b></span></label>
+        <label class="tool-label">${T('負荷 mN·m', 'Load, mN·m')}<input class="field num" id="cir-load" type="number" min="0" max="500" step="1" value="${tools.cirLoad}" data-live></label>
+        <label class="tool-label">${T('電流制限 mA', 'I limit, mA')}<input class="field num" id="cir-limit" type="number" min="50" max="10000" step="50" value="${tools.cirLimit}" data-live></label>
+        <label class="tool-check"><input type="checkbox" id="cir-diode" data-live ${tools.cirDiode ? 'checked' : ''}>${T(' 還流ショットキーダイオード（1N5819）', ' Flyback Schottky diode (1N5819)')}</label>
         <div class="tool-row">
-          <button class="action-btn" id="cir-run" data-live>Run SPICE</button>
-          <button class="action-btn strong" id="cir-drive" data-live>Run &amp; Drive 3D</button>
+          <button class="action-btn" id="cir-run" data-live>${T('SPICE を実行', 'Run SPICE')}</button>
+          <button class="action-btn strong" id="cir-drive" data-live>${T('実行して 3D を駆動', 'Run &amp; Drive 3D')}</button>
         </div>
       </div>
     </section>` : tools.cirMode === 'pcb' ? `
     <section class="tool-sec">
-      <h3>PCB Power Tree</h3>
+      <h3>${T('基板の電源系統', 'PCB Power Tree')}</h3>
       <div class="tool-stack">
-        <label class="tool-label">${hasBoard() && !DATA.pcbSpec.connectors.some(c => /usb/i.test(c.kind)) ? 'Supply' : 'USB V_bus'}, V<input class="field num" id="cir-v" type="number" min="3.3" max="20" step="0.1" value="${tools.cirBusV}" data-live></label>
-        <label class="tool-label">Load duty, %<input class="field num" id="cir-duty" type="number" min="5" max="100" step="5" value="${tools.cirBusDuty}" data-live></label>
-        <button class="action-btn strong" id="cir-pcb" data-live>Simulate Board Power Tree</button>
+        <label class="tool-label">${hasBoard() && !DATA.pcbSpec.connectors.some(c => /usb/i.test(c.kind)) ? T('電源', 'Supply') : 'USB V_bus'}${T(' ', ', ')}V<input class="field num" id="cir-v" type="number" min="3.3" max="20" step="0.1" value="${tools.cirBusV}" data-live></label>
+        <label class="tool-label">${T('負荷 %', 'Load duty, %')}<input class="field num" id="cir-duty" type="number" min="5" max="100" step="5" value="${tools.cirBusDuty}" data-live></label>
+        <button class="action-btn strong" id="cir-pcb" data-live>${T('基板の電源系統をシミュレート', 'Simulate Board Power Tree')}</button>
       </div>
-      ${hasBoard() ? '' : '<div class="caption">Import a KiCad / EasyEDA PCB in the PCB tab first.</div>'}
+      ${hasBoard() ? '' : `<div class="caption">${T('先に PCB タブで KiCad / EasyEDA の基板を取り込んでください。', 'Import a KiCad / EasyEDA PCB in the PCB tab first.')}</div>`}
     </section>` : `
     <section class="tool-sec">
-      <h3>SPICE Netlist (.cir)</h3>
+      <h3>${T('SPICE ネットリスト（.cir）', 'SPICE Netlist (.cir)')}</h3>
       <div class="tool-stack">
         <textarea class="code-box" id="cir-net" spellcheck="false" ${DATA.liveServer ? '' : 'readonly'}></textarea>
-        <button class="action-btn strong" id="cir-net-run" data-live>Run Custom SPICE</button>
+        <button class="action-btn strong" id="cir-net-run" data-live>${T('このネットリストを実行', 'Run Custom SPICE')}</button>
       </div>
     </section>`;
 
@@ -980,12 +1016,12 @@ function renderCircuitPanel(el) {
     <div class="drawer-scroll">
       ${inOrder(`
       <section class="tool-sec">
-        <h3>Oscilloscope &amp; Checks</h3>
+        <h3>${T('波形と検査', 'Oscilloscope &amp; Checks')}</h3>
         <div id="cir-out">${circuitMetricsHtml(res)}</div>
       </section>`, `
       <section class="tool-sec">
-        <h3>SPICE Engine <span class="state-pill ${info.available ? 'good' : ''}">${esc(info.engine || 'Not installed')}</span></h3>
-        <div class="seg fill" role="group" aria-label="Circuit mode">${modeBtn('motor', 'Motor+PWM')}${modeBtn('pcb', 'PCB Power')}${modeBtn('net', 'Netlist')}</div>
+        <h3>${T('SPICE エンジン', 'SPICE Engine')} <span class="state-pill ${info.available ? 'good' : ''}">${esc(info.engine || T('未インストール', 'Not installed'))}</span></h3>
+        <div class="seg fill" role="group" aria-label="${T('回路の種類', 'Circuit mode')}">${modeBtn('motor', T('モーター+PWM', 'Motor+PWM'))}${modeBtn('pcb', T('基板の電源', 'PCB Power'))}${modeBtn('net', T('ネットリスト', 'Netlist'))}</div>
       </section>
       ${bodyHtml}`)}
     </div>${SAY_BOX}`;
@@ -1023,32 +1059,32 @@ function renderCircuitPanel(el) {
 
   const runMotor = async drive3d => {
     const ran = cirInputs('motor');
-    const answer = await runTool('Running ngspice transient', '/circuit/simulate', {
+    const answer = await runTool(T('ngspice を実行中', 'Running ngspice transient'), '/circuit/simulate', {
       preset: tools.cirPreset, supplyV: tools.cirV, pwmDuty: tools.cirDuty,
       loadTorqueMnm: tools.cirLoad, currentLimitMa: tools.cirLimit, flybackDiode: tools.cirDiode,
     });
     if (!answer?.ok) return;
     circuitDone('motor', ran, answer);
-    succeed(`${answer.verdict.toUpperCase()}: ${answer.metrics.avgCurrentMa} mA avg · ${answer.metrics.steadyRpm} RPM`);
+    succeed(`${verdictText(answer.verdict)}: ${T('平均 ', '')}${answer.metrics.avgCurrentMa} mA${T('', ' avg')} · ${answer.metrics.steadyRpm} RPM`);
     if (drive3d) await driveMechanismFromCircuit(answer);
   };
   onClick('cir-run', () => runMotor(false));
   onClick('cir-drive', () => runMotor(true));
   onClick('cir-pcb', async () => {
     const ran = cirInputs('pcb');
-    const answer = await runTool('Simulating PCB power tree', '/circuit/from-pcb', { supplyV: tools.cirBusV, loadDuty: tools.cirBusDuty });
+    const answer = await runTool(T('基板の電源系統をシミュレート中', 'Simulating PCB power tree'), '/circuit/from-pcb', { supplyV: tools.cirBusV, loadDuty: tools.cirBusDuty });
     if (!answer?.ok) return;
     circuitDone('pcb', ran, answer);
-    const m = answer.metrics, facts = [[m.v3v3AvgV, v => `V_3V3 ${v} V`], [m.avgCurrentMa, v => `${v} mA avg`]].filter(([v]) => Number.isFinite(v)).map(([v, say]) => say(v));
-    succeed([answer.verdict.toUpperCase(), facts.join(' · ')].filter(Boolean).join(': '));
+    const m = answer.metrics, facts = [[m.v3v3AvgV, v => `V_3V3 ${v} V`], [m.avgCurrentMa, v => T(`平均 ${v} mA`, `${v} mA avg`)]].filter(([v]) => Number.isFinite(v)).map(([v, say]) => say(v));
+    succeed([verdictText(answer.verdict), facts.join(' · ')].filter(Boolean).join(': '));
   });
   onClick('cir-net-run', async () => {
     tools.cirNet = netBox.value;
     const ran = cirInputs('net');
-    const answer = await runTool('Running custom SPICE netlist', '/circuit/netlist', { netlist: netBox.value });
+    const answer = await runTool(T('ネットリストを実行中', 'Running custom SPICE netlist'), '/circuit/netlist', { netlist: netBox.value });
     if (!answer?.ok) return;
     circuitDone('net', ran, answer);
-    succeed(`SPICE converged (${answer.channels.length} channels)`);
+    succeed(T(`SPICE の計算が収束しました（${answer.channels.length} チャンネル）`, `SPICE converged (${answer.channels.length} channels)`));
   });
   paintTools();
 }
@@ -1118,29 +1154,30 @@ const boardHasChip = () => (DATA.pcbSpec?.components || []).some(c => !PLUG.test
 const virtualChipNote = () => !hasBoard() || boardHasChip() ? '' : `<div class="caption fw-virtual" id="fw-virtual">${T('仮想の 240×160 MCU デモです。この基板のピン割り当てとはつながっていません', 'Virtual 240×160 MCU demo — not pin-mapped to this carrier board')}</div>`;
 const fwExpected = () => tools.fwCompiled || hasFirmware() || hasElectronics();
 const LANG_NAME = { c: 'C', rust: 'Rust' };
-const runtimeErrorTitle = () => `Runtime error · ${LANG_NAME[tools.fwRunLang] || 'C'}`;
+const runtimeErrorTitle = () => `${T('実行時エラー', 'Runtime error')} · ${LANG_NAME[tools.fwRunLang] || 'C'}`;
+const compileFailed = () => T(`${LANG_NAME[tools.fwFailed]} コンパイル失敗`, `${LANG_NAME[tools.fwFailed]} compile failed`);
 function fwStateText() {
-  if (!DATA.firmware?.available) return IS_STUDIO ? 'No Compiler' : 'Studio Only';
+  if (!DATA.firmware?.available) return IS_STUDIO ? T('コンパイラなし', 'No Compiler') : T('Studio 専用', 'Studio Only');
   if (tools.fwCrash) return runtimeErrorTitle();
-  if (fwLive.brownout) return 'BROWNOUT';
-  if (!tools.fwCompiled) return tools.fwFailed ? `${LANG_NAME[tools.fwFailed]} compile failed` : 'Not Flashed';
+  if (fwLive.brownout) return T('電圧低下', 'BROWNOUT');
+  if (!tools.fwCompiled) return tools.fwFailed ? compileFailed() : T('未書き込み', 'Not Flashed');
   const runs = LANG_NAME[tools.fwRunLang];
-  return `${IS_STUDIO ? 'Running' : 'Flashed'}${runs ? ` · ${runs}` : ''}${tools.fwFailed ? ` (${LANG_NAME[tools.fwFailed]} compile failed)` : ''}`;
+  return `${IS_STUDIO ? T('実行中', 'Running') : T('書き込み済み', 'Flashed')}${runs ? ` · ${runs}` : ''}${tools.fwFailed ? ` (${compileFailed()})` : ''}`;
 }
 
 function fwElectricalHtml(elec) {
-  if (!elec || !elec.metrics) return '<div class="caption" style="margin:0">Flash &amp; interact to run live ngspice 47 electrical checks (3.3V brownout, LED mA, GPIO pull-up).</div>';
+  if (!elec || !elec.metrics) return `<div class="caption" style="margin:0">${T('書き込んで操作すると、ngspice 47 で電気の検査をします（3.3V の電圧低下・LED の電流・GPIO プルアップ）。', 'Flash &amp; interact to run live ngspice 47 electrical checks (3.3V brownout, LED mA, GPIO pull-up).')}</div>`;
   const m = elec.metrics;
-  const badge = elec.brownout || elec.verdict === 'fail' ? ['bad', elec.brownout ? 'BROWNOUT' : 'FAIL']
-    : elec.verdict === 'warn' ? ['half', 'WARN'] : ['good', 'PASS'];
+  const badge = elec.brownout || elec.verdict === 'fail' ? ['bad', elec.brownout ? T('電圧低下', 'BROWNOUT') : verdictText('fail')]
+    : elec.verdict === 'warn' ? ['half', verdictText('warn')] : ['good', verdictText('pass')];
   const checks = (elec.checks || []).map(c => `<div class="cir-chk ${esc(c.status)}">${esc(c.label)}</div>`).join('');
   return `
     <div class="cir-head"><span class="state-pill ${badge[0]}">${badge[1]}</span><span class="pmat">${esc(elec.engine || 'ngspice 47')}</span></div>
-    <div class="kv"><span>3.3V Rail (min / avg)</span><b style="color:${m.v3v3MinV < 3.0 ? 'var(--c-red)' : 'var(--c-green)'}">${m.v3v3MinV} / ${m.v3v3AvgV} V</b></div>
-    <div class="kv"><span>Total Draw / LDO Loss</span><b>${m.totalCurrentMa} mA · ${m.ldoPowerMw} mW</b></div>
-    <div class="kv"><span>LED Current (${tools.fwLedR}Ω)</span><b>${m.ledCurrentMa} mA</b></div>
-    <div class="kv"><span>GPIO Button Pin</span><b>${m.gpioBtnV} V</b></div>
-    <div class="kv"><span>Est. 1000mAh Battery</span><b>${m.estBatteryHours} hrs</b></div>
+    <div class="kv"><span>${T('3.3V 電源（最小 / 平均）', '3.3V Rail (min / avg)')}</span><b style="color:${m.v3v3MinV < 3.0 ? 'var(--c-red)' : 'var(--c-green)'}">${m.v3v3MinV} / ${m.v3v3AvgV} V</b></div>
+    <div class="kv"><span>${T('合計電流 / LDO の損失', 'Total Draw / LDO Loss')}</span><b>${m.totalCurrentMa} mA · ${m.ldoPowerMw} mW</b></div>
+    <div class="kv"><span>${T('LED の電流', 'LED Current')} (${tools.fwLedR}Ω)</span><b>${m.ledCurrentMa} mA</b></div>
+    <div class="kv"><span>${T('GPIO ボタンピン', 'GPIO Button Pin')}</span><b>${m.gpioBtnV} V</b></div>
+    <div class="kv"><span>${T('1000mAh 電池の目安', 'Est. 1000mAh Battery')}</span><b>${m.estBatteryHours} ${T('時間', 'hrs')}</b></div>
     ${checks ? `<div class="cir-checks">${checks}</div>` : ''}`;
 }
 
@@ -1257,7 +1294,7 @@ function firmwareStepFailed(res) {
   if (res.diagnostics && res.compiled !== true) return firmwareNotCompiled(res, tools.fwRunLang || tools.fwLang);
   if (FW_CRASH.test(why)) return firmwareCrashed(why);
   tools.fwLost = true; // no more ticks until an input gets through again
-  tools.say = { bad: true, firmware: true, text: 'Firmware step failed', list: [why] };
+  tools.say = { bad: true, firmware: true, text: T('ファームウェアの実行に失敗しました', 'Firmware step failed'), list: [why] };
   paintFirmwareLiveUi();
   paintSay();
 }
@@ -1272,7 +1309,7 @@ function firmwareCrashed(why) {
   const lines = why.split('\n').filter(l => l.trim());
   tools.say = {
     bad: true, firmware: true, text: runtimeErrorTitle(),
-    list: [...lines.slice(0, 6), 'It compiled, but stopped while running. Fix the source and flash it again. Any input restarts it.'],
+    list: [...lines.slice(0, 6), T('コンパイルはできましたが、実行中に止まりました。ソースを直して書き込み直してください。何か操作すると再起動します。', 'It compiled, but stopped while running. Fix the source and flash it again. Any input restarts it.')],
     full: lines.length > 1 ? why : null,
   };
   paintFirmwareLiveUi();
@@ -1282,8 +1319,8 @@ function firmwareNotCompiled(res, lang) {
   const ccName = lang === 'rust' ? 'rustc' : 'clang', all = String(res.diagnostics).trim();
   tools.fwFailed = lang;
   const lines = all.split('\n').filter(l => l.trim());
-  const runs = LANG_NAME[tools.fwRunLang], still = tools.fwCompiled && runs && !tools.fwCrash ? ` The previous ${runs} build keeps running.` : '';
-  const what = /^No .*compiler/.test(res.error || '') ? `${res.error}.` : `${ccName} compile error.`;
+  const runs = LANG_NAME[tools.fwRunLang], still = tools.fwCompiled && runs && !tools.fwCrash ? T(` 前の ${runs} プログラムは動き続けています。`, ` The previous ${runs} build keeps running.`) : '';
+  const what = /^No .*compiler/.test(res.error || '') ? `${res.error}.` : T(`${ccName} のコンパイルエラー。`, `${ccName} compile error.`);
   tools.say = { bad: true, text: `${what}${still}`, list: lines.slice(0, 6), full: lines.length > 1 ? all : null };
   paintFirmwareLiveUi();
   paintSay();
@@ -1324,15 +1361,15 @@ function fwCodeFor(lang) {
 
 // Where the inputs of the running program are. A header for a display is not one, see `screenPart`.
 function whereToTouch() {
-  const at3d = [screenPart && 'touchscreen', DATA.parts.some(p => FW_BUTTONS.includes(p.id)) && 'buttons'].filter(Boolean);
-  return at3d.length ? `Click the 3D ${at3d.join(' or ')}, or use this panel.` : 'Use the screen and buttons in this panel.';
+  const at3d = [screenPart && T('タッチ画面', 'touchscreen'), DATA.parts.some(p => FW_BUTTONS.includes(p.id)) && T('ボタン', 'buttons')].filter(Boolean);
+  return at3d.length ? T(`3D の${at3d.join('や')}か、このパネルで操作できます。`, `Click the 3D ${at3d.join(' or ')}, or use this panel.`) : T('このパネルの画面とボタンで操作できます。', 'Use the screen and buttons in this panel.');
 }
 const flashFirmwareLive = () => queueFirmware(flashNow, { flash: true });
 async function flashNow() {
   const lang = tools.fwLang === 'rust' ? 'rust' : 'c';
   const ccName = lang === 'rust' ? 'rustc' : 'clang';
   const code = fwCodeFor(lang);
-  const res = await runTool(`Compiling & flashing (${ccName})`, '/firmware/flash', { code, language: lang, ledROhm: tools.fwLedR });
+  const res = await runTool(T(`コンパイルして書き込み中（${ccName}）`, `Compiling & flashing (${ccName})`), '/firmware/flash', { code, language: lang, ledROhm: tools.fwLedR });
   // Also a program that crashes right away replaced the one before.
   if (res?.ok || res?.compiled === true) {
     if (res.language === 'rust' || res.language === 'c') tools.fwLang = res.language;
@@ -1342,8 +1379,8 @@ async function flashNow() {
     // The controls of a chip that just started for the first time are not on the page yet.
     if (activeTab === 'firmware' && !document.getElementById('fw-screen-box')) renderDrawer();
     if (!res.ok) return res;
-    const ms = typeof res.compileMs === 'number' ? ` in ${res.compileMs} ms` : '';
-    succeed(`Compiled with ${ccName}${ms} & flashed. ${whereToTouch()}`);
+    const ms = typeof res.compileMs === 'number' ? T(`（${res.compileMs} ms）`, ` in ${res.compileMs} ms`) : '';
+    succeed(T(`${ccName} でコンパイル${ms}し、書き込みました。${whereToTouch()}`, `Compiled with ${ccName}${ms} & flashed. ${whereToTouch()}`));
   } else if (res?.diagnostics) firmwareNotCompiled(res, lang);
   return res;
 }
@@ -1374,17 +1411,17 @@ function renderFirmwarePanel(el) {
   const codeVal = fwCodeFor(lang);
   const intro = `
       <section class="tool-sec">
-        <h3>Firmware HIL <span class="state-pill" id="fw-state"></span></h3>
-        <div class="caption" style="margin:0 0 8px">No electronics detected in this model. The demo runs a small program with its own simulated screen and buttons. It adds firmware files to this project.</div>
-        <button class="action-btn strong" id="fw-start" data-live style="margin:0">Try starter HIL demo</button>
+        <h3>${T('ファームウェア HIL', 'Firmware HIL')} <span class="state-pill" id="fw-state"></span></h3>
+        <div class="caption" style="margin:0 0 8px">${T('このモデルに電子部品は見つかりません。デモは、仮想の画面とボタンを持つ小さなプログラムを動かします。このプロジェクトにファームウェアのファイルが追加されます。', 'No electronics detected in this model. The demo runs a small program with its own simulated screen and buttons. It adds firmware files to this project.')}</div>
+        <button class="action-btn strong" id="fw-start" data-live style="margin:0">${T('HIL デモを試す', 'Try starter HIL demo')}</button>
       </section>`;
   const controls = `
       <section class="tool-sec">
-        <h3>Firmware HIL <span class="state-pill" id="fw-state"></span></h3>
+        <h3>${T('ファームウェア HIL', 'Firmware HIL')} <span class="state-pill" id="fw-state"></span></h3>
         ${virtualChipNote()}
-        <div class="fw-screen-wrap" id="fw-screen-box" hidden style="touch-action:none" title="Click or drag touchscreen${screenPart ? ' (mirrored live onto 3D gadget)' : ''}">
+        <div class="fw-screen-wrap" id="fw-screen-box" hidden style="touch-action:none" title="${T('画面をクリックまたはドラッグ', 'Click or drag touchscreen')}${screenPart ? T('（3D の画面にも映ります）', ' (mirrored live onto 3D gadget)') : ''}">
           <img id="fw-screen-img" alt="240x160 gadget TFT framebuffer" draggable="false" />
-          <div class="fw-screen-hint">Touchscreen 240×160${screenPart ? ' · Click directly on 3D screen too' : ''}</div>
+          <div class="fw-screen-hint">${T('タッチ画面', 'Touchscreen')} 240×160${screenPart ? T(' · 3D の画面も直接押せます', ' · Click directly on 3D screen too') : ''}</div>
         </div>
         <div class="tool-row" style="margin-top:8px">
           <button class="action-btn" data-fwbtn="btn_a" data-live>BTN A</button>
@@ -1392,34 +1429,34 @@ function renderFirmwarePanel(el) {
           <button class="action-btn" data-fwbtn="btn_action" data-live>ACT</button>
         </div>
         <div class="tool-row" style="margin-top:6px">
-          <button class="action-btn" id="fw-enc-l" data-live>Dial ↺</button>
-          <button class="action-btn" id="fw-enc-r" data-live>Dial ↻</button>
-          <button class="action-btn" id="fw-reset" data-live>Reset MCU</button>
+          <button class="action-btn" id="fw-enc-l" data-live>${T('ダイヤル ↺', 'Dial ↺')}</button>
+          <button class="action-btn" id="fw-enc-r" data-live>${T('ダイヤル ↻', 'Dial ↻')}</button>
+          <button class="action-btn" id="fw-reset" data-live>${T('MCU をリセット', 'Reset MCU')}</button>
         </div>
         <div class="fw-gpio-row" id="fw-gpio"></div>
       </section>
       <section class="tool-sec">
-        <h3>Live Electrical Check (ngspice)</h3>
-        <label class="tool-label" style="margin-bottom:6px">LED Resistor, Ω<input class="field num" id="fw-ledr" type="number" min="10" max="10000" step="10" value="${tools.fwLedR}" data-live></label>
+        <h3>${T('電気のリアルタイム検査（ngspice）', 'Live Electrical Check (ngspice)')}</h3>
+        <label class="tool-label" style="margin-bottom:6px">${T('LED の抵抗 Ω', 'LED Resistor, Ω')}<input class="field num" id="fw-ledr" type="number" min="10" max="10000" step="10" value="${tools.fwLedR}" data-live></label>
         <div id="fw-elec">${fwElectricalHtml(tools.fwElec)}</div>
       </section>`;
   const source = `
       <section class="tool-sec">
-        <h3>Firmware Source</h3>
+        <h3>${T('ファームウェアのソース', 'Firmware Source')}</h3>
         <div class="tool-stack">
-          <div class="seg fill" role="tablist" aria-label="Firmware language">
+          <div class="seg fill" role="tablist" aria-label="${T('ファームウェアの言語', 'Firmware language')}">
             <button data-fwlang="c" class="${lang === 'c' ? 'on' : ''}" ${hasC ? '' : 'disabled'}>C / Arduino</button>
             <button data-fwlang="rust" class="${lang === 'rust' ? 'on' : ''}" ${hasRs ? '' : 'disabled'}>Rust (.rs)</button>
           </div>
           <textarea class="code-box" id="fw-code" spellcheck="false" style="height:150px" ${DATA.liveServer ? '' : 'readonly'}></textarea>
-          <button class="action-btn strong" id="fw-flash" data-live>Compile &amp; Flash (${ccName})</button>
+          <button class="action-btn strong" id="fw-flash" data-live>${T('コンパイルして書き込み', 'Compile &amp; Flash')} (${ccName})</button>
         </div>
       </section>
 `;
   const serial = `
       <section class="tool-sec">
-        <h3>Serial Monitor</h3>
-        <pre class="fw-serial" id="fw-serial">${tools.fwCompiled ? 'Waiting for the program…' : 'Not flashed yet.'}</pre>
+        <h3>${T('シリアルモニター', 'Serial Monitor')}</h3>
+        <pre class="fw-serial" id="fw-serial">${tools.fwCompiled ? T('プログラムを待っています…', 'Waiting for the program…') : T('まだ書き込んでいません。', 'Not flashed yet.')}</pre>
       </section>`;
   const seen = Boolean(tools.fwState?.screenPng || tools.fwState?.serial?.length);
   el.innerHTML = `

@@ -212,6 +212,35 @@ def kicad(folder, holes=True, edges=None):
     return file
 
 
+def rounded_kicad(folder, r, holes):
+    """65 × 56 mm Raspberry Pi HAT outline, with KiCad's six decimal places."""
+    k = r * (1 - math.sqrt(0.5))
+    corners = [
+        ((0, r), (k, k), (r, 0)),
+        ((65 - r, 0), (65 - k, k), (65, r)),
+        ((65, 56 - r), (65 - k, 56 - k), (65 - r, 56)),
+        ((r, 56), (k, 56 - k), (0, 56 - r)),
+    ]
+
+    def xy(point):
+        return f"{100 + point[0]:.6f} {60 + point[1]:.6f}"
+
+    items = []
+    for i, (a, mid, b) in enumerate(corners):
+        end = corners[(i + 1) % 4][0]
+        items.append(f"(gr_arc (start {xy(a)}) (mid {xy(mid)}) (end {xy(b)}) (layer Edge.Cuts))")
+        items.append(f"(gr_line (start {xy(b)}) (end {xy(end)}) (layer Edge.Cuts))")
+    if holes:
+        for i, point in enumerate(((3.5, 3.5), (61.5, 3.5), (61.5, 52.5), (3.5, 52.5)), 1):
+            items.append(
+                f'(footprint "MountingHole" (layer F.Cu) (at {xy(point)}) (property "Reference" "H{i}")'
+                ' (pad "" np_thru_hole circle (at 0 0) (size 2.7 2.7) (drill 2.7) (layers *.Cu)))'
+            )
+    file = folder / "rounded.kicad_pcb"
+    file.write_text("(kicad_pcb (general (thickness 1.6))\n" + "\n".join(items) + ")")
+    return file
+
+
 def step(folder):
     import cadquery as cq
 
@@ -730,6 +759,60 @@ class EnclosureTest(Case):
         for lid in ("screw", "snap"):
             with self.subTest(lid):
                 self.through_engine(lid)
+
+    def test_rounded_kicad_shells(self):
+        from open3dbuilds import pipeline
+
+        for r in (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6):
+            for lid in ("screw", "snap"):
+                with self.subTest(radius=r, lid=lid):
+                    self.project = self.tmp / f"r{r}-{lid}"
+                    run("import", self.project, "--file", rounded_kicad(self.tmp, r, lid == "screw"))
+                    self.assertEqual(run("enclosure", self.project)["lid"], lid)
+                    board = read(self.project)["board"]
+                    self.assertEqual(board["size"], [65, 56])
+                    for s in board["outline"]["segments"]:
+                        if s["type"] == "arc":
+                            self.assertAlmostEqual(abs(s["mid"][0]), 32.5 - r + r / math.sqrt(2), places=12)
+                    # Full build checks CAD validity, mesh winding and volume, fit and manufacturing exports.
+                    report = pipeline.build(self.project)
+                    parts = {part["id"]: part for part in report["parts"]}
+                    for key in ("shell_bottom", "shell_top"):
+                        part = parts[key]
+                        self.assertTrue(part["cad"])
+                        self.assertTrue(part["watertight"])
+                        self.assertGreater(part["volume"], 0)
+                        self.assertGreater(part["size"][0], 65)
+                        self.assertGreater(part["size"][1], 56)
+
+    def test_whole_refuses_stubs_and_reversed_solids(self):
+        import cadquery as cq
+        import runpy
+
+        self.spec()
+        run("enclosure", self.project)
+        whole = runpy.run_path(str(self.project / "design.py"))["whole"]
+        footprint = cq.Workplane("XY").box(65, 56, 1.6).val().BoundingBox()
+        for body in (cq.Workplane("XY").box(5, 5, 5), cq.Workplane("XY").box(70, 60, 5).translate((10, 0, 0))):
+            with self.assertRaisesRegex(ValueError, "footprint"):
+                whole(body, "shell_bottom", footprint)
+        reversed_box = cq.Workplane("XY").box(70, 60, 5)
+        reversed_box.val().wrapped.Reverse()
+        with self.assertRaisesRegex(ValueError, "volume"):
+            whole(reversed_box, "shell_top", footprint)
+
+    def test_legacy_rounding_and_deliberate_non_tangent_midpoint(self):
+        run("import", self.project, "--file", rounded_kicad(self.tmp, 3, False))
+        spec = read(self.project)
+        arcs = [s for s in spec["board"]["outline"]["segments"] if s["type"] == "arc"]
+        exact = arcs[0]["mid"]
+        arcs[0]["mid"] = [round(x, 5) for x in exact]
+        arcs[1]["mid"][0] += 0.0123456789
+        easyeda._write_spec(self.project, spec)
+        run("enclosure", self.project)
+        saved = [s for s in read(self.project)["board"]["outline"]["segments"] if s["type"] == "arc"]
+        self.assertEqual(saved[0]["mid"], exact)
+        self.assertEqual(saved[1]["mid"], arcs[1]["mid"])
 
     def test_parts_below_cutout_and_every_side(self):
         def change(spec):

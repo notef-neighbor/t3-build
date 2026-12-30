@@ -60,19 +60,54 @@ function spotTask(part, local, normal, place, eye, up) {
     holds: holdsOf([0, 2, 4, 7, 12, 20, 34, 52].map(l => [-l, 0.12 * l])), tipMargin: PLAN.touchMargin, space: modelSpace() };
 }
 
-// Finds the approach for a target and starts to move there.
-function takeGrip(want, now) {
-  const h = handState, { part, hit } = want, base = handBase(part), rot = rotOf(base), back = p => invRigidDir(base, p);
-  const eye = invRigidPt(base, getEye()), look = back(V3.norm(V3.sub(getEye(), cam.target))), up = back([0, 0, 1]);
-  const visible = h.alpha > 0.05 && h.turn, now_ = visible ? { side: h.side, turn: h.turn.map(back) } : null;
-  const place = M4.mul(rigidInverse(base), partMatrix(part)), crank = crankPart();
+// The best way to hold a target. The way to the crank stays the same as long as camera and pose do, so it is kept.
+const KEPT_WAYS = 24; // views and poses whose way is kept (8 to 100 is fine)
+const keptWays = new Map();
+function gripView({ part, hit }, base) {
+  const eye = invRigidPt(base, getEye()), look = invRigidDir(base, V3.norm(V3.sub(getEye(), cam.target))), up = invRigidDir(base, [0, 0, 1]);
+  const view = { eye, look, up, ground: V3.dot(invRigidPt(base, [0, 0, 0]), up), aspect: canvas.clientWidth / Math.max(1, canvas.clientHeight), scale: handScale };
+  const place = M4.mul(rigidInverse(base), partMatrix(part));
+  if (hit) return { view, place, key: null };
+  // The way to a knob covers its whole motion. A place near the rim is held as it lies now, to about 2 degrees and 1 mm.
+  const pose = crankPart().ends.some(e => e.knob) ? [] : Array.from(place, (x, i) => Math.round(i > 11 ? x : x * 32));
+  const seen = [...eye, ...[...look, ...up, view.ground, view.aspect].map(x => x * 100)].map(Math.round);
+  return { view, place, key: `${part.id} ${seen} ${pose}` };
+}
+function bestGrip(want, base, now = null) {
+  const { part, hit } = want, { view, place, key } = gripView(want, base), kept = key && !now;
+  if (kept && keptWays.has(key)) return keptWays.get(key);
+  const crank = crankPart();
   let ends = crank?.part === part ? crank.ends.filter(e => e.knob) : [];
   // Someone who grabs the crank beside its knob does not mean the knob.
   if (hit) ends = ends.filter(e => { const d = V3.sub(hit.hitCad, e.end); return -V3.dot(d, e.z) < e.length && V3.len(V3.cross(d, e.z)) < e.wide / 2 + 1; });
   const tasks = ends.length ? crank.ends.filter(e => e.knob).map(e => knobTask(part, e))
-    : hit ? [spotTask(part, hit.hitCad, hitNormal(hit), place, eye, up)] : crank.ends.map(e => spotTask(part, e.end, e.z, place, eye, up));
-  const scene = { eye, look, up, ground: V3.dot(invRigidPt(base, [0, 0, 0]), up), aspect: canvas.clientWidth / Math.max(1, canvas.clientHeight), scale: handScale, now: now_ };
-  const best = planHand(tasks, scene);
+    : hit ? [spotTask(part, hit.hitCad, hitNormal(hit), place, view.eye, view.up)] : crank.ends.map(e => spotTask(part, e.end, e.z, place, view.eye, view.up));
+  const best = planHand(tasks, { ...view, now });
+  if (kept) {
+    if (keptWays.size >= KEPT_WAYS) keptWays.delete(keptWays.keys().next().value);
+    keptWays.set(key, best);
+  }
+  return best;
+}
+// A Flick is over after 0.2 s, and work that starts together with it would eat its frames. So everything it needs is
+// made ready before: the room around the model at once, one step per frame, and the way as soon as the view rests.
+const VIEW_RESTS_MS = 150; // 80 to 400 is fine
+const ready = { steps: null, key: null, since: 0 };
+function prepareCrank(now) {
+  const crank = handOn && tryIsMech() ? crankPart() : null;
+  if (!crank) return;
+  ready.steps ||= [() => modelSight([0, 0, 0], [0, 0, 1], [1, 0, 0], [0, 1, 0]), () => modelSpace(crank.ends.some(e => e.knob) ? crank.part : null)];
+  if (ready.steps.length) return void ready.steps.shift()();
+  const want = { part: crank.part }, base = handBase(crank.part), { key } = gripView(want, base);
+  if (key !== ready.key) Object.assign(ready, { key, since: now });
+  else if (now - ready.since > VIEW_RESTS_MS && !keptWays.has(key)) bestGrip(want, base);
+}
+
+// Finds the approach for a target and starts to move there.
+function takeGrip(want, now) {
+  const h = handState, { part, hit } = want, base = handBase(part), rot = rotOf(base);
+  const visible = h.alpha > 0.05 && h.turn;
+  const best = bestGrip(want, base, visible ? { side: h.side, turn: h.turn.map(e => invRigidDir(base, e)) } : null);
   Object.assign(h, { key: want.key, plan: null, leaving: null });
   if (!best) { h.alpha = 0; return; }
   h.plan = { part, hit, local: best.task.local, knob: best.task.knob, offset: V3.scale(best.z, -best.depth), turn: best.turn, gap: best.gap, curl: best.curl, clip: best.clip };
@@ -147,6 +182,7 @@ function posedHand(dt) {
 function updateHand(now, dt) {
   if (activeTab === 'try') {
     moveHand(now, dt);
+    if (!handState.key && !handState.leaving) prepareCrank(now);
     handState.pose = handState.alpha > 0.02 ? posedHand(dt) : null;
   } else handState.pose = null;
   castHandShadow(handState.pose, handState.alpha);

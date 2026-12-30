@@ -10,6 +10,7 @@ import base64
 import json
 import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -105,6 +106,16 @@ LYING = {
     "input": (rod(18, 6, (36, 0, 11.4)), studio.part("input", bed=1, motion=turning(720, [0, 0, 1], [36, 0, 0]))),
     "pin": (rod(5.5, 3, (36, 0, 15.9)), studio.part("pin", bed=1)),
     "crank_knob": (rod(3.8, 12, (47.2, 0, 20.4)), studio.part("crank_knob", bed=1, motion=turning(720, [0, 0, 1], [36, 0, 0]))),
+}
+
+# ... or at the bottom of a shaft that lets no hand in.
+SHAFT = {
+    "case": (studio.box((40, 40, 4), (0, 0, 2)), studio.part("case", bed=1)),
+    **{f"wall_{side}": (studio.box(size, at), studio.part(f"wall_{side}", bed=1)) for side, size, at in (
+        ("left", (4, 40, 106), (-18, 0, 57)), ("right", (4, 40, 106), (18, 0, 57)),
+        ("front", (32, 4, 106), (0, -18, 57)), ("back", (32, 4, 106), (0, 18, 57)))},
+    "wheel": (rod(11, 5, (0, 0, 7)), studio.part("wheel", bed=1, motion=turning(50, [0, 0, 1], [0, 0, 0]))),
+    "crank_knob": (rod(3.8, 12, (6, 0, 15.5)), studio.part("crank_knob", bed=1, motion=turning(50, [0, 0, 1], [0, 0, 0]))),
 }
 
 SKIN = "({ pos: handMesh.pos, index: handMesh.index, bones: handMesh.bones })"
@@ -236,6 +247,46 @@ class HoldTest(HoldCase):
         self.assertAlmostEqual(page.js("mech.t * 720"), 90, delta=2)
         page("mouse", do="up", args=[])
 
+    def test_no_way_in_is_found_out_quickly(self):
+        self.show(SHAFT)
+        found = self.page.js("""(() => {
+          const plan = planHand, ran = [];
+          planHand = (tasks, scene) => {
+            let asked = 0;
+            const counted = tasks.map(t => ({ ...t, space: (x, y, z) => { asked++; return t.space(x, y, z); } }));
+            const best = plan(counted, scene), t0 = performance.now();
+            plan(tasks, scene);
+            ran.push({ best, asked, ms: performance.now() - t0 });
+            return best;
+          };
+          const part = crankPart().part;
+          for (let i = 0; i < 9; i++) { cam.yaw = i * 0.7; resetHand(); keptWays.clear(); takeGrip({ key: 'crank', part, lift: 0, alpha: 1, ms: 1 }, performance.now()); }
+          planHand = plan;
+          return { part: part.id, knobs: crankPart().ends.filter(e => e.knob).length, ran }; })()""")
+        self.assertEqual((found["part"], len(found["ran"])), ("crank_knob", 9))
+        self.assertGreater(found["knobs"], 0)
+        self.assertEqual([r["best"] for r in found["ran"]], [None] * 9)
+        # The clock depends on the computer, the number of places it looks at does not.
+        self.assertLess(max(r["asked"] for r in found["ran"]), 150_000)
+        self.assertLess(sorted(r["ms"] for r in found["ran"])[4], 60)
+
+    def test_way_to_the_crank_is_ready_before_it_is_needed(self):
+        page = self.page
+        self.show(LYING)
+        page.wait("keptWays.size === 1")
+        page.js("(() => { window.plans = 0; const plan = planHand; planHand = (...a) => { plans++; return plan(...a); }; })()")
+        for _ in range(3):
+            page("click", sel="#try-flick")
+            page.wait("handState.key === 'crank' && handState.alpha > 0.5")
+            page.wait("!handState.pose", 3000)
+        self.assertEqual(page.js("plans"), 0)
+        self.assertLess(page.js("""(() => { const want = { key: 'crank', part: crankPart().part, lift: 0, alpha: 1, ms: 1 }, t0 = performance.now();
+          for (let i = 0; i < 200; i++) { resetHand(); takeGrip(want, performance.now()); } resetHand(); return (performance.now() - t0) / 200; })()"""), 1)
+        # Another view asks for another way, once.
+        page.js("cam.yaw += 0.6")
+        page.wait("keptWays.size === 2")
+        self.assertEqual(page.js("plans"), 1)
+
     def test_flick_and_button(self):
         page = self.page
         self.show(LYING)
@@ -277,6 +328,64 @@ class LiveTest(studio.BrowserCase):
         self.page("click", sel="#try-flick")
         self.page.wait("handState.key === 'crank' && handState.alpha > 0.5")
         self.page.wait("!handState.pose", 3000)
+
+
+class FlickEngine(studio.FakeEngine):
+    """A knob that rests at 50 degrees. A flick throws it to 0 and it falls back, all within 0.2 s."""
+
+    REST, SECONDS = 50, 0.204
+    thrown = float("-inf")
+
+    def command(self, payload):
+        if payload.get("cmd") == "flick":
+            self.commands.append(payload)
+            self.thrown = time.monotonic()
+            return 200, {"ok": True, "mode": "mechanism"}
+        return super().command(payload)
+
+    def state(self):
+        u = (time.monotonic() - self.thrown) / self.SECONDS
+        q = self.REST * (1 - np.sin(np.pi * u) if u < 1 else 1)
+        half = np.radians(q) / 2
+        still = {"origin": [0, 0, 0], "quat": [1, 0, 0, 0]}
+        turned = {"origin": [0, 0, 0], "quat": [np.cos(half), 0, 0, np.sin(half)]}
+        joint = {"part": "crank_knob", "type": "hinge", "q": q, "qd": 0, "unit": "deg", "driver": True}
+        return {**super().state(), "poses": {k: turned if part[1].get("motion") else still for k, part in SHAFT.items()},
+                "joints": {"j_crank_knob_rot": joint}}  # fmt: skip
+
+
+def make_flick_engine(project):
+    engine = FlickEngine(project)
+    engine.start()
+    return engine
+
+
+class VisibleFlickTest(studio.BrowserCase):
+    engine = staticmethod(make_flick_engine)
+
+    def prepare(self):
+        studio.publish(self.project, "v001", SHAFT)
+
+    def test_frames_go_on_while_it_flies(self):
+        page = self.page
+        self.open("try")
+        page.wait("mj.on && keptWays.size > 0")
+        flicks = page.js("""(async () => {
+          const knob = () => mj.state.joints.j_crank_knob_rot.q, out = [], rest = ms => new Promise(r => setTimeout(r, ms));
+          for (let i = 0; i < 7; i++) {
+            const shown = []; let on = true;
+            const frame = () => { shown.push(knob()); if (on) requestAnimationFrame(frame); };
+            requestAnimationFrame(frame);
+            await rest(100);
+            document.getElementById('try-flick').click();
+            await rest(700);
+            on = false;
+            out.push([new Set(shown.filter(q => q > 1 && q < 49).map(q => q.toFixed(1))).size, Math.min(...shown)]);
+          }
+          return out; })()""")
+        between, lowest = (sorted(column)[3] for column in zip(*flicks, strict=True))
+        self.assertGreaterEqual(between, 7, flicks)
+        self.assertLess(lowest, 10, flicks)
 
 
 if __name__ == "__main__":

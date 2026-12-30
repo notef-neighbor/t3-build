@@ -422,6 +422,75 @@ class TestPcbGen(unittest.TestCase):
             self.assertTrue(result["packReady"], result["preflightIssues"])
             self.assertIn("\"'-J1\"", Path(result["files"]["cplCsv"]).read_text())
 
+    def test_implicit_template_preserves_imported_board(self):
+        from open3dbuilds import easyeda, t3_preview
+
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            board = project / "external.kicad_pcb"
+            board.write_text('(kicad_pcb (gr_rect (start 0 0) (end 65 56) (layer "Edge.Cuts")))')
+            easyeda.import_pcb(project, board)
+            preflight = project / "pcb_mfg/preflight.json"
+            preflight.parent.mkdir()
+            preflight.write_text("{}")
+            paths = [*easyeda._spec_paths(project), preflight]
+            before = [p.read_bytes() for p in paths]
+            with self.assertRaisesRegex(ValueError, "easyeda enclosure") as error:
+                t3_preview._collect_scene_data(project)
+            self.assertNotIn("pcb generate", str(error.exception))
+            with self.assertRaisesRegex(ValueError, "easyeda enclosure"):
+                pcb_gen.main(["generate", tmp, "--no-enclosure"])
+            self.assertEqual(before, [p.read_bytes() for p in paths])
+            self.assertFalse((project / "design.py").exists())
+            for extra in (["--force"], []):
+                self.assertTrue(pcb_gen.main(["generate", tmp, "--no-simulate", "--no-enclosure", *extra])["ok"])
+                self.assertEqual(easyeda._load_spec(project)["source"]["generator"], "t3-pcb")
+            easyeda.import_pcb(project, board)
+            custom = project / "custom.json"
+            custom.write_text(json.dumps(pcb_gen.BOARD_TEMPLATES["sensor_breakout"]))
+            self.assertTrue(pcb_gen.main(["generate", tmp, "--spec-file", str(custom), "--no-simulate"])["ok"])
+
+    def test_order_download_uses_current_board_and_preflight(self):
+        from open3dbuilds.t3_preview import _order_download
+
+        pcb = {"source": {"board": "imported"}}
+        mfg = {"packReady": True, "files": {"kicadPcb": {"name": "kicad/packed.kicad_pcb"}}}
+        for board in (None, "imported", "packed", "different"):
+            for ready in (True, False):
+                for lang in ("en", "ja"):
+                    with self.subTest(board=board, ready=ready, lang=lang):
+                        sim = {"lastSim": {"board": board, "verdict": "fail"}}
+                        entry = _order_download(pcb, dict(mfg, packReady=ready), sim, lang)
+                        blocked = board != "different" or not ready
+                        self.assertEqual(entry["blocked"], blocked)
+                        self.assertEqual(entry["primary"], not blocked)
+                        if board != "different":
+                            self.assertIn("Do not order" if lang == "en" else "通電・発注禁止", entry["label"])
+                        elif not ready:
+                            self.assertIn("Preflight Fail" if lang == "en" else "基板チェック未通過", entry["label"])
+                        else:
+                            self.assertEqual(entry["label"], "JLCPCB Order Pack (ZIP)")
+
+    def test_studio_kit_download_filename(self):
+        from urllib.parse import unquote
+        from open3dbuilds import studio_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pages = studio_server.Pages(Path(tmp))
+            handler = studio_server.make_handler(None, pages, None, None, None)
+            request = handler.__new__(handler)
+            request.reply = mock.Mock()
+            root = pages.project / "versions/v001"
+            (root / "files").mkdir(parents=True)
+            (root / "files/report.json").write_text(json.dumps({"title": "卓上ケーブル整理トレー"}))
+            (root / "kit.zip").write_bytes(b"kit")
+            request.download("kit.zip")
+            value = request.reply.call_args.kwargs["Content_Disposition"]
+            self.assertTrue(value.isascii())
+            fallback, encoded = value.split("filename*=UTF-8''")
+            self.assertIn('filename="_-v001.zip"', fallback)
+            self.assertEqual(unquote(encoded), "卓上ケーブル整理トレー-v001.zip")
+
     def test_rerun_keeps_existing_design(self):
         with tempfile.TemporaryDirectory() as tmp:
             command = [sys.executable, str(SCRIPTS / "cli.py"), "pcb", "generate", tmp,

@@ -482,10 +482,34 @@ def _tidy(value):
         value = round(value, 5)  # EasyEDA stores 0.0001 mil, finer digits are noise
         return 0.0 if value == 0 else value
     if isinstance(value, dict):
-        return {k: _tidy(v) for k, v in value.items()}
+        # A rounded arc midpoint changes both end tangents, even for an exact EasyEDA sweep.
+        return {k: list(v) if k == "mid" and value.get("type") == "arc" else _tidy(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_tidy(v) for v in value]
     return value
+
+
+def _restore_tangent_arcs(loop):
+    """Recover circular fillets from line directions after KiCad or older specs rounded their midpoints."""
+    segments = loop["segments"]
+    for i, arc in enumerate(segments):
+        before, after = segments[i - 1], segments[(i + 1) % len(segments)]
+        if arc["type"] != "arc" or before["type"] != "line" or after["type"] != "line":
+            continue
+        p, a, b, q = segments[i - 2]["to"], before["to"], arc["to"], after["to"]
+        if min(math.dist(p, a), math.dist(a, b), math.dist(b, q)) < 1e-6:
+            continue
+        # For a tangent circle the chord bisects the two directed tangents.
+        incoming = math.atan2(a[1] - p[1], a[0] - p[0])
+        chord = math.atan2(b[1] - a[1], b[0] - a[0])
+        outgoing = math.atan2(q[1] - b[1], q[0] - b[0])
+        half = math.remainder(chord - incoming, math.tau)
+        if abs(half) >= math.pi / 2 or abs(math.remainder(outgoing - chord - half, math.tau)) > 1e-9:
+            continue
+        exact = _arc(a, b, math.degrees(2 * half))
+        # Preserve intentional non-tangent arcs, major arcs and arbitrary points on a circle.
+        if "mid" in exact and math.dist(arc["mid"], exact["mid"]) <= 1e-5:
+            arc["mid"] = exact["mid"]
 
 
 def validate_spec(spec: dict) -> dict:
@@ -635,7 +659,10 @@ def validate_spec(spec: dict) -> dict:
             }
         )
     result["warnings"] = [text(v, p) for v, p in items(get(spec, "warnings", "", []), "warnings")]
-    return _tidy(result)
+    result = _tidy(result)
+    for path in [result["board"]["outline"], *result["board"]["cutouts"]]:
+        _restore_tangent_arcs(path)
+    return result
 
 
 def _spec_paths(project):
@@ -2043,11 +2070,18 @@ def softened(body, face, size):
         return body
 
 
-def whole(body, name):
+def whole(body, name, footprint=None):
     """One solid. Drops slivers that an opening may leave, but nothing that matters."""
     solids = sorted(body.val().Solids(), key=lambda s: -s.Volume())
+    if any(not s.isValid() or not s.Volume() > 0 for s in solids):
+        raise ValueError(f"{name}: invalid solid or non-positive volume")
     if not solids or sum(s.Volume() for s in solids[1:]) > 0.01 * solids[0].Volume():
         raise ValueError(f"{name} falls into {len(solids)} pieces, two openings are too close to each other")
+    if footprint is not None:
+        box = solids[0].BoundingBox()
+        if (box.xmin > footprint.xmin + 1e-5 or box.xmax < footprint.xmax - 1e-5
+                or box.ymin > footprint.ymin + 1e-5 or box.ymax < footprint.ymax - 1e-5):
+            raise ValueError(f"{name}: shell does not cover the board footprint")
     return body if len(solids) == 1 else cq.Workplane(obj=solids[0])
 
 
@@ -2295,12 +2329,13 @@ def build(d):
             lower = lower.union(ridge(lid_gap + grip, long - 1))
             lid = lid.cut(ridge(lid_gap + grip + 0.1, long - 0.4))
 
-    lower, lid = whole(lower, "shell_bottom"), whole(lid, "shell_top")
+    pcb = prism(wire(outline), under, over)
+    footprint = pcb.val().BoundingBox()
+    lower, lid = whole(lower, "shell_bottom", footprint), whole(lid, "shell_top", footprint)
     d.part("shell_bottom", lower, label="Lower half", color="#d8d2c4", explode=(0, 0, -20))
     d.part("shell_top", lid, label="Lid", color="#d8d2c4", explode=(0, 0, 45), print_rot=(180, 0, 0))
 
     # The board, for reference only
-    pcb = prism(wire(outline), under, over)
     for loop in board["cutouts"]:
         pcb = pcb.cut(prism(wire(loop), under - 1, over + 1))
     for hole in spec["mountingHoles"]:

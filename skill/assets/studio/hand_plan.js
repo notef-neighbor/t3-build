@@ -11,6 +11,7 @@ const PLAN = {
   deskMargin: 2.0,   // ... the hand and the desk
   worst: 2.5,        // mm; a hand that lacks more air than this does not show up at all
   widest: 34,        // mm; what is wider does not fit between thumb and index finger
+  blockers: 12,      // balls to ask first (6 to 24 make little difference)
 };
 // What makes one way look worse than another. The best ways cost about 1 in total.
 const LOOKS = {
@@ -113,12 +114,11 @@ function planHand(tasks, scene) {
   const { scale: s, eye, look, up, ground, aspect } = scene, right = V3.norm(V3.cross(up, look)), top = V3.cross(look, right);
   const at = [0, 1, 2].map(() => new Float64Array(handBalls.length + tipSkin.length));
   // The hand as balls: places from the contact point in mm, one list for each axis.
-  const place = ({ turn: [X, Y, Z], side, z }, { xyz, count }, depth) => {
-    for (let i = 0; i < count; i++) {
-      const a = xyz[i*3] * side * s, b = xyz[i*3+1] * s, d = xyz[i*3+2] * s;
-      for (let k = 0; k < 3; k++) at[k][i] = X[k]*a + Y[k]*b + Z[k]*d - z[k]*depth;
-    }
+  const placeBall = ({ turn: [X, Y, Z], side, z }, { xyz }, depth, i) => {
+    const a = xyz[i*3] * side * s, b = xyz[i*3+1] * s, d = xyz[i*3+2] * s;
+    for (let k = 0; k < 3; k++) at[k][i] = X[k]*a + Y[k]*b + Z[k]*d - z[k]*depth;
   };
+  const place = (c, shape, depth) => { for (let i = 0; i < shape.count; i++) placeBall(c, shape, depth, i); };
 
   // What it costs to hide the model and the rest of the picture, as an average over a few places along the way.
   // Spots are sorted by their place across the picture, so that a ball only looks at those near it.
@@ -148,19 +148,39 @@ function planHand(tasks, scene) {
     }
     return sum;
   };
+  // The air in mm that ball `i` lacks where it has least along the way. Beyond PLAN.worst the rest does not matter.
+  const lacks = ({ task: { path, space, own, local, tipMargin } }, shape, i) => {
+    const x = at[0][i], y = at[1][i], z = at[2][i], r = shape.r[i] * s, kind = shape.kind[i];
+    const need = r + (kind === 1 ? tipMargin : kind === 2 ? PLAN.armMargin : PLAN.margin);
+    let most = own ? need - own(local[0] + x, local[1] + y, local[2] + z) : 0;
+    for (let k = 0; k < path.length && most <= PLAN.worst; k++) {
+      const px = path[k][0] + x, py = path[k][1] + y, pz = path[k][2] + z;
+      most = Math.max(most, need - space(px, py, pz), r + PLAN.deskMargin + ground - (px*up[0] + py*up[1] + pz*up[2]));
+    }
+    return most;
+  };
+  // Where one way is blocked, the next one mostly is by the same few balls. They are asked first, the latest in front.
+  const blockers = [];
+  const blocked = (c, { depth, curl }) => {
+    const shape = c.fit.shapes[curl];
+    for (let n = 0; n < blockers.length; n++) {
+      const i = blockers[n];
+      placeBall(c, shape, depth + c.fit.low, i);
+      if (lacks(c, shape, i) > PLAN.worst) { blockers.splice(n, 1); blockers.unshift(i); return true; }
+    }
+    return false;
+  };
   // What it costs to come too close, or to cover the contact point. null: more than `limit`, or into the model.
   const clears = (c, { depth, curl }, limit) => {
-    const { path, space, own, local, tipMargin } = c.task, { view } = c, shape = c.fit.shapes[curl], air = [PLAN.margin, tipMargin, PLAN.armMargin];
+    const { view } = c, shape = c.fit.shapes[curl];
     place(c, shape, depth + c.fit.low);
     let clip = 0, total = 0, over = 0;
     for (let i = 0; i < shape.count; i++) {
-      const x = at[0][i], y = at[1][i], z = at[2][i], r = shape.r[i] * s, need = r + air[shape.kind[i]];
-      let most = own ? need - own(local[0] + x, local[1] + y, local[2] + z) : 0;
-      for (let k = 0; k < path.length; k++) {
-        const px = path[k][0] + x, py = path[k][1] + y, pz = path[k][2] + z;
-        most = Math.max(most, need - space(px, py, pz), r + PLAN.deskMargin + ground - (px*up[0] + py*up[1] + pz*up[2]));
+      const x = at[0][i], y = at[1][i], z = at[2][i], r = shape.r[i] * s, most = lacks(c, shape, i);
+      if (most > PLAN.worst) {
+        if (!blockers.includes(i) && blockers.unshift(i) > PLAN.blockers) blockers.pop();
+        return null;
       }
-      if (most > PLAN.worst) return null;
       if (most > 0) { clip = Math.max(clip, most); total += most; }
       const t = x*view[0] + y*view[1] + z*view[2];
       if (t > 0 && shape.kind[i] !== 1) over = Math.max(over, r - Math.sqrt(Math.max(0, x*x + y*y + z*z - t*t)));
@@ -171,6 +191,8 @@ function planHand(tasks, scene) {
   let best = null, least = Infinity;
   for (const c of tasks.flatMap(t => approaches(t, scene)).sort((a, b) => a.cost - b.cost)) {
     if (c.cost >= least) break;
+    // Cheap to ask, and mostly the end of it. What the view hides takes far longer.
+    if (!c.task.holds.some(hold => !blocked(c, hold) && (best || clears(c, hold, Infinity)))) continue;
     const cost = c.cost + hides(c, least - c.cost);
     for (const hold of c.task.holds) {
       if (cost + hold.cost >= least) break;

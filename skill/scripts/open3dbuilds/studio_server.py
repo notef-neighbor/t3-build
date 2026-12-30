@@ -424,11 +424,13 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
                 filename = None
                 if name.lstrip("/") == "pcb_mfg/jlcpcb_order_pack.zip":
                     try:
-                        from . import pcb_gen
+                        from .pcb_gen import mfg_summary
 
+                        pcb = board_summary(pages.project)
+                        mfg = (pcb or {}).get("mfg") or mfg_summary(pages.project)
                         info = _order_download(
-                            board_summary(pages.project),
-                            pcb_gen.status(pages.project),
+                            pcb,
+                            mfg,
                             circuit_summary(pages.project),
                             "en",
                         )

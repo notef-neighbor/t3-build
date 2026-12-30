@@ -851,7 +851,7 @@ function story(f) {
         read: L('智能体已读', 'Read by the agent'),
         done: L('已处理', 'Done'),
       }[n.status];
-      return `<div class="bubble ${n.status}"><p>${n.part ? `<button data-act="note:${n.id}">${n.id.slice(1)}</button>` : ''}${head}</p><small>${n.part ? esc(n.label) + ' · ' : ''}${stage}</small></div>${n.reply ? `<div class="answer"><p>${esc(n.reply)}</p></div>` : ''}`;
+      return `<div class="bubble ${n.status}"><p>${n.part ? `<button data-act="note:${n.id}">${noteName(n)}</button>` : ''}${head}</p><small>${n.part ? esc(n.label) + ' · ' : ''}${stage}</small></div>${n.reply ? `<div class="answer"><p>${esc(n.reply)}</p></div>` : ''}`;
     }
     case 'release': {
       const file = (name, text) =>
@@ -961,6 +961,14 @@ function measure() {
 
 // Notes on the model --------------------------------------------------------------------------
 
+/** What a pin says: its number in Studio, the number in an id like n1, else its place among the notes. */
+function noteNum(note, fallbackIdx) {
+  if (Number.isInteger(note.pin)) return String(note.pin);
+  return /^n(\d+)$/.exec(note.id)?.[1] ?? String(fallbackIdx);
+}
+const placedNotes = () => [...state.notes.values()].filter((n) => n.part || n.point);
+const noteName = (n) => noteNum(n, placedNotes().indexOf(n) + 1);
+
 function pins() {
   const box = $('pins');
   const wanted = [...state.notes.values()].filter((n) => n.point);
@@ -969,9 +977,9 @@ function pins() {
     const node = box.children[i] || box.appendChild(document.createElement('button'));
     node.dataset.act = 'note:' + n.id;
     node.className = n.status;
-    node.textContent = n.id.slice(1);
+    node.textContent = noteName(n);
     node.title = n.text;
-    node.setAttribute('aria-label', L('批注 ', 'Note ') + n.id.slice(1));
+    node.setAttribute('aria-label', L('批注 ', 'Note ') + noteName(n));
   });
   float();
 }
@@ -1048,7 +1056,7 @@ function reveal(id) {
   draft = null;
   float();
   world.select(n.part);
-  box.innerHTML = `<header><em class="${n.status}">${n.id.slice(1)}</em><b>${esc(n.label)}</b><button type="button" data-act="dismiss" aria-label="${L('关闭', 'Close')}">${icon('cross', 15)}</button></header><p>${esc(n.text)}</p>${n.reply ? `<p class="answer">${esc(n.reply)}</p>` : ''}`;
+  box.innerHTML = `<header><em class="${n.status}">${noteName(n)}</em><b>${esc(n.label)}</b><button type="button" data-act="dismiss" aria-label="${L('关闭', 'Close')}">${icon('cross', 15)}</button></header><p>${esc(n.text)}</p>${n.reply ? `<p class="answer">${esc(n.reply)}</p>` : ''}`;
   place(box, ...at);
 }
 async function send(text, hit) {

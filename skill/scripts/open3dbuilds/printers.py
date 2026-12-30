@@ -280,7 +280,9 @@ def _floating_start(mesh):
     supported[group[upper[~level]]] = True
     # A pocket floor is also a local minimum of the boundary, but its
     # material lies below it. A hanging tip has a downward-facing underside.
-    underside = mesh.faces[mesh.face_normals[:, 2] < -1e-6].ravel()
+    # Tessellated vertical walls can tilt slightly (nz around -0.0002).
+    # Ignore faces within about half a degree of vertical.
+    underside = mesh.faces[mesh.face_normals[:, 2] < -0.01].ravel()
     floating = z[underside[~supported[group[underside]]]]
     return float(floating.min()) if floating.size else None
 

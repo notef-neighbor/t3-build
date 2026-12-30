@@ -33,6 +33,29 @@ def build(d):
 """
 
 
+# Gravity turns the head to its far stop at 50° and holds the lid shut at 0°.
+HEAD = """
+import cadquery as cq
+
+def build(d):
+    d.title = "Tilting head"
+    d.part("arm", cq.Workplane("XY").box(40, 12, 4))
+    d.part("head", cq.Workplane("XY", origin=(0, 0, 30)).box(26, 22, 22).translate((0, -2, 3)))
+    d.drive("Tilt", 50, unit="°", seconds=3)
+    d.move("head", axis=(1, 0, 0), pivot=(0, 0, 30), degrees=50)
+"""
+LID = """
+import cadquery as cq
+
+def build(d):
+    d.title = "Box with a hinged lid"
+    d.part("box", cq.Workplane("XY", origin=(0, 0, 10)).box(60, 40, 20))
+    d.part("lid", cq.Workplane("XY", origin=(0, 0, 21.2)).box(60, 40, 2))
+    d.drive("Open", 100, unit="°", seconds=3)
+    d.move("lid", axis=(1, 0, 0), pivot=(0, 20, 20.2), degrees=-100)
+"""
+
+
 class Physics(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -106,6 +129,94 @@ class Physics(unittest.TestCase):
         slide = self.live_example("slide")
         self.assertAlmostEqual(self.flick_positions(slide)[-1], 89.28)
         self.assertAlmostEqual(self.flick_positions(slide)[-1], 0.)
+
+    def loaded(self, design):
+        (self.root / "design.py").write_text(design, encoding="utf-8")
+        engine = live_physics.LivePhysicsEngine(self.root)
+        self.addCleanup(engine.close)
+        return engine
+
+    def phases(self, engine, seconds):
+        found = []
+        for _ in range(round(seconds / engine.model.opt.timestep)):
+            engine._step()
+            found.append(engine._phase())
+        return found
+
+    def test_flick_lifts_a_loaded_joint_to_its_other_stop(self):
+        for name, design, rest in (("head", HEAD, 1), ("lid", LID, 0)):
+            with self.subTest(name):
+                engine = self.loaded(design)
+                self.assertAlmostEqual(self.phases(engine, 2)[-1], rest, places=3)
+                self.assertEqual(engine.command(dict(cmd="flick"))[0], 200)
+                speed = abs(engine._impulse) / engine.sim.driver["inertiaEff"]
+                self.assertLess(speed, 60, "a lever of some centimetres needs no more")
+                found = self.phases(engine, 2)
+                self.assertAlmostEqual(max(found) if rest == 0 else min(found), 1 - rest, places=2)
+
+    def test_flick_speed_is_capped(self):
+        engine = self.loaded(HEAD)
+        self.phases(engine, 2)
+        engine.model.opt.gravity[2] = -1e7
+        joint = engine.sim.driver
+        speed = abs(physics._flick_impulse(engine.sim)) / joint["inertiaEff"]
+        self.assertAlmostEqual(speed, abs(joint["Q"]) / (5 * engine.model.opt.timestep), places=2)
+
+    def test_auto_sweeps_between_both_stops_against_gravity(self):
+        for name, design in (("head", HEAD), ("lid", LID)):
+            with self.subTest(name):
+                engine = self.loaded(design)
+                rest = self.phases(engine, 2)[-1]
+                self.assertEqual(engine.command(dict(cmd="drive", value=True))[0], 200)
+                start = self.phases(engine, 1)
+                self.assertGreater(abs(start[-1] - rest), .2, "it must leave its stop at once")
+                found = start + self.phases(engine, 13)
+                ends = [end for end in (round(p) for p in found if p < .01 or p > .99)]
+                turns = [a for a, b in zip(ends, ends[1:] + [None]) if a != b]
+                self.assertGreaterEqual(len(turns), 4)
+                self.assertTrue(all(a != b for a, b in zip(turns, turns[1:])), turns)
+                # 60 steps are 0.12 s: a stop may only be touched.
+                self.assertLess(max(abs(b - a) for a, b in zip(found, found[1:])), .002)
+                held = max(sum(abs(p - end) < 1e-6 for p in found) for end in (0, 1))
+                self.assertLess(held * .002, 1.)
+
+    def test_auto_starts_away_from_the_far_stop_and_restarts(self):
+        engine = self.loaded(LID)
+        engine.data.qpos[engine.sim.driver["qadr"]] = .96 * engine.sim.driver["Q"]
+        engine.command(dict(cmd="drive", value=True))
+        self.assertEqual(engine._sweep["dir"], -1)
+        engine.command(dict(cmd="reset"))
+        self.assertIsNone(engine._sweep)
+        engine.command(dict(cmd="drive", value=True))
+        self.assertEqual(engine._sweep["dir"], 1)
+        # A given speed is a motor. It keeps its direction, also at the stop.
+        engine.command(dict(cmd="drive", value=True, rpm=-10))
+        self.assertIsNone(engine._sweep)
+
+    def test_blocked_auto_turns_round(self):
+        engine = self.loaded(LID)
+        engine.command(dict(cmd="drive", value=True))
+        self.phases(engine, 1)
+        for _ in range(300):
+            engine.data.qvel[engine.sim.driver["dof"]] = 0.
+            engine._sweep_speed()
+        self.assertEqual(engine._sweep["dir"], -1)
+
+    def test_rest_under_gravity_is_explained(self):
+        engine = self.loaded(HEAD)
+        self.assertNotIn("settled", engine.latest())
+        self.phases(engine, 2)
+        self.assertEqual(engine._state()["settled"], dict(at="50°", text="Settled at 50° under gravity"))
+        self.assertEqual(engine.info()["settled"]["at"], "50°")
+        engine.command(dict(cmd="drive", value=True))
+        self.assertNotIn("settled", engine.latest())
+        lid = self.loaded(LID)
+        self.phases(lid, 2)
+        self.assertNotIn("settled", lid._state(), "a joint at its start needs no explanation")
+        # Nothing pulls at a level drawer, so gravity is not why it stays open.
+        slide = self.live_example("slide")
+        self.assertAlmostEqual(self.flick_positions(slide, 1000)[-1], 89.28)
+        self.assertNotIn("settled", slide._state())
 
     def test_vertical_flick_and_replay_peak(self):
         rack = self.live_example("rack")

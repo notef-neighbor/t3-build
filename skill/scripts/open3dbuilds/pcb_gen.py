@@ -359,8 +359,8 @@ _GERBER_FILES = {
 _PACK_INPUTS += tuple("gerbers/" + name for name in sorted(_GERBER_FILES))
 
 
-def _pack_mtimes(mfg: Path) -> dict:
-    return {name: (mfg / name).stat().st_mtime_ns for name in _PACK_INPUTS}
+def _pack_stats(mfg: Path) -> dict:
+    return {name: (mfg / name).stat() for name in _PACK_INPUTS}
 
 
 def _pack_hashes(mfg: Path) -> dict:
@@ -756,9 +756,9 @@ def preflight(project: Path) -> dict:
         issues.append(f"Invalid circuit.json: {exc}")
 
     hashes = {}
-    mtimes = {}
+    stats = {}
     try:
-        mtimes = _pack_mtimes(mfg)
+        stats = _pack_stats(mfg)
         hashes = _pack_hashes(mfg)
         with zipfile.ZipFile(mfg / "gerbers.zip") as gerbers:
             if len(gerbers.namelist()) != len(_GERBER_FILES) or set(gerbers.namelist()) != _GERBER_FILES:
@@ -775,7 +775,9 @@ def preflight(project: Path) -> dict:
         issues.append(f"Incomplete manufacturing pack: {exc}")
 
     report = {"version": 5, "ok": not issues, "packReady": not issues, "issues": issues, "dnpParts": dnp,
-              "unverifiedParts": unverified, "sha256": hashes, "mtimeNs": mtimes}
+              "unverifiedParts": unverified, "sha256": hashes,
+              "mtimeNs": {name: s.st_mtime_ns for name, s in stats.items()},
+              "size": {name: s.st_size for name, s in stats.items()}}
     (mfg / "preflight.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
 
@@ -787,7 +789,14 @@ def _read_preflight(mfg: Path) -> tuple[bool, list]:
             raise ValueError("Invalid preflight report")
         if report["issues"] or report.get("ok") is not True or report.get("packReady") is not True:
             return False, report["issues"] or ["Preflight failed"]
-        if report.get("mtimeNs") != _pack_mtimes(mfg) or report.get("sha256") != _pack_hashes(mfg):
+        # Copies can change timestamps, and edits can preserve them. Always check
+        # the bytes, including for older reports without recorded file sizes.
+        try:
+            sizes = {name: s.st_size for name, s in _pack_stats(mfg).items()}
+            changed = report.get("size", sizes) != sizes or report.get("sha256") != _pack_hashes(mfg)
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+            changed = True
+        if changed:
             return False, ["Manufacturing files changed since preflight"]
         if report.get("version") != 5:
             # Revalidate older reports against the current placement, fabrication and electrical rules.

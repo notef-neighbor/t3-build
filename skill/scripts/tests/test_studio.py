@@ -1053,6 +1053,20 @@ class PageTest(BrowserCase):
         page("click", sel="[data-tab=editor]")
         wait_for(lambda: not FakeEngine.made[0].clients, what="stream closed when leaving Try it")
 
+    def test_rest_under_gravity_is_explained(self):
+        page = self.page
+        self.open("try")
+        page.wait("mj.on")
+        self.assertIsNone(page.js("document.getElementById('try-rest')"))
+        engine, state = FakeEngine.made[-1], FakeEngine.state
+        engine.state = lambda: {**state(engine), "settled": {"at": "50°", "text": "Settled at 50° under gravity"}}
+        page.wait("document.getElementById('try-rest')?.checkVisibility()")
+        self.assertEqual(page.js("document.getElementById('try-rest').textContent"), "Settled at 50° under gravity")
+        page.js("renderDock()")
+        page.wait("document.getElementById('try-rest')?.checkVisibility()")
+        del engine.state
+        page.wait("!document.getElementById('try-rest').checkVisibility()")
+
     def test_grab(self):
         page = self.page
         self.open("try")
@@ -1472,6 +1486,80 @@ class CarrierTest(BrowserCase):
         page("click", sel="#btn-dl-menu")
         self.assertEqual(page.js("document.querySelector('#dl-menu > *').id"), "dl-offline-kit")
         self.assertGreater(page.js("document.querySelectorAll('#dl-menu .disabled').length"), 0)
+
+    def simulated(self, verdict, board="t3_imu_servo_controller", kind="pcb_power"):
+        checks = [{"id": "power_short", "status": verdict, "label": "Power rail short: R_J <b>(0)</b> bridges 5 V and 0 V"}]
+        (self.project / "circuit_sim.json").write_text(json.dumps({
+            "ok": True, "kind": kind, "engine": "ngspice", "board": board, "verdict": verdict, "checks": checks,
+            "params": {"supplyV": 5, "loadDuty": 40}, "metrics": {}, "channels": [], "waveforms": {}}))  # fmt: skip
+
+    def test_failed_circuit_takes_the_place_of_pack_ready(self):
+        page = self.page
+        self.carrier()
+        pill = "document.getElementById('pcb-gen-state').textContent"
+        alarm = "document.getElementById('pcb-circuit-alarm')"
+        ready = "tools.pcbGen?.generated"
+        self.addCleanup(page, "size", width=1100, height=720)
+        for width in (1280, 390):
+            with self.subTest(width):
+                page("size", width=width, height=844)
+                self.simulated("fail")
+                self.open("pcb")
+                page.wait(ready)
+                self.assertEqual(page.js(pill), "Circuit Fail — Do not order")
+                self.assertTrue(page.js("document.getElementById('pcb-gen-state').classList.contains('bad')"))
+                self.assertNotIn("Pack Ready", page.js("document.getElementById('pcb-card').innerText"))
+                text = page.js(f"{alarm}.innerText")
+                for words in ("Electrical simulation failed", "R_J <b>(0)</b> bridges", "Review the Circuit tab before ordering JLCPCB fabrication"):
+                    self.assertIn(words, text)
+                self.assertEqual(page.js("document.querySelectorAll('#pcb-mfg-links a').length"), 5)
+                self.assertTrue(page.js("(() => { const d = document.querySelector('#drawer .drawer-scroll'); return d.scrollWidth <= d.clientWidth; })()"))
+        page("click", sel="#pcb-see-circuit")
+        self.assertEqual(page.js("[activeTab, tools.cirMode, document.querySelector('.cir-head .state-pill').textContent]"), ["circuit", "pcb", "FAIL"])
+
+    def test_pack_stays_ready_unless_its_own_circuit_failed(self):
+        page = self.page
+        self.carrier()
+        pill = "document.getElementById('pcb-gen-state').textContent"
+        for case in (None, ("pass",), ("warn",), ("fail", "another_board")):
+            with self.subTest(case):
+                if case:
+                    self.simulated(*case)
+                self.open("pcb")
+                page.wait("tools.pcbGen?.generated")
+                self.assertEqual(page.js(pill), "Pack Ready")
+                self.assertTrue(page.js("document.getElementById('pcb-circuit-alarm').hidden"))
+
+    def test_circuit_result_that_arrives_later_reaches_the_pcb_tab(self):
+        page = self.page
+        self.carrier()
+        self.simulated("pass")
+        self.open("pcb")
+        page.wait("tools.pcbGen?.generated")
+        pill = "document.getElementById('pcb-gen-state').textContent"
+        self.assertEqual(page.js(pill), "Pack Ready")
+        self.simulated("fail")  # by the agent, while the page stays open
+        page("click", sel="[data-tab=circuit]")
+        page("click", sel="[data-tab=pcb]")
+        page.wait(f"{pill}.startsWith('Circuit Fail')")
+        # A motor that runs well says nothing about the board.
+        page.js("circuitDone('motor', '', { kind: 'motor_driver', verdict: 'pass', netlist: '' })")
+        self.assertTrue(page.js(f"{pill}.startsWith('Circuit Fail')"))
+        page("click", sel="#pcb-see-circuit")
+        self.assertEqual(page.js("[document.querySelector('.cir-head .state-pill').textContent, document.getElementById('cir-duty').value, document.getElementById('cir-stale').hidden]"), ["FAIL", "40", True])
+
+    def test_waveform_legend_names_its_value(self):
+        page = self.page
+        page("size", width=390, height=844)
+        self.addCleanup(page, "size", width=1100, height=720)
+        self.open("circuit")
+        found = page.js("""(() => { const out = document.getElementById('cir-out');
+          out.innerHTML = circuitMetricsHtml({ kind: 'pcb_power', verdict: 'warn', params: {}, checks: [], metrics: { avgCurrentMa: 386.9, peakCurrentMa: 594 },
+            channels: [['vBus', 'V_bus', 'V'], ['v3v3', 'V_3V3', 'V'], ['iBusMa', 'I_bus', 'mA']].map(([key, label, unit]) => ({ key, label, unit, color: '#fff' })),
+            waveforms: { tMs: [0, 1, 2], vBus: [5, 5, 4.9], v3v3: [0, 3.3, 3.3], iBusMa: [594, 500, 1.2] } });
+          const leg = out.querySelector('.scope-leg');
+          return [[...leg.children].map(s => s.textContent.trim()), leg.scrollWidth <= leg.clientWidth, [...leg.children].every(s => s.offsetHeight < 20)]; })()""")
+        self.assertEqual(found, [["V_bus end 4.9V", "V_3V3 end 3.3V", "I_bus end 1.2mA"], True, True])
 
     def test_circuit_shows_only_what_the_board_has(self):
         self.open("circuit")
@@ -1926,6 +2014,18 @@ class CanvasTest(BrowserCase):
         self.assertEqual((answer["canvas"], answer["studio"]), ("closed", "closed"))
         for port in (self.port, info["port"]):
             self.assertFalse(server.studio_answers(port))
+
+    def test_pins_show_the_number_of_the_note(self):
+        page, spot = self.page, {"kind": "note", "part": "case", "label": "Case", "point": [0, 0, 4], "text": "a"}
+        page("goto", url=self.canvas["url"])
+        self.live.emit("note", id="n_785416", pin=7, **spot)
+        self.live.emit("note", id="n2", **spot)
+        self.live.emit("note", id="n_ae86fc", **spot)
+        # The policy of this page forbids the polling of page.wait.
+        wait_for(lambda: page.js("document.querySelectorAll('#pins button').length") == 3, what="three pins")
+        self.assertEqual(page.js("[...document.querySelectorAll('#pins button')].map(b => b.textContent)"), ["7", "2", "3"])
+        self.assertEqual(page.js("[...document.querySelectorAll('#pins button')].map(b => b.getAttribute('aria-label').at(-1))"), ["7", "2", "3"])
+        self.assertEqual(page.js("[...document.querySelectorAll('.bubble button')].map(b => b.textContent)"), ["7", "2", "3"])
 
     def test_two_clicks_start_one_studio(self):
         found = []

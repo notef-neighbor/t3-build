@@ -47,6 +47,8 @@ const tools = {
   cirNet: lastCircuit?.netlist ?? null,
   // Per mode: the last result, and the inputs it was made with.
   cirRes: lastCirMode ? { [lastCirMode]: lastCircuit } : {}, cirRan: {},
+  // The result that says whether the board may be ordered. A later motor or netlist run does not replace it.
+  boardSim: lastCircuit,
   fwLang: DATA.firmware?.language === 'rust' ? 'rust' : 'c',
   fwDrafts: {}, fwDraft: null, fwState: DATA.firmware?.lastState || null, fwElec: null, fwLedR: 330, fwBusy: false, fwSerial: [], fwCompiled: Boolean(DATA.firmware?.compiled),
   // What runs on the simulated chip. fwLang is only the language in the editor.
@@ -340,6 +342,31 @@ function takePcbStatus(mfg) {
   tools.pcbGen = mfg;
   if (hasPcb() !== had && activeTab === 'pcb') renderDrawer();
 }
+function takeBoardSim(res) {
+  if (!res || (res.kind !== 'pcb_power' && tools.boardSim?.kind === 'pcb_power')) return;
+  tools.boardSim = res;
+  if (activeTab === 'pcb') paintPcbGen();
+}
+// The agent may have simulated the board since this page was opened.
+async function loadBoardSim() {
+  if (!IS_STUDIO) return;
+  const answer = await callTool('/circuit/status');
+  if (answer.ok) takeBoardSim(answer.lastSim);
+}
+function circuitFailed() {
+  const sim = tools.boardSim;
+  if (sim?.verdict !== 'fail') return false;
+  // A result names its board. After a new board without a simulation, it speaks about the old one.
+  return !sim.board || !hasPcb() || [pcbName(), packBoard()].includes(sim.board);
+}
+function circuitAlarmHtml() {
+  if (!circuitFailed()) return '';
+  const failed = (tools.boardSim.checks || []).filter(c => c.status === 'fail');
+  return `<b>⚠ ${T('回路シミュレーションで異常が見つかりました', 'Electrical simulation failed')}</b>
+    ${failed.length ? `<ul>${failed.slice(0, ISSUES_SHOWN).map(c => `<li>${esc(c.label)}</li>`).join('')}</ul>` : ''}
+    <div>${T('JLCPCB に発注する前に、回路タブを確認してください。', 'Review the Circuit tab before ordering JLCPCB fabrication.')}</div>
+    <button class="action-btn" id="pcb-see-circuit">${T('回路タブを開く', 'Open Circuit tab')}</button>`;
+}
 async function loadPcbStatus() {
   const mfg = await callTool('/pcb/status');
   if (activeTab !== 'pcb' || tools.pcbGen || !mfg.templates) return;
@@ -377,7 +404,8 @@ function paintPcbGen() {
   const mfg = pcbPack(), st = document.getElementById('pcb-gen-state');
   if (st) {
     const ready = mfg?.packReady !== undefined ? Boolean(mfg.packReady) : Boolean(mfg?.generated);
-    const [cls, label] = mfg?.generated ? (ready ? ['good', 'Pack Ready'] : ['half', 'Review DRC/BOM'])
+    const [cls, label] = mfg?.generated && circuitFailed() ? ['bad', T('回路エラー — 発注前に要確認', 'Circuit Fail — Do not order')]
+      : mfg?.generated ? (ready ? ['good', 'Pack Ready'] : ['half', 'Review DRC/BOM'])
       : !IS_STUDIO ? ['', 'Studio Only']
       : hasPcb() ? ['', T('製造データなし', 'No order pack')]
       : mfg && !mfg.available ? ['', 'Not Installed'] : ['good', 'Ready'];
@@ -390,6 +418,8 @@ function paintPcbGen() {
   setText('pcb-facts', pcbFacts());
   const issues = document.getElementById('pcb-issues');
   if (issues) { setHtml(issues, issuesHtml(mfg)); issues.hidden = !issues.innerHTML; }
+  const alarm = document.getElementById('pcb-circuit-alarm');
+  if (alarm) { setHtml(alarm, circuitAlarmHtml()); alarm.hidden = !alarm.innerHTML; }
 
   const box = document.getElementById('pcb-mfg-out');
   if (!box) return;
@@ -456,6 +486,7 @@ async function generatePcbPack(template, force = false) {
   });
   if (!answer) return;
   if (answer.mfg) tools.pcbGen = answer.mfg;
+  if (answer.circuitSim?.verdict) takeBoardSim({ kind: 'pcb_power', ...answer.circuitSim });
   tools.shotAt = Date.now();
   if (answer.summary) {
     // The board is replaced even if the case is not built, so the card may not show the old one.
@@ -472,7 +503,7 @@ async function generatePcbPack(template, force = false) {
     return;
   }
   if (answer.ok) {
-    const check = answer.packReady === false ? 'review the listed issues before you order.' : 'JLCPCB Gerbers + BOM + CPL + KiCad ready.';
+    const check = circuitFailed() ? 'the circuit simulation failed. Review the Circuit tab before you order.' : answer.packReady === false ? 'review the listed issues before you order.' : 'JLCPCB Gerbers + BOM + CPL + KiCad ready.';
     const msg = `Generated ${answer.board} (${answer.components} parts, ${answer.routedTraces} routed traces) · ${check}`;
     if (answer.built) return reopen({ text: `${msg} Built ${answer.built}.` });
     succeed(msg);
@@ -486,6 +517,7 @@ function pcbCardHtml() {
       <section class="tool-sec pcb-card" id="pcb-card">
         <h3><span class="pcb-name" title="${esc(pcbName())}">${esc(pcbName())}</span><span class="state-pill" id="pcb-gen-state"></span></h3>
         <div class="pcb-facts" id="pcb-facts"></div>
+        <div class="pcb-issues alarm" id="pcb-circuit-alarm" role="alert" hidden></div>
         <div class="pcb-issues" id="pcb-issues" role="note" hidden></div>
         <div id="pcb-mfg-out" hidden>
           <div class="caption" id="pcb-other" hidden></div>
@@ -620,7 +652,21 @@ function renderPcbPanel(el) {
   }));
   onClick('pcb-enclose', () => buildCase());
   onClick('pcb-outline', exportOutline);
-  paintBridge(); paintPcbGen(); paintTools(); pollBridge();
+  document.getElementById('pcb-circuit-alarm')?.addEventListener('click', e => {
+    if (!e.target.closest('#pcb-see-circuit')) return;
+    const sim = tools.boardSim;
+    if (sim.kind === 'pcb_power') {
+      tools.cirMode = 'pcb';
+      if (sim !== tools.cirRes.pcb) {
+        // It was made outside this tab, so its inputs come along.
+        tools.cirRes.pcb = sim;
+        tools.cirBusV = sim.params?.supplyV ?? tools.cirBusV; tools.cirBusDuty = sim.params?.loadDuty ?? tools.cirBusDuty;
+        tools.cirRan.pcb = cirInputs('pcb');
+      }
+    }
+    switchTab('circuit');
+  });
+  paintBridge(); paintPcbGen(); paintTools(); pollBridge(); loadBoardSim();
 }
 
 // Sculta ------------------------------------------------------------------------------------------
@@ -786,7 +832,7 @@ function scopeSvg(res) {
   const legend = res.channels.map(ch => {
     const vals = res.waveforms[ch.key] || [];
     const last = vals.length ? vals[vals.length - 1] : 0;
-    return `<span><i style="background:${ch.color}"></i>${esc(ch.label)} <b>${last.toFixed(1)}${esc(ch.unit)}</b></span>`;
+    return `<span><i style="background:${ch.color}"></i>${esc(ch.label)} ${T('終値', 'end')} <b>${last.toFixed(1)}${esc(ch.unit)}</b></span>`;
   }).join('');
   return `
     <div class="scope-box">
@@ -797,7 +843,7 @@ function scopeSvg(res) {
         ${lines}
         <text x="${W-padR}" y="${H-2}" text-anchor="end" fill="#8c8980" font-size="9" font-family="ui-monospace,monospace">0 – ${tMax.toFixed(1)} ms</text>
       </svg>
-      <div class="scope-leg">${legend}</div>
+      <div class="scope-leg" title="${T('波形の最後の値', 'Value at the end of the trace')}">${legend}</div>
     </div>`;
 }
 
@@ -814,6 +860,7 @@ function paintCircuitStale() {
 }
 function circuitDone(mode, ran, answer) {
   tools.cirRes[mode] = answer; tools.cirRan[mode] = ran;
+  takeBoardSim(answer);
   if (mode !== 'net') tools.cirNet = answer.netlist;
   // The result may arrive after somebody went to another tab.
   const out = document.getElementById('cir-out');
@@ -855,6 +902,23 @@ function circuitMetricsHtml(res) {
     ${checks ? `<div class="cir-checks">${checks}</div>` : ''}
     ${res.assumptions?.length ? `<div class="cir-assume" id="cir-assume"><b>${T('この計算の前提', 'Assumed in this simulation')}</b><ul>${res.assumptions.map(a => `<li>${esc(a)}</li>`).join('')}</ul></div>` : ''}`;
 }
+
+// Try it: why a joint rests away from its start. The dock is drawn anew at times, so the note is looked up each time.
+function paintRest() {
+  const hud = document.querySelector('.try-hud');
+  if (!hud) return;
+  const at = mj.on && mj.state?.settled?.at;
+  let note = document.getElementById('try-rest');
+  if (!note) {
+    if (!at) return;
+    note = document.createElement('div');
+    note.id = 'try-rest'; note.setAttribute('role', 'status');
+    hud.append(note);
+  }
+  note.hidden = !at;
+  if (at) setText('try-rest', T(`重力で ${at} に静止`, `Settled at ${at} under gravity`));
+}
+if (IS_STUDIO) setInterval(paintRest, 200);
 
 async function driveMechanismFromCircuit(res) {
   if (!hasMech || !res?.metrics) return;

@@ -666,6 +666,25 @@ def _read_json(path: Path):
         return None
 
 
+def _merge_rail_shorts(hazards: list[str]) -> list[str]:
+    """Netlist, spec and preflight can list different pins on the same short."""
+    prefix = "Power rail short: "
+    groups = []
+    other = []
+    for message in dict.fromkeys(hazards):
+        if not message.startswith(prefix):
+            other.append(message)
+            continue
+        pins = dict.fromkeys(message[len(prefix):].split(", "))
+        # Require a shared pin so separate faults on identically named rails survive.
+        for group in groups.copy():
+            if group.keys() & pins.keys():
+                pins = {**group, **pins}
+                groups.remove(group)
+        groups.append(pins)
+    return [prefix + ", ".join(pins) for pins in groups] + other
+
+
 def _load_wiring(proj: Path, spec: dict | None) -> dict | None:
     """The netlist of the board in pcb_mfg, or None when it does not describe the imported board."""
     from . import pcb_gen  # pcb_gen imports this module
@@ -707,7 +726,13 @@ def _load_wiring(proj: Path, spec: dict | None) -> dict | None:
                 pcb_gen._check_rails(_spec_records(board_spec), hazards)
             else:
                 extra = {}
+        connectors = {c.get("ref") for c in (spec or {}).get("connectors") or []}
         for name, part in parts.items():
+            if part["ftype"] in ("pinheader", "connector", "header") or (
+                part["ftype"] == "custom" and
+                (name in connectors or re.match(r"^(?:J|CN|CONN|HDR|P)(?:\d|_|-|$)", name, re.I))
+            ):
+                part["ftype"] = "simple_pin_header"
             part["color"] = str(extra.get(name, {}).get("color") or "")
             part["pChannel"] = str(extra.get(name, {}).get("channelType") or "").lower().startswith("p")
             code = next(iter((part.get("supplier_part_numbers") or {}).get("jlcpcb") or []), "")
@@ -718,7 +743,7 @@ def _load_wiring(proj: Path, spec: dict | None) -> dict | None:
         preflight = list(report.get("issues") or []) if isinstance(report, dict) else []
         hazards += [i for i in preflight if str(i).startswith(("Power rail short", "drc_warning: short circuit"))
                     and str(i).removeprefix("drc_warning: ") not in hazards]
-        return {"name": board["name"], "parts": parts, "hazards": list(dict.fromkeys(hazards)),
+        return {"name": board["name"], "parts": parts, "hazards": _merge_rail_shorts(hazards),
                 "preflight": [str(i) for i in preflight]}
     except (StopIteration, KeyError, TypeError, AttributeError, ValueError, IndexError, OSError) as exc:
         raise ValueError(f"Unreadable board netlist in {mfg}: {exc!r}. Run pcb generate again.") from exc
@@ -764,6 +789,20 @@ def _regulator_pins(part, ground, nominal):
     return vin, vout
 
 
+def _supply_header(candidates: dict[str, list[int]]) -> str | None:
+    """Infer one supply input. Leave ambiguous connectors in the load warning."""
+    explicit = [ref for ref in candidates if re.fullmatch(
+        r"(?:J|CN|CONN|HDR|P)?\d*[_-]?(?:PWR|POWER|VIN|VBUS|DC|BAT|USB|SUPPLY|IN)(?:[_-]?IN)?\d*", ref, re.I)]
+    if explicit:
+        return explicit[0] if len(explicit) == 1 else None
+    # Some boards take power over a host bus or a plain two-pin connector.
+    plain = [ref for ref in candidates if re.fullmatch(r"(?:J|CN|CONN|HDR|P)\d*", ref, re.I)]
+    two_pin = [ref for ref in plain if len(candidates[ref]) == 2]
+    host = [ref for ref in candidates if re.fullmatch(r"(?:J|CN|CONN|HDR|P)[_-]?(?:MCU|I2C|HOST)\d*", ref, re.I)]
+    inferred = two_pin or host or plain
+    return inferred[0] if len(inferred) == 1 else None
+
+
 def _wired_model(wiring: dict, supply_v: float | None) -> dict:
     """Turn the board's own connections into SPICE rails and elements."""
     from . import pcb_gen
@@ -802,6 +841,7 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
         rail_v[net] = volts
         name = "/".join(dict.fromkeys(n for _, n in found))
         model["rails"].append({"key": str(net), "net": net, "name": name, "volts": volts,
+                               "nominalV": nominal,
                                "logic": nominal is not None and 3.0 <= nominal <= 3.6, "capUf": 0.0,
                                "external": False})
 
@@ -836,12 +876,20 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
             rail_v[net] = voltage
             if net == vout:
                 output_rail = rail
+            else:
+                input_rail = rail
         dropout = 1.2 if "1117" in part["value"] else 0.3
         model["ldo"] = {"in": node(vin), "out": node(vout), "dropout": dropout, "ref": part["name"]}
         model["assumptions"].append(
-            f"{part['name']} {part['value']}: on-board 3.3 V LDO from {node(vin)} to {node(vout)}, "
+            f"{part['name']} {part['value']}: on-board 3.3 V LDO from {input_rail['name']} to {output_rail['name']}, "
             f"{dropout:g} V dropout assumed, quiescent current excluded")
         break
+
+    # A single supply can also be named 1V8, 3V3, 12V, etc. Keep separate
+    # secondary rails and regulated outputs at their own modelled voltages.
+    if supply_v is not None and len(model["rails"]) == 1 and not regulator:
+        rail = model["rails"][0]
+        rail["volts"] = rail_v[rail["net"]] = supply_v
 
     # Typical no-load operating IDD (NXP PCA9685 Table 14) and full-ODR
     # consumption (Bosch BMI270). These loads do not model output activity.
@@ -958,6 +1006,7 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
             model["assumptions"].append(f"{part['name']}: gate driven by an external PWM at the load duty")
 
     logic = output_rail or next((r for r in model["rails"] if r["logic"]), None)
+    powered_headers = {}
     for part in by_kind["simple_pin_header"]:
         ref = part["name"]
         pins = [part["pins"][i] for i in sorted(part["pins"])]
@@ -975,12 +1024,30 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
                         "id": "flyback_ok" if clamped else "flyback_missing",
                         "status": "pass" if clamped else "fail",
                         "label": f"{ref}: flyback diode {'present' if clamped else 'missing across the switched motor'}"})
-        elif re.search(r"TFT|OLED|LCD|DISP", ref.upper()):
-            rail = next((n for n in nets if n in rail_v), None)
-            if rail is not None and any(n in ground for n in nets):
-                model["elements"].append({"type": "R", "ref": ref, "a": f"n{rail}", "b": "0",
-                                          "ohms": rail_v[rail] / DISPLAY_A, "rating": None})
-                model["assumptions"].append(f"{ref}: external display module drawing {DISPLAY_A * 1000:.0f} mA")
+            continue
+        rail = next((n for n in nets if n in rail_v), None)
+        if rail is None or not ground.intersection(nets):
+            continue
+        if re.search(r"TFT|OLED|LCD|DISP", ref.upper()):
+            model["elements"].append({"type": "R", "ref": ref, "a": node(rail), "b": "0",
+                                      "ohms": rail_v[rail] / DISPLAY_A, "rating": None})
+            model["assumptions"].append(f"{ref}: external display module drawing {DISPLAY_A * 1000:.0f} mA")
+        else:
+            powered_headers[ref] = nets
+
+    # A header on the regulator output cannot be the board's supply input.
+    sources = set(rail_v)
+    if output_rail:
+        sources.remove(output_rail["net"])
+    supply = _supply_header({ref: nets for ref, nets in powered_headers.items() if sources.intersection(nets)})
+    if supply:
+        model["assumptions"].append(f"{supply}: assumed board supply input")
+        del powered_headers[supply]
+    if powered_headers:
+        note = (f"{', '.join(powered_headers)}: external connector loads not modeled — "
+                "add external current to supply budget")
+        model["assumptions"].append(note)
+        model["checks"].append({"id": "unmodeled_connector", "status": "warn", "label": note})
 
     if driven:
         if logic is None and "source" in driven.values():
@@ -998,7 +1065,8 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
 
     if output_rail:
         model["rails"].remove(output_rail)
-        model["ldo"].update(capUf=max(1.0, output_rail["capUf"]), name=output_rail["name"])
+        model["ldo"].update(capUf=max(1.0, output_rail["capUf"]), name=output_rail["name"],
+                            nominalV=output_rail.get("nominalV"))
     for rail in model["rails"]:
         if rail["logic"]:
             model["assumptions"].append(
@@ -1266,9 +1334,18 @@ def simulate_pcb_power_tree(project: Path, *, supply_v: float | None = None, loa
     waves["iBusMa"] = i_in
     channels.append({"key": "iBusMa", "label": "I_bus", "unit": "mA", "color": "#d97757"})
 
+    def check_overvoltage(rail, samples):
+        nominal = rail.get("nominalV")
+        if nominal:
+            avg = mean(samples)
+            if avg > 1.2 * abs(nominal):
+                checks.append({"id": "rail_overvoltage", "status": "warn",
+                               "label": f"{rail['name']} rail at {avg:.2f} V avg exceeds nominal {nominal:g} V"})
+
     rail_report = []
     for k, rail in enumerate(rails):
         low = min(data[f"rail{k}"][i] for i in steady)
+        check_overvoltage(rail, data[f"rail{k}"])
         rail_report.append({"name": rail["name"], "sourceV": round(rail["volts"], 3), "minV": round(low, 3),
                             "avgMa": round(-1000 * mean(data[f"isrc{k}"]), 2), "external": rail["external"]})
         if not rail["logic"] and not rail["external"]:
@@ -1278,6 +1355,7 @@ def simulate_pcb_power_tree(project: Path, *, supply_v: float | None = None, loa
     if v33 is not None:
         low = metrics["v3v3MinV"]
         if model["ldo"]:
+            check_overvoltage(model["ldo"], v33)
             rail_report.append({"name": model["ldo"].get("name", "3V3"), "sourceV": LOGIC_V,
                                 "minV": low, "avgMa": round(1000 * mean(data["ildoload"]), 2),
                                 "external": False, "regulator": model["ldo"].get("ref", "LDO")})
@@ -1310,8 +1388,9 @@ def simulate_pcb_power_tree(project: Path, *, supply_v: float | None = None, loa
         checks.append({"id": "inrush", "status": "warn",
                        "label": f"Inrush / peak current {metrics['peakCurrentMa']:.0f} mA — verify the supply"})
     else:
+        label = "Modeled supply draw" if any(c["id"] == "unmodeled_connector" for c in checks) else "Supply draw"
         checks.append({"id": "bus_current", "status": "pass",
-                       "label": f"Supply draw {metrics['avgCurrentMa']:.1f} mA avg / "
+                       "label": f"{label} {metrics['avgCurrentMa']:.1f} mA avg / "
                                 f"{metrics['peakCurrentMa']:.1f} mA peak"})
     if model["ldo"]:
         checks.append({"id": "ldo_heat" if ldo_mw > 500 else "ldo_cool", "status": "warn" if ldo_mw > 500 else "pass",

@@ -11,7 +11,7 @@ import threading
 import xml.etree.ElementTree as ET
 from bisect import bisect_right
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -374,25 +374,64 @@ def _driver_bias(m):
                (1 if k is m.driver else float(m.model.eq_data[k["eq"], 1])) for k in m.joints)
 
 
+def _gravity_loads(m, positions):
+    """Static gravity load on the driver at each driver position, positive against +q."""
+    import mujoco
+
+    probe = replace(m, data=mujoco.MjData(m.model))
+    probe.data.qpos[:] = m.data.qpos  # keeps the pose of a free base
+    loads = []
+    for q in positions:
+        probe.data.qpos[m.driver["qadr"]] = q
+        update_couplings(probe)
+        for j in m.joints:
+            if j is not m.driver:
+                a0, a1 = m.model.eq_data[j["eq"], :2]
+                probe.data.qpos[j["qadr"]] = a0 + a1 * q
+        mujoco.mj_forward(m.model, probe.data)
+        loads.append(_driver_bias(probe))
+    update_couplings(m)
+    return np.array(loads)
+
+
+FLICK_MARGIN = 1.05  # spare energy: 1.0 only just reaches the stop, much more slams into it
+FLICK_SAMPLES = 32  # poses along the travel, exact enough for a lever over 180°
+
+
 def _flick_impulse(m, direction=1):
-    """Launch toward the farther stop. Looping drivers keep the requested direction."""
+    """Launch toward the farther stop and reach it. Looping drivers keep the requested direction."""
     j = m.driver
     if not j["limited"]:
         return direction * j["impulse"]
     lo, hi = m.model.joint(j["name"]).range
-    q = m.data.qpos[j["qadr"]]
+    q = float(m.data.qpos[j["qadr"]])
     if q - lo != hi - q:
         direction = -1 if q - lo > hi - q else 1
     travel = max(q - lo, hi - q)
-    # Add the work needed to coast half the remaining stroke against the load:
-    # impulse² = 2 * effective inertia * work. Gravity acts normally after launch.
-    load = max(0., direction * _driver_bias(m))
-    return direction * math.sqrt(j["impulse"]**2 + j["inertiaEff"] * load * travel)
+    step = direction * travel / FLICK_SAMPLES
+    loads = _gravity_loads(m, q + step * (np.arange(FLICK_SAMPLES) + .5))
+    # A lever may have to pass a summit before its stop, so the highest point counts.
+    work = max(0., float(np.cumsum(loads * step).max()))
+    # The damper takes at most damping / inertia * travel from the speed on the way.
+    speed = math.sqrt(2 * FLICK_MARGIN * work / j["inertiaEff"]) + j["damping"] / j["inertiaEff"] * travel
+    # Faster than a fifth of the travel per step, the solver no longer resolves the motion.
+    speed = min(speed, travel / (5 * m.model.opt.timestep))
+    return direction * max(j["impulse"], j["inertiaEff"] * speed)
 
 
-def _drive_force(m, rpm=None):
+def _gravity_holds(m):
+    """Whether gravity acts on the driver here, or right beside an equilibrium."""
     j = m.driver
-    target = j["speed"] if rpm is None else rpm * (math.tau / 60)
+    q, near = float(m.data.qpos[j["qadr"]]), .02 * abs(j["Q"])
+    loads = _gravity_loads(m, (q - near, q, q + near))
+    # Rounding in the inertia of a balanced part gives far smaller accelerations.
+    return float(np.abs(loads).max()) / j["inertiaEff"] > (.5 if j["type"] == "hinge" else .05)
+
+
+def _drive_force(m, rpm=None, speed=None):
+    """Force that holds the load and follows `speed`, else `rpm`, else the speed of the design."""
+    j = m.driver
+    target = speed if speed is not None else j["speed"] if rpm is None else rpm * (math.tau / 60)
     error = target - float(m.data.qvel[j["dof"]])
     return _driver_bias(m) + j["inertiaEff"] * max(-400., min(400., 40 * error))
 

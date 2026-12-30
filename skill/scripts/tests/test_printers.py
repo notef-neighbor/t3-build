@@ -54,6 +54,14 @@ class PrintabilityTest(unittest.TestCase):
         self.assertEqual(self.inspect_part(solid), [])
         self.assertEqual(self.inspect_part(solid.cut(box(0, 0, 5, 8, 8, 6))), [])
 
+    def test_flat_lid_with_vertical_lip_and_corner_posts(self):
+        lid = box(0, 0, 20, 66, 66, 3)
+        lip = box(0, 0, 18.8, 61.5, 61.5, 1.4).edges("|Z").fillet(1.8)
+        lid = lid.union(lip.cut(box(0, 0, 18, 58.5, 58.5, 2)))
+        for x in (-26.5, 26.5):
+            lid = lid.union(cq.Workplane("XY", origin=(x, -26.5, 10)).circle(2.8).extrude(10.2))
+        self.assertNotIn("floating island", str(self.inspect_part(lid, (180, 0, 0))))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -109,6 +109,13 @@ class CircuitTest(unittest.TestCase):
         self.assertEqual(sum(line.startswith("Vsrc") for line in result["netlist"].splitlines()), 1)
         self.assertIn("Cldo ldoout 0 10.3u", result["netlist"])
         self.assertIn("U3 AMS1117-3.3", str(result["assumptions"]))
+        ldo = next(s for s in result["assumptions"] if "on-board 3.3 V LDO" in s)
+        self.assertRegex(ldo, r"from [^,]*5V[^,]* to [^,]*3V3")
+        self.assertNotRegex(ldo, r"\bn\d+\b")
+        external = next(c for c in result["checks"] if c["id"] == "unmodeled_connector")
+        self.assertIn("J_I2C", external["label"])  # powered by the LDO output
+        self.assertIn("J_S12", external["label"])
+        self.assertNotIn("J_PWR", external["label"])
         self.assertNotIn("no on-board regulator", str(result["assumptions"]))
         for model in ("PCA9685", "BMI270"):
             self.assertTrue(any(model in s and "unmodeled" in s for s in result["assumptions"]))
@@ -153,6 +160,48 @@ class CircuitTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "warn")
         self.assertEqual([c["id"] for c in result["checks"] if c["status"] == "warn"], ["unmodeled_ic"])
         self.assertIn("MysteryIC: unmodeled", str(result["assumptions"]))
+
+    def test_powered_headers_cannot_pass_with_zero_load(self):
+        servo = dict(pinCount=3, lcsc="C5116482", pinLabels=["PWM", "5V", "GND"])
+        self.bare_board([
+            ("CN_PAN", "pinheader", servo),
+            ("HDR_TILT", "pinheader", servo),
+            ("J_PWR", "pinheader", dict(pinCount=2, lcsc="C124375", pinLabels=["5V", "GND"])),
+            ("P_SIG", "pinheader", dict(pinCount=2, lcsc="C124375", pinLabels=["PWM", "GND"])),
+        ], [("CN_PAN.PWM", "HDR_TILT.PWM"), ("HDR_TILT.PWM", "P_SIG.PWM"),
+            ("CN_PAN.5V", "HDR_TILT.5V"), ("HDR_TILT.5V", "J_PWR.5V"),
+            ("CN_PAN.GND", "HDR_TILT.GND"), ("HDR_TILT.GND", "J_PWR.GND"), ("J_PWR.GND", "P_SIG.GND")])
+        result = circuit.simulate_pcb_power_tree(self.project)
+        self.assertEqual(result["metrics"]["avgCurrentMa"], 0)
+        self.assertEqual(result["verdict"], "warn")
+        check, = [c for c in result["checks"] if c["id"] == "unmodeled_connector"]
+        self.assertEqual(check["status"], "warn")
+        self.assertIn(check["label"], result["assumptions"])
+        self.assertEqual(set(check["label"].split(":")[0].split(", ")), {"CN_PAN", "HDR_TILT"})
+
+    def test_named_rail_overvoltage_uses_simulated_voltage(self):
+        for label, supply, warn in (("5V", 6, False), ("5V", 12, True), ("VBUS", 12, False),
+                                    ("3V3", 5, True), ("3.3V", 5, True), ("1V8", 3, True),
+                                    ("12V", 15, True), ("24V", 20, False)):
+            with self.subTest(label=label, supply=supply):
+                self.bare_board([
+                    ("J_PWR", "pinheader", dict(pinCount=2, lcsc="C124375", pinLabels=[label, "GND"])),
+                    ("R1", "resistor", dict(value="10k", lcsc="C25804")),
+                ], [("J_PWR.pin1", "R1.pin1"), ("J_PWR.pin2", "R1.pin2")])
+                result = circuit.simulate_pcb_power_tree(self.project, supply_v=supply)
+                over = [c for c in result["checks"] if c["id"] == "rail_overvoltage"]
+                self.assertEqual(len(over), int(warn), result["checks"])
+                if warn:
+                    self.assertEqual(over[0]["status"], "warn")
+                    self.assertIn(label, over[0]["label"])
+                    self.assertIn("exceeds nominal", over[0]["label"])
+                    self.assertNotEqual(result["verdict"], "pass")
+
+    def test_short_pin_lists_merge_without_hiding_independent_shorts(self):
+        full = "Power rail short: U1.4 (GND), J_PWR.1 (5V), J_PWR.2 (GND)"
+        partial = "Power rail short: J_PWR.1 (5V), J_PWR.2 (GND)"
+        separate = "Power rail short: J2.1 (5V), J2.2 (GND)"
+        self.assertCountEqual(circuit._merge_rail_shorts([full, partial, separate]), [full, separate])
 
     def test_pcb_short_fails_without_simulating(self):
         spec = copy.deepcopy(pcb_gen.BOARD_TEMPLATES["sensor_breakout"])

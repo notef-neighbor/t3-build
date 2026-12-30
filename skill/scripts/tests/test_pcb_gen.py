@@ -277,18 +277,42 @@ class TestPcbGen(unittest.TestCase):
                     pcb_gen.generate_pcb(root, board_file=bad, enclosure=False, simulate=False)
                 self.assertFalse(pcb_gen.mfg_summary(root)["packReady"])
 
-    def test_preflight_rejects_changed_mtime_and_changed_bytes(self):
+    def test_preflight_accepts_changed_mtime_but_rejects_changed_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             res = pcb_gen.generate_pcb(root, enclosure=False, simulate=False)
             f = Path(res["files"]["gerberDir"]) / "F_Cu.gbr"
             before = f.stat()
             os.utime(f, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
-            self.assertFalse(pcb_gen.mfg_summary(root)["packReady"])
-            f.write_bytes(f.read_bytes().replace(b"M02*", b"M00*"))
+            self.assertTrue(pcb_gen.mfg_summary(root)["packReady"])
+            data = bytearray(f.read_bytes())
+            data[0] ^= 1
+            f.write_bytes(data)
             os.utime(f, ns=(before.st_atime_ns, before.st_mtime_ns))
-            self.assertFalse(pcb_gen.mfg_summary(root)["packReady"])
+            summary = pcb_gen.mfg_summary(root)
+            self.assertFalse(summary["packReady"])
+            self.assertIn("Manufacturing files changed since preflight", summary["preflightIssues"])
             self.assertFalse(pcb_gen.preflight(root)["packReady"])
+
+    def test_preflight_checks_size_and_missing_files_with_legacy_hash_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pcb_gen.generate_pcb(root, enclosure=False, simulate=False)
+            mfg = root / "pcb_mfg"
+            path = mfg / "preflight.json"
+            report = json.loads(path.read_text())
+            f = mfg / "bom_jlcpcb.csv"
+            original = f.read_bytes()
+            f.write_bytes(original + b" ")
+            changed = (False, ["Manufacturing files changed since preflight"])
+            with mock.patch.object(pcb_gen, "_pack_hashes", side_effect=AssertionError("size should fail first")):
+                self.assertEqual(pcb_gen._read_preflight(mfg), changed)
+            f.write_bytes(original)
+            del report["size"]
+            path.write_text(json.dumps(report))
+            self.assertEqual(pcb_gen._read_preflight(mfg), (True, []))
+            f.unlink()
+            self.assertEqual(pcb_gen._read_preflight(mfg), changed)
 
     def test_power_rail_short_after_merging_nets(self):
         for first, second in (("5V", "GND"), ("+3V3", "+5V"), ("VDD", "AGND"), ("12V", "6V")):

@@ -118,6 +118,7 @@ LIVE_HTML = """<!doctype html>
   <div class="bar-top">
     <div class="pills">
       <span class="pill live" id="p-engine">MuJoCo Live</span>
+      <span class="pill" id="p-rest" role="status" hidden></span>
       <span class="pill" id="p-drive" hidden></span>
       <span class="pill" id="p-grab">Grab: 0.00 N</span>
       <span class="pill" id="p-contact">Contact: 0.00 N</span>
@@ -281,6 +282,9 @@ es.onmessage = (ev) => {
     const unit = INIT.driver.type === 'hinge' ? 'N·m' : 'N';
     readout.textContent = `${liveState.rpm.toFixed(1)} RPM · ${liveState.torqueNm.toPrecision(3)} ${unit}`;
   }
+  const rest = document.getElementById('p-rest'), note = liveState.settled?.text || '';
+  if (rest.textContent !== note) rest.textContent = note;
+  rest.hidden = !note;
   document.getElementById('b-pause').textContent = liveState.paused ? 'Resume' : 'Pause';
   const pg = document.getElementById('p-grab');
   pg.textContent = `Grab: ${liveState.grabN.toFixed(2)} N`;
@@ -477,6 +481,10 @@ requestAnimationFrame(render);
 
 
 _MAX_COMMAND = 64 * 1024
+# Shares of the travel of a driver with two stops, and simulated seconds.
+_END_ZONE = .05  # Auto that starts this close to the far stop goes back first
+_RAMP_S = .15  # from rest to full speed. Below about .05 a turn looks like a hit
+_STALL_S = .3  # without motion, then Auto turns round or the joint counts as settled
 
 
 def _number(value, field):
@@ -543,6 +551,8 @@ class LivePhysicsEngine:
         self._stop_server = None
         self._paused = self._driving = False
         self._rpm = self._grab = None
+        self._sweep = self._settled = None
+        self._still = 0.
         self._gravity = self._torque = self._grab_n = self._impulse = 0.
         self._seq = 0
         self._last_time = None
@@ -579,7 +589,8 @@ class LivePhysicsEngine:
                 joints = physics._joint_report(self.sim)
             return dict(available=not self._closed, engine=f"MuJoCo {self._mj.__version__}",
                         mode=self.mode, freeBase=self.free_base, zShiftMm=self.sim.z_shift_mm,
-                        driver=driver, joints=joints, movable=list(self._movable), warnings=list(self.sim.warnings))
+                        driver=driver, joints=joints, movable=list(self._movable), warnings=list(self.sim.warnings),
+                        settled=self._settled)
 
     def start(self) -> None:
         with self._condition:
@@ -643,6 +654,8 @@ class LivePhysicsEngine:
             tilt = physics._quat_tilt_deg(self.data.body("base").xquat) if self.free_base else 0.
         else:
             tilt = max(physics._quat_tilt_deg(q) for q in self.data.xquat)
+        if self._settled:
+            state["settled"] = self._settled
         return dict(v=3, seq=self._seq, t=round(self.data.time, 6), mode=self.mode,
                     paused=self._paused, driving=self._driving, **state, torqueNm=self._torque,
                     grabN=self._grab_n, contactN=physics._contact_force(self.model, self.data),
@@ -718,13 +731,20 @@ class LivePhysicsEngine:
                 rpm = _number(p["rpm"], "rpm") if "rpm" in p else None
                 if not mechanism or (rpm is not None and self.sim.driver["type"] != "hinge"):
                     return _error("Drive or RPM unavailable for this model", "not_applicable")
+                if p["value"] and rpm is None and self.sim.driver["limited"]:
+                    if not self._sweep:
+                        self._sweep = dict(dir=-1 if self._phase() >= 1 - _END_ZONE else 1, rate=0., stalled=0.)
+                else:
+                    self._sweep = None
                 self._driving, self._rpm = p["value"], rpm
+                self._moved()
         elif cmd == "tilt":
             degrees = _number(p.get("degrees"), "degrees")
             if not -90 <= degrees <= 90:
                 raise ValueError("Expected degrees in [-90, 90]")
             self._gravity = degrees
             physics._set_gravity(self.model, degrees)
+            self._moved()
         elif cmd in ("reset", "drop"):
             height = 0.
             if cmd == "drop":
@@ -736,8 +756,9 @@ class LivePhysicsEngine:
             else:
                 self._gravity = 0.
                 physics._set_gravity(self.model, 0.)
-            self._grab = self._rpm = None
+            self._grab = self._rpm = self._sweep = None
             self._driving = False
+            self._moved()
             self._accumulator = 0.
             if self._subscribers:
                 self._last_time = time.monotonic()
@@ -775,6 +796,45 @@ class LivePhysicsEngine:
         self._mj.mj_applyFT(self.model, self.data, support, np.zeros(3), self.data.xipos[bid], bid,
                             self.data.qfrc_applied)
 
+    def _phase(self):
+        """0 at the start of the driver's travel, 1 at its far end."""
+        j = self.sim.driver
+        return float(self.data.qpos[j["qadr"]]) / j["Q"]
+
+    def _sweep_speed(self):
+        """Auto between two stops. Brake so that the joint comes to rest at the stop, then go back."""
+        j, sweep, dt = self.sim.driver, self._sweep, self.model.opt.timestep
+        cruise = j["speed"] / j["Q"]
+        phase, rate = self._phase(), float(self.data.qvel[j["dof"]]) / j["Q"]
+        ahead = 1 - phase if sweep["dir"] > 0 else phase
+        toward = max(0., sweep["rate"] * sweep["dir"])
+        # A hand that holds the part is no stall. The drive waits for it.
+        stuck = not self._grab and rate * sweep["dir"] < .1 * cruise
+        sweep["stalled"] = sweep["stalled"] + dt if stuck else 0.
+        if ahead <= toward**2 * _RAMP_S / (2 * cruise) or sweep["stalled"] >= _RAMP_S + _STALL_S:
+            sweep.update(dir=-sweep["dir"], stalled=0.)
+        change = cruise * dt / _RAMP_S
+        sweep["rate"] += max(-change, min(change, sweep["dir"] * cruise - sweep["rate"]))
+        return sweep["rate"] * j["Q"]
+
+    def _moved(self):
+        self._still, self._settled = 0., None
+
+    def _watch_rest(self):
+        """Say where gravity holds a joint that did not stay at its start."""
+        j = self.sim.driver
+        if not j["limited"]:
+            return
+        if self._driving or self._grab or abs(self.data.qvel[j["dof"]]) > (.05 if j["type"] == "hinge" else .015):
+            return self._moved()
+        before, self._still = self._still, self._still + self.model.opt.timestep
+        phase = self._phase()
+        if before < _STALL_S <= self._still and phase > _END_ZONE and physics._gravity_holds(self.sim):
+            spec = self.scene["driver"]
+            value = round(phase * spec["span"], 0 if spec["unit"] == "°" else 1)
+            at = f"{value:g}{'' if spec['unit'] == '°' else ' '}{spec['unit']}"
+            self._settled = dict(at=at, text=f"Settled at {at} under gravity")
+
     def _step(self):
         self.data.qfrc_applied[:] = 0
         if self._grab:
@@ -782,13 +842,17 @@ class LivePhysicsEngine:
             self._mj.mj_comPos(self.model, self.data)
             self._spring()
         if self.mode == "mechanism":
-            self._torque = physics._drive_force(self.sim, self._rpm) if self._driving else 0.
+            self._torque = 0.
+            if self._driving:
+                speed = self._sweep_speed() if self._sweep else None
+                self._torque = physics._drive_force(self.sim, self._rpm, speed)
             if self._impulse:
                 if not self._driving:
                     self._torque = physics._driver_bias(self.sim)
                 self._torque += self._impulse / self.model.opt.timestep
             self._impulse = 0.
             physics._step_mechanism(self.sim, self._torque)
+            self._watch_rest()
         else:
             self._mj.mj_step(self.model, self.data)
 

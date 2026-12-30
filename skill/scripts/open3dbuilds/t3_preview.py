@@ -556,6 +556,12 @@ def _collect_scene_data(
 
         src = project / "design.py"
         if not src.is_file():
+            if (project / "pcb_spec.json").is_file() or (project / "inputs" / "pcb_spec.json").is_file():
+                raise ValueError(
+                    f"No built version and no design.py in {project}. "
+                    "Generate a 3D enclosure first (e.g. `t3build easyeda enclosure <project>` or "
+                    "`t3build pcb generate <project> --enclosure`) before opening Studio."
+                )
             raise ValueError(f"No built version and no design.py in {project}")
         d = Design(project, saved_settings(project), None)
         runpy.run_path(str(src))["build"](d)

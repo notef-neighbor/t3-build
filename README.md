@@ -53,7 +53,7 @@
    - **Full Electronics & PCB Stack**: Ready when `ok: true` (+ `ngspice`, Pure-Rust `t3-pcb`, Sculta, `clang` / `rustc`).
 
 3. **Just talk to your AI in T3 Code — or standalone in Codex, Claude Code, or Gemini CLI**
-   > *"Design an adjustable desk phone & pen stand with parametric sliders and open it in T3 Build Studio."*
+   > *"Design an adjustable desk phone & pen stand with custom parameters and open it in T3 Build Studio (or live Canvas sliders)."*
    > *"Build a pocket gadget with a touchscreen, rotary dial, autorouted JLCPCB PCB, and live Rust firmware."*
 
 No 3D printer yet? Export `.3mf`, `.stl`, or `.step` in 1 click and upload directly to JLCPCB 3D Printing, PCBWay, or Shapeways.

@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -1569,7 +1570,14 @@ class CarrierTest(BrowserCase):
         page.wait("tools.pcbGen?.generated")
         self.assertEqual(page.js(board), [True, bad])
         self.assertEqual(page.js("document.querySelector('#pcb-mfg-links a').getAttribute('download')"), "INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip")
+        res = urllib.request.urlopen(f"{self.url}artifact/pcb_mfg/jlcpcb_order_pack.zip")
+        self.assertIn("INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip", res.headers.get("Content-Disposition", ""))
+        res.close()
         self.simulated("pass")
+        res = urllib.request.urlopen(f"{self.url}artifact/pcb_mfg/jlcpcb_order_pack.zip")
+        self.assertIn("jlcpcb_order_pack.zip", res.headers.get("Content-Disposition", ""))
+        self.assertNotIn("INSPECT_ONLY", res.headers.get("Content-Disposition", ""))
+        res.close()
         # Somebody repairs the board and simulates it on this page.
         page.js("circuitDone('pcb', '', { ...tools.boardSim, verdict: 'pass', checks: [] })")
         self.assertEqual(page.js(board), [False, good])

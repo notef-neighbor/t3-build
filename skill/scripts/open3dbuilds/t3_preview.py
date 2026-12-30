@@ -350,6 +350,7 @@ def _order_download(pcb, mfg, circuit, lang):
         "url": "/artifact/pcb_mfg/jlcpcb_order_pack.zip",
         "group": "pcb",
         "blocked": pcb_blocked,
+        "circuitFailed": circuit_failed,
         "primary": not pcb_blocked,
         "label": circuit_warning if circuit_failed else preflight_warning if pcb_blocked else "JLCPCB Order Pack (ZIP)",
         "circuitWarning": circuit_warning,
@@ -1940,8 +1941,7 @@ gl.bindVertexArray(null);
 const stressCache = new Map();
 let exaggerateBending = true;
 // Cap exaggerated deflection to ~15% of part diagonal so large deflections stay legible instead of looking snapped.
-const bendScale = (st) => {
-  if (!exaggerateBending) return 0.0;
+const bendFactor = (st) => {
   if (!st || !st.v || !st.d || !st.v.length) return 6.0;
   if (st._maxBendScale == null) {
     let mnX = 1e9, mnY = 1e9, mnZ = 1e9, mxX = -1e9, mxY = -1e9, mxZ = -1e9, maxD = 0;
@@ -1958,6 +1958,7 @@ const bendScale = (st) => {
   }
   return st._maxBendScale;
 };
+const bendScale = (st) => exaggerateBending ? bendFactor(st) : 0.0;
 // Stress of the reddest color. It is below the peak, so that a single hot corner does not leave everything else blue.
 const colorTop = st => Math.max(st.p95 * 1.35, st.peak * 0.55, 0.01);
 function getStressGpu(st) {
@@ -3709,7 +3710,7 @@ function renderDrawer() {
         </div>
         <button class="action-btn" id="btn-find-weak">Find weak point</button>
         <div class="toggle-row">
-          <span>Exaggerate bending <span style="color:var(--c-muted);font-family:monospace">×6</span></span>
+          <span>Exaggerate bending <span style="color:var(--c-muted);font-family:monospace">×${Number(bendFactor(st).toFixed(1))}</span></span>
           <button class="switch ${exaggerateBending?'on':''}" id="sw-bend"></button>
         </div>
         <details class="details-fold">

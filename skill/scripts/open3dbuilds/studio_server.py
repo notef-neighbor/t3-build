@@ -24,8 +24,8 @@ from urllib.parse import quote, unquote
 from .live import Live, read_json, remove, running, write_private
 from .pcb_gen import _PACK_INPUTS
 from .pipeline import versions
-from .studio_tools import Tools, artifact
-from .t3_preview import render_html
+from .studio_tools import Tools, artifact, board_summary, circuit_summary
+from .t3_preview import _order_download, render_html
 
 MAX_BODY = 64 * 1024
 MAX_DISCARD = 200 * 2**20
@@ -128,12 +128,22 @@ class Physics:
         self.built_for = None
         self.closed = False
 
+    def _version_key(self):
+        version = self.version()
+        if version != UNBUILT:
+            return version
+        try:
+            mtime = (self.project / "design.py").stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        return version, mtime
+
     def get(self):
         """(engine, None) or (None, reason). Building one may take seconds; other requests wait for it."""
         with self.lock:
             if self.closed:
                 return None, "Studio is closing"
-            version = self.version()
+            version = self._version_key()
             if self.engine and self.built_for != version:
                 self._drop()
             if not self.engine:
@@ -147,7 +157,7 @@ class Physics:
     def refresh(self):
         """End the engine of an older version. Its streams end too, so open pages notice."""
         with self.lock:
-            if self.engine and self.built_for != self.version():
+            if self.engine and self.built_for != self._version_key():
                 self._drop()
 
     def close(self):
@@ -411,7 +421,22 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
                 return self.refuse(404, "No such generated file")
             mime = INLINE_TYPES.get(target.suffix.lower())
             if not mime:
-                return self.attach(target)
+                filename = None
+                if name.lstrip("/") == "pcb_mfg/jlcpcb_order_pack.zip":
+                    try:
+                        from . import pcb_gen
+
+                        info = _order_download(
+                            board_summary(pages.project),
+                            pcb_gen.status(pages.project),
+                            circuit_summary(pages.project),
+                            "en",
+                        )
+                        if info.get("circuitFailed"):
+                            filename = "INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip"
+                    except Exception:
+                        pass
+                return self.attach(target, filename)
             # An SVG opened on its own could otherwise run scripts with the rights of this page.
             policy = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"
             return self.reply(200, target.read_bytes(), mime, Content_Security_Policy=policy)

@@ -347,12 +347,6 @@ def build(d):
            "dial_knob", "encoder_shaft")  # fmt: skip
 
     d.supplies = [
-        "4 × M3 × 8 mm socket head cap screw, ISO 4762",
-        "1 × 2.4 inch IPS panel, 320 × 240 pixels, SPI, capacitive touch, outline about 60.3 × 42.7 mm, at most "
-        "3.2 mm thick, with a bonded 44.0 × 29.3 × 1.6 mm cover glass",
-        "1 × assembled circuit board, 80.4 × 54.4 × 1.6 mm, with 3 tactile switches 6 × 6 × 5 mm, an "
-        "EC11 encoder with 6 mm D-shaft, USB-C, buzzer and RGB light",
-        "1 × protected LiPo battery 403048, 3.7 V, about 600 mAh, with plug",
         "3 × soft self-adhesive foam dot, 4 mm wide, 1.5 mm thick",
         "Double-sided tape, 0.2 mm thick, for panel and battery",
     ]

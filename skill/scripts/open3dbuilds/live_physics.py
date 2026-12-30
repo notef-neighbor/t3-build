@@ -711,6 +711,11 @@ class LivePhysicsEngine:
             scale = _number(p.get("scale", 1), "scale")
             if direction not in (-1, 1) or not 0.1 <= scale <= 5:
                 raise ValueError("Expected dir ±1 and scale 0.1–5")
+            if self._paused:
+                self._paused = False
+                self._accumulator = 0.
+                if self._subscribers:
+                    self._last_time = time.monotonic()
             if mechanism:
                 # Refresh bias for the current pose, including a just-changed tilt.
                 physics.update_couplings(self.sim)
@@ -737,6 +742,11 @@ class LivePhysicsEngine:
                 else:
                     self._sweep = None
                 self._driving, self._rpm = p["value"], rpm
+                if p["value"] and self._paused:
+                    self._paused = False
+                    self._accumulator = 0.
+                    if self._subscribers:
+                        self._last_time = time.monotonic()
                 self._moved()
         elif cmd == "tilt":
             degrees = _number(p.get("degrees"), "degrees")
@@ -757,7 +767,7 @@ class LivePhysicsEngine:
                 self._gravity = 0.
                 physics._set_gravity(self.model, 0.)
             self._grab = self._rpm = self._sweep = None
-            self._driving = False
+            self._driving = self._paused = False
             self._moved()
             self._accumulator = 0.
             if self._subscribers:

@@ -1,0 +1,22 @@
+T3 Build
+Copyright 2026 T3 Build Contributors
+
+This product builds upon and integrates the following open-source software:
+
+- Open3DBuilds (https://github.com/limin112/Open3DBuilds)
+  Licensed under the Apache License, Version 2.0.
+
+- MuJoCo (https://github.com/google-deepmind/mujoco)
+  Licensed under the Apache License, Version 2.0.
+
+- ngspice (https://ngspice.sourceforge.io/)
+  Licensed under the Modified BSD (3-Clause) License (installed externally as a CLI dependency).
+
+- Sculta (https://github.com/wrong-nebula/sculta)
+  Installed externally as a standalone native binary / MCP server.
+
+- EasyEDA Pro API Skill (https://github.com/easyeda/easyeda-api-skill)
+  Installed externally as an optional companion skill.
+
+- gmsh (optional FEA mesher, GPL-2.0+) and scikit-fem (BSD-3-Clause)
+  Installed on demand inside an isolated virtual environment via `t3build setup --studies`.

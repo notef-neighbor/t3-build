@@ -1,0 +1,157 @@
+"""Wiring of cli.py, engine.py and mcp_server.py. Nothing here runs CAD or physics.
+
+Run with the engine Python:  python tests/test_integration.py
+"""
+
+import contextlib
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SCRIPTS))
+
+import cli  # noqa: E402
+import engine  # noqa: E402
+import mcp_server  # noqa: E402
+from open3dbuilds import easyeda, sculta_bridge  # noqa: E402
+
+NEW = {
+    "easyeda": {"status", "pull", "import", "enclosure", "export_outline"},
+    "sculta": {"status", "eval", "render", "draw", "convert"},
+}
+SAMPLE = {"string": "-x y", "number": -1e-05, "integer": 512, "boolean": True}
+
+
+def sample(tool, skip=()):
+    """Every argument of a tool, with values that a careless command line would mistake for options."""
+    given = {}
+    for key, spec in tool["inputSchema"]["properties"].items():
+        if key in skip:
+            continue
+        given[key] = spec["enum"][-1] if "enum" in spec else SAMPLE.get(spec["type"], [1.0, 2.0, 3.0])
+    if "project" in given:
+        given["project"] = "/nowhere/demo"
+    return given
+
+
+class Tools(unittest.TestCase):
+    def setUp(self):
+        self.tools = {t["name"]: t for t in mcp_server.TOOLS}
+
+    def argv(self, name, skip=()):
+        with mock.patch.object(mcp_server, "_run_cli") as run:
+            mcp_server._dispatch(name, sample(self.tools[name], skip))
+        return run.call_args.args[0]
+
+    def test_easyeda_tools_reach_their_functions(self):
+        targets = {
+            "status": "status",
+            "pull": "pull",
+            "import": "import_pcb",
+            "enclosure": "scaffold_enclosure",
+            "export_outline": "export_outline",
+        }
+        for key, target in targets.items():
+            argv = self.argv("open3dbuilds_easyeda_" + key)
+            with self.subTest(key), mock.patch.object(easyeda, target, return_value={"ok": True}) as called:
+                with mock.patch.object(easyeda, "_with_enclosure", side_effect=lambda project, result: result):
+                    self.assertEqual(engine.main(argv), {"ok": True})
+                values = list(called.call_args.kwargs.values())
+                if key == "pull":
+                    self.assertEqual(values, ["-x y", True, True])
+                if key == "import":
+                    self.assertEqual(called.call_args.args[1], Path("-x y"))
+                    self.assertEqual(values, ["-x y", -1e-05])
+                if key == "export_outline":
+                    self.assertEqual(values, ["-x y", Path("-x y"), True, True, "-x y"])
+
+    def test_sculta_tools_are_understood(self):
+        for key in NEW["sculta"]:
+            argv = self.argv("open3dbuilds_sculta_" + key, skip=("script",))
+            with self.subTest(key):
+                args = sculta_bridge._parse(argv[1:])
+                self.assertEqual(args.cmd, key)
+        self.assertEqual(sculta_bridge._parse(self.argv("open3dbuilds_sculta_eval", ("script",))[1:]).code, "-x y")
+
+    def test_physics_options(self):
+        args = engine.parse(self.argv("open3dbuilds_physics"))
+        self.assertEqual((args.mode, args.torque, args.rpm), ("mechanism", -1e-05, -1e-05))
+        self.assertTrue(args.flick and args.free_base)
+        args = cli.parse(self.argv("open3dbuilds_live_physics", skip=("stop",)))
+        self.assertEqual((args.mode, args.free_base), ("free", True))
+        self.assertIsNone(engine.parse(["physics", "x"]).duration)
+
+    def test_missing_argument_is_an_answer(self):
+        for name, tool in self.tools.items():
+            if tool["inputSchema"].get("required"):
+                with self.subTest(name), mock.patch.object(mcp_server, "_run_cli") as run:
+                    self.assertTrue(mcp_server._dispatch(name, {})["isError"])
+                    run.assert_not_called()
+
+    def test_protocol(self):
+        lines = [
+            {"id": 1, "method": "initialize", "params": {}},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/list"},
+            {"id": 3, "method": "tools/call", "params": {"name": "open3dbuilds_status", "arguments": {}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "open3dbuilds_sculta_status"}},
+            {"id": 5, "method": "ping"},
+        ]
+        done = subprocess.run(
+            [sys.executable, str(SCRIPTS / "mcp_server.py")],
+            input="".join(json.dumps({"jsonrpc": "2.0", **line}) + "\n" for line in lines),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        answers = [json.loads(line) for line in done.stdout.splitlines()]
+        self.assertEqual([a["id"] for a in answers], [1, 2, 3, 4, 5])
+        names = {t["name"] for t in answers[1]["result"]["tools"]}
+        self.assertEqual(len(names), len(mcp_server.TOOLS))
+        for group, keys in NEW.items():
+            self.assertLessEqual({f"open3dbuilds_{group}_{key}" for key in keys}, names)
+
+
+class CommandLine(unittest.TestCase):
+    def call(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.main(list(argv))
+        return code, out.getvalue()
+
+    def test_sculta_needs_no_engine(self):
+        with mock.patch.object(cli.environment, "wait", side_effect=AssertionError("asked for the engine")):
+            code, text = self.call("sculta", "status")
+            self.assertEqual((code, json.loads(text)["ok"]), (0, True))
+            code, text = self.call("sculta", "render", "/nowhere/demo")
+            self.assertEqual((code, json.loads(text)["ok"]), (1, False))
+
+    def test_easyeda_project_position(self):
+        done = subprocess.CompletedProcess([], 0, "{}", "")
+        with tempfile.TemporaryDirectory() as tmp:
+            for argv, project in (
+                (["status"], None),
+                (["status", tmp], Path(tmp).resolve()),
+                (["pull", tmp, "--enclosure"], Path(tmp).resolve()),
+                (["import", "--file", "x"], None),
+            ):
+                with self.subTest(argv), mock.patch.object(cli, "engine", return_value=done) as run:
+                    self.assertEqual(self.call("easyeda", *argv)[0], 0)
+                    self.assertEqual(run.call_args.args[:2], (["easyeda", *argv], project))
+
+    def test_help_lists_the_new_commands(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            cli.main(["--help"])
+        self.assertRegex(out.getvalue(), r"(?s)\n    easyeda .*\n    sculta ")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

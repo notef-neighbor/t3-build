@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.DS_Store
+.live/
+versions/
+exports/
+*.log
+*.bak-*
+.pytest_cache/
+skill/scripts/t3_pcb/target/

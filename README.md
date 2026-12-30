@@ -1,0 +1,169 @@
+# T3 Build
+
+**The T3 Code edition of Claude 3D Build — Open-Source Multi-Model Hardware Studio (`Claude` · `GPT / Codex` · `Gemini`).**
+
+*Built for [T3 Code](https://t3.codes) — and also works standalone in **Codex**, **Claude Code**, and **Gemini CLI**.*
+
+[English](README.md) · [日本語](README.ja.md)
+
+> **AI doesn't just write code anymore.**
+> From everyday desk stands, dustpans, and toys to working mechanical assemblies, autorouted PCBs, and real compiled C/Rust firmware running live on a 3D gadget — **Vibe Build** anything with the AI model you already use in [T3 Code](https://t3.codes).
+
+<p align="center">
+  <img src="docs/media/t3-build-preview.gif" alt="T3 Build — Vibe Build Live Preview" width="100%" />
+</p>
+
+- **Launch Demo Videos (720p, audio & large subtitles)**: [English (`t3-build-demo-en.mp4`)](https://raw.githubusercontent.com/notef-neighbor/t3-build/main/docs/media/t3-build-demo-en.mp4) · [Japanese (`t3-build-demo.mp4`)](https://raw.githubusercontent.com/notef-neighbor/t3-build/main/docs/media/t3-build-demo.mp4)
+
+### Showcase
+
+| Vibe Build (Everyday Items · Toys · Gadgets) | Deep Engineering (CAD · Pure-Rust PCB · Sculta · MuJoCo · ngspice · FEA · HIL) |
+| --- | --- |
+| ![Vibe Build Showcase](docs/media/t3-build-vibe-showcase-en.png) | ![Pro Engineering Showcase](docs/media/t3-build-pro-showcase-en.png) |
+
+| Live Compiled Rust Firmware HIL (`rustc` + `ngspice 47`) | 3D Tetrahedral FEA (`gmsh` + `scikit-fem`) |
+| --- | --- |
+| ![Live compiled Rust firmware running on 3D WebGL 2 Pocket Controller](docs/media/t3-build-rust-hil-3d.png) | ![Smooth outward-oriented 3D tetrahedral FEA stress heatmap](docs/media/t3-build-fea-3d.png) |
+
+---
+
+## Quick Start (3 Steps)
+
+1. **Install in 1 command (macOS Apple Silicon & Linux)**
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/notef-neighbor/t3-build/main/install.sh | bash
+   ```
+   **Windows (PowerShell — experimental):**
+   ```powershell
+   irm https://raw.githubusercontent.com/notef-neighbor/t3-build/main/install.ps1 | iex
+   ```
+   *(First-time setup installs an isolated Python 3.12 CAD/FEA/MuJoCo engine via `uv` — takes ~1–3 min and ~1.5 GB.)*
+
+2. **Verify your setup**
+   ```bash
+   t3build doctor
+   ```
+   - **Everyday 3D Vibe Builds**: Ready as soon as `coreReady: true` (CadQuery, FEA, MuJoCo 4.2).
+   - **Full Electronics & PCB Stack**: Ready when `ok: true` (+ `ngspice`, Pure-Rust `t3-pcb`, Sculta, `clang` / `rustc`).
+
+3. **Just talk to your AI in T3 Code — or standalone in Codex, Claude Code, or Gemini CLI**
+   > *"Design an adjustable desk phone & pen stand with parametric sliders and open it in T3 Build Studio."*
+   > *"Build a pocket gadget with a touchscreen, rotary dial, autorouted JLCPCB PCB, and live Rust firmware."*
+
+No 3D printer yet? Export `.3mf`, `.stl`, or `.step` in 1 click and upload directly to JLCPCB 3D Printing, PCBWay, or Shapeways.
+
+### Bundled Examples (`examples/`)
+
+- **Everyday Vibe Builds**:
+  - [`examples/desk-phone-stand-design.py`](examples/desk-phone-stand-design.py) — Adjustable phone & pen stand with mechanical backrest stop, hinge pin collar, and 3 parametric sliders
+  - [`examples/mini-desk-dustpan-design.py`](examples/mini-desk-dustpan-design.py) — Mini desk dustpan with 35-fin flexible TPU brush head & 5 mm handle socket
+- **Mechanisms & Full Electronics**:
+  - [`examples/boxer-engine/design.py`](examples/boxer-engine/design.py) — 21-part cutaway twin-piston geared boxer engine with PETG snap-fit conrods, wrist pins, and crankshaft FEA
+  - [`examples/smart-pocket-gadget-design.py`](examples/smart-pocket-gadget-design.py) — Touchscreen & rotary-dial pocket controller enclosure
+
+---
+
+## Why T3 Build?
+
+| Capability | T3 Build |
+| --- | --- |
+| **Multi-Model & Multi-CLI Freedom** | Works natively in **T3 Code** across **Claude**, **GPT / Codex**, and **Gemini** — and runs standalone in **Codex**, **Claude Code**, and **Gemini CLI** |
+| **Parametric B-Rep CAD (`Editor`)** | Exact CadQuery + OpenCASCADE solids, crisp CAD crease edges, exploded views, 2-point measure, **Pin-to-Edit** (`Change`), live **`Following Agent`** banner |
+| **Real 500 Hz Physics (`Try it`)** | Real **MuJoCo 4.2** coupled gears, slides, cams, cranks & 6-DOF drop/tilt/grab on a sunlit oak desk with an interactive 3D studio hand + Ø22.6 mm scale coin |
+| **Real 3D Tetrahedral FEA** | Quadratic tetrahedral stress analysis via **gmsh + scikit-fem** — outward-oriented von Mises heatmap, conservative peak Safety Factor + MPa color scale, `Find weak point`, `×6` exaggerated deflection |
+| **Code → PCB → JLCPCB (`PCB`)** | **1-prompt autorouted PCB** (`t3-pcb`, native Rust, zero Node.js) with power-rail short & LCSC consistency guards, exporting **JLCPCB Order Pack ZIP** (`gerbers.zip`, LCSC `bom_jlcpcb.csv`, Pick & Place `cpl_jlcpcb.csv`), **real KiCad `.kicad_pcb`/`.kicad_sch`**, live copper/schematic SVGs, plus live **EasyEDA Pro** bridge & `.epro` / `.kicad_pcb` / STEP import → auto-fitted enclosure |
+| **Electronic Circuit Co-Sim (`Circuit`)** | Real **ngspice 47** SPICE transient simulation (MOSFET PWM motor drivers, flyback kickback & overcurrent checks, power-conserving PCB power trees with replayable `.cir`) **directly driving the 3D MuJoCo 4.2 mechanism** |
+| **Live C & Rust Firmware HIL (`Firmware`)** | Real **`clang` (C / Arduino)** and zero-dependency **`rustc` (Rust `.rs`)** firmware compiled natively and projected live onto the **3D WebGL 2 touchscreen** with depressing physical 3D buttons, emissive RGB LED, and closed-loop **`ngspice 47` 3.3V brownout reboot** |
+| **Animated Print Bed & Assembly (`Build it`)** | Open-front 3D printer diorama with moving gantry & printhead (`0% → 100%`), step-by-step 3D assembly, geometry printability warnings (floating islands, center-of-mass stability, thin walls), 1-click **3MF, STEP, STL (ZIP), GLB, BOM, Build Guide** |
+| **Fast 3D DSL & Blueprints (`Sculta`)** | Pure-Rust **Sculta** script editor, 4-view studio PNG renders, dimensioned 2D mm SVG blueprints, and 20-format conversion (`USDZ`, `BLEND`, `OBJ`, `VOX`, …) |
+| **Desktop Studio + Inline Mobile (`390px`)** | Full-viewport Studio side-by-side in T3 Code Preview **and** zero-network inline WebGL cards in chat with 2-finger pinch-zoom, auto-framing sheets, and copy-to-chat Pin-to-Edit |
+
+---
+
+## What the Installer Sets Up
+
+`install.sh` (supports `--help`, `--dry-run`, and `--skip-native`) automatically sets up:
+1. **T3 Build Skill & CLI** (`t3build` / `open3dbuilds`) symlinked for Claude, Codex/GPT, and Gemini in T3 Code
+2. **Isolated Python 3.12 CAD + FEA + Physics Engine** (`uv`, CadQuery, Manifold3D, trimesh, gmsh, scikit-fem, **MuJoCo 4.2**)
+3. **Sculta** native binary + `sculta-mcp` (from official GitHub releases)
+4. **ngspice** SPICE circuit simulator (Homebrew on macOS; `apt-get install ngspice` on Linux)
+5. **Code-to-PCB Engine** (`t3-pcb`, compiled offline with the Rust standard library — zero external crates, zero Node.js)
+6. **EasyEDA Pro API skill** (for live ECAD bridge)
+
+> **Platform note:** Apple Silicon macOS (`arm64`) and Linux (`x86_64`/`arm64`) are supported out of the box; Windows (`x64`) is experimental (Sculta and ngspice are installed optionally via manual download / `winget`). For PCB generation, install Rust (`https://rustup.rs`) or point `T3_PCB_BIN` at a prebuilt `t3-pcb` binary, then run `t3build update pcb`.
+
+---
+
+## PCB Generation (`t3-pcb`)
+
+The native Rust router uses a 0.5 mm grid, two copper layers, 0.25 mm tracks, and 0.65/0.30 mm vias. Supply a JSON board spec with `name`, `widthMm`, `heightMm`, `components`, and `traces` (millimetres from board centre, positive Y up — see generated `pcb_mfg/board_spec.json` for a full example). Supported parts include 2.54 mm headers, resistors, capacitors, LEDs, diodes, SOT-23 MOSFETs, and unplated mounting holes.
+
+Use `t3build pcb generate` for ZIP packaging, preflight safety checks (power-rail shorts, LCSC part consistency, oriented pad clearance, CPL bounds), SPICE power simulation, and auto-fitted enclosure generation. Always inspect `packReady`, `preflightIssues`, part polarity, placement rotations, track current ratings, and fab rules before ordering.
+
+---
+
+## Connect to T3 Code (Optional MCP)
+
+The installed skill (`~/.agents/skills/open3dbuilds`) works automatically via CLI (`t3build`) in T3 Code, Claude Code, Codex, and Gemini CLI. If you also want native MCP tool calls, paste this once in any T3 Code thread (or add via T3 Code's MCP settings):
+
+> Add MCP server `open3dbuilds` running `python3 ~/.agents/skills/open3dbuilds/scripts/mcp_server.py` and `sculta` running `~/.local/bin/sculta-mcp`.
+
+---
+
+## Quick CLI Reference
+
+```bash
+# Health check & companion engine updater
+t3build doctor
+t3build update
+
+# Parametric CAD workflow
+t3build init ./my-gearbox --example gears
+t3build build ./my-gearbox
+t3build verify ./my-gearbox
+
+# Real MuJoCo 4.2 mechanism & drop physics
+t3build physics ./my-gearbox --mode mechanism --rpm 60
+t3build live-physics ./my-gearbox --no-browser
+
+# Real ngspice SPICE motor driver & PCB power-tree co-simulation
+t3build circuit simulate ./my-gearbox --preset n20_6v --supply-v 6.0 --pwm-duty 75
+t3build circuit from-pcb ./my-pcb-case --supply-v 5.0
+
+# 1-Prompt Code -> PCB (JLCPCB Gerbers/BOM/CPL + KiCad + ngspice + Auto-Enclosure)
+t3build pcb generate ./my-controller --template pwm_motor_controller
+t3build build ./my-controller
+
+# Other templates, custom JSON spec, and standalone Rust binary
+t3build pcb generate ./sensor --template sensor_breakout
+t3build pcb generate ./pocket --template smart_pocket_gadget
+t3build pcb generate ./custom --spec-file board_spec.json
+t3-pcb board_spec.json ./raw-manufacturing
+
+# EasyEDA Pro / KiCad PCB -> Enclosure & outline export
+t3build easyeda import ./my-pcb-case --file board.kicad_pcb --enclosure
+t3build easyeda export-outline ./my-pcb-case
+
+# Sculta 4-view studio PNG, 2D SVG blueprint & 20-format conversion
+t3build sculta render ./my-gearbox --size 1200 --view quad
+t3build sculta draw ./my-gearbox
+t3build sculta convert ./my-gearbox --to usdz,obj,blend
+
+# Launch Full-Viewport Studio or export zero-network inline HTML
+t3build studio ./my-gearbox
+t3build preview-html ./my-gearbox
+```
+
+---
+
+## Architecture & Credits
+
+T3 Build stands on the shoulders of outstanding open-source engineering tools:
+- **[Open3DBuilds](https://github.com/limin112/Open3DBuilds)** (Apache-2.0) — parametric CadQuery pipeline, interference checking, slicer plates & FEA foundation
+- **[MuJoCo 4.2](https://github.com/google-deepmind/mujoco)** (Apache-2.0) — 500 Hz rigid-body & articulated mechanism physics
+- **[ngspice](https://ngspice.sourceforge.io/)** (BSD-3-Clause) — industrial SPICE circuit simulator
+- **[Sculta](https://github.com/wrong-nebula/sculta)** — pure-Rust 3D polyhedral modeling, studio rendering, blueprints & 20-format conversion
+- **[EasyEDA Pro API Skill](https://github.com/easyeda/easyeda-api-skill)** — live EasyEDA Pro WebSocket bridge
+- **CadQuery / OpenCASCADE**, **Manifold3D**, **gmsh**, and **scikit-fem**
+
+Independent open-source community project (Apache-2.0) — not affiliated with Anthropic or T3 Tools. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full license details.

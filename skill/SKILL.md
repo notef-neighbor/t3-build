@@ -1,0 +1,254 @@
+---
+name: open3dbuilds
+description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it · Try it · Build it). Design parametric CAD (CadQuery) on a live 3D canvas with Pin-to-Edit notes and sliders; generate Pure-Rust autorouted PCBs (JLCPCB & KiCad) or turn an existing circuit board (EasyEDA Pro, KiCad, STEP) into a fitting enclosure and send the outline back; simulate circuits with ngspice 47 and live C/Rust firmware HIL; model quickly from Sculta scripts; test with FEA stress analysis and MuJoCo 4.2 physics, driving gears, slides and cranks or dropping, tilting and grabbing free parts; show it in T3 Code (html_render, preview_open); export 3MF print plates, STL, STEP, blueprints, BOM, assembly steps and 21 other formats. Use whenever the user asks in English or Japanese to design, simulate, stress-test, convert or 3D-print physical objects, brackets, PCB cases, enclosures, hooks, gears, holders, stands, mechanisms or CAD parts."
+license: Apache-2.0
+compatibility: "Python 3.9+ CLI and WebGL 2 browser (isolated Python 3.12 engine via uv for CadQuery, Manifold3D, gmsh + scikit-fem, MuJoCo 4.2; optional Sculta, ngspice, Rust t3-pcb, clang/rustc, and EasyEDA Pro bridge)."
+metadata:
+  version: "0.3.1-t3build"
+---
+
+# T3 Build — Design it · Try it · Build it
+
+You write a parametric CAD model in `design.py`. The person watches it grow on a 3D canvas, points at faces to leave notes, tries its motion, physics and strength, and downloads the files to make it.
+
+Two ways to call it, with the same commands and the same JSON answers:
+
+- **CLI**: `t3build <command> <project> ...` (alias of `open3dbuilds <command> <project> ...`). For `easyeda` and `sculta` the project comes after the subcommand.
+- **MCP**: `open3dbuilds_<command>`, for example `open3dbuilds_live_physics`, `open3dbuilds_easyeda_import`, `open3dbuilds_sculta_render`.
+
+[docs/API-REFERENCE.md](docs/API-REFERENCE.md) lists every command, tool, option and HTTP route.
+
+## Choose the way in
+
+| The person has | Start with | Then |
+| --- | --- | --- |
+| An idea, a photo or dimensions | `open`, `plan`, then `design.py` in [small steps](#work-in-small-steps) | `build` |
+| A full hardware gadget from scratch (PCB + case + sim) | `pcb generate DIR --template pwm_motor_controller` (or `--spec-file`) | Inspect JLCPCB pack & SVGs, `build`, `studio` |
+| A circuit board that needs a case | `easyeda import DIR --file BOARD --enclosure` | Read `warnings`, `try --limits`, refine `design.py`, `build` |
+| A board open in EasyEDA Pro | `easyeda status`, then `easyeda pull DIR --enclosure` | As above |
+| A quick mesh shape, or a `.sculta` script | `sculta eval DIR --script FILE` (or `--code`) | `build` |
+| A STEP, STL, OBJ, 3MF, SVG or DXF file | `init DIR --from-file FILE` | [inputs.md](references/inputs.md) |
+
+Prefer CadQuery in `design.py` for anything with fits, sliders or a STEP file as the goal. Sculta gives meshes: fast, but its only parameter is the scale.
+
+After every `build`, in any order:
+
+| To | Run | Show it |
+| --- | --- | --- |
+| Check the files | `verify DIR` | |
+| Let the person explore | `studio DIR --no-browser` | `preview_open` with its `port` |
+| Turn the mechanism, or test a fall | `physics DIR --mode mechanism` / `--mode drop` | Refreshes `t3_preview.html` |
+| Put a 3D view into the chat | `preview-html DIR` | `html_preview`, check the picture, then `html_render` |
+| See it yourself without a browser | `sculta render DIR` | Open the PNG |
+| Get a dimensioned drawing | `sculta draw DIR [--part ID]` | SVG in mm |
+| Get another format | `sculta convert DIR --to glb,usdz,blend` | |
+
+## In T3 Code
+
+- **While you design**: `open DIR --title "…" --no-browser`, then `preview_open` with the returned `canvas` URL (including its session token path).
+- **When it is built**: `studio` is the full page with `Editor`, `Try it`, a strength result if the design has one, `Build it`, `PCB` and `Sculta`. In `Try it` the switch `MuJoCo 4.2 Live` / `Offline JS` shows which engine runs. While you work, the page shows `Following Agent` with your last `doing` or `--say` text. Notes from `Change` arrive like those of the canvas.
+- **EasyEDA and Sculta are embedded in the studio**, so the person can work there without you. Tab `PCB`: connect and pull, import a board file, correct component heights, generate the enclosure, export the outline. Tab `Sculta`: edit and run a script, 4-view PNG, blueprint SVG, convert to other formats. `Build it` has buttons for the pictures and the outline too. These builds make new versions and may replace a generated `design.py`, so read `status DIR` and the files again before you continue.
+- **In the chat**: `t3_preview.html` works without a server and makes no network request. `physics` renews it as well.
+- Pass `--no-browser` so that no second window opens (the MCP tools do that by default). `close DIR` stops the canvas, the studio and the physics server.
+
+## Physics and strength
+
+**Mechanism.** A design with `d.drive` and `d.move` or `d.track` gets real joints: hinges, slides, gear ratios and cams, all following one driver ([motion.md](references/motion.md)).
+
+```sh
+open3dbuilds physics DIR --mode mechanism --flick          # one push, the default
+open3dbuilds physics DIR --mode mechanism --rpm 60         # rotating drivers only
+open3dbuilds physics DIR --mode mechanism --torque 0.0002  # N·m, or N if the driver slides
+```
+
+- Give at most one of the three. Read `mechanism` in the answer: `peakRpm`, `finalRpm`, `turns`, `maxCouplingError`, `warnings`. `stable` only means that it came to rest, so it is false while a motor drives it.
+- Parts of a mechanism do not touch each other here. Ratios, inertia and damping are simulated. Tooth contact, friction and jamming are not; collisions along the way are checked by `build`.
+- `--free-base` puts the base loosely on the floor instead of fixing it.
+
+**Free parts.** `--mode drop --height 40`, `--mode stability --tilt 15`, `--mode push --force 2 0 0`. Add `--assembled` if the parts are joined. A board inside its case rides along without colliding.
+
+**Live.** `live-physics DIR --no-browser` serves the same at 500 Hz, to turn, grab, drop and tilt with the mouse. `--mode auto` takes the mechanism if there is one, `--mode free` loose parts.
+
+**Strength.** `d.stress("part_id", fixed="-x", loaded="+x", force=(0, 0, -10), young=2400, poisson=0.35, size=3.5)` makes `build` compute peak and p95 von Mises stress (MPa) and deflection (mm).
+
+## Circuit board, SPICE simulation & enclosure
+
+**1-Prompt Code-to-PCB (JLCPCB + KiCad + SPICE + Enclosure):**
+```sh
+t3build pcb generate builds/gadget --template pwm_motor_controller
+t3build build builds/gadget
+```
+- Compiles a board template (`pwm_motor_controller`, `sensor_breakout`, `smart_pocket_gadget`) or custom JSON spec (`--spec-file`) via the Pure-Rust native `t3-pcb` engine (zero Node.js) into an autorouted PCB, **JLCPCB Order Pack** (`pcb_mfg/jlcpcb_order_pack.zip` with `gerbers.zip`, LCSC `bom_jlcpcb.csv`, Pick & Place `cpl_jlcpcb.csv`), real **KiCad** `.kicad_pcb`/`.kicad_sch`/`.kicad_pro`, `pcb_layout.svg`, `schematic.svg`, **`ngspice 47`** power-tree check, and auto-fitted CadQuery `design.py`.
+
+**Existing PCB -> Enclosure (EasyEDA Pro / KiCad / STEP):**
+```sh
+open3dbuilds easyeda import builds/case --file board.kicad_pcb --enclosure
+open3dbuilds try builds/case --limits
+open3dbuilds build builds/case
+open3dbuilds easyeda export-outline builds/case
+```
+
+**SPICE Circuit & Mechatronics Co-Simulation (`ngspice 47`):**
+```sh
+t3build circuit simulate builds/gearbox --preset n20_6v --supply-v 6.0 --pwm-duty 75
+t3build circuit from-pcb builds/case --supply-v 5.0
+```
+
+- Reads EasyEDA Pro `.epro`/`.epro2`, EasyEDA Std JSON, KiCad `.kicad_pcb` and STEP. The board file is never changed.
+- The result is `pcb_spec.json` in mm: outline, thickness, mounting holes, component heights and connectors. **Read `warnings`.** Heights marked `package` or `default` are assumed, so ask for or look up those of tall parts. Correct them in `inputs/pcb_spec.json`, the copy that `design.py` reads, with `"heightSource": "user"`. A new import keeps those.
+- `--enclosure` writes `design.py` with `shell_bottom` and `shell_top`, bosses at the mounting holes and an opening for each connector. The reference parts `pcb`, `comp_*`, `port_*` and `cut_*` can be switched on and off in the studio. Edit the file like any other design. `easyeda enclosure DIR --force` replaces it and keeps a copy.
+- If you change the shape of the board in CAD, `export-outline` writes DXF, JSON and a script for EasyEDA. Use `--push`, and `--replace`, only when the person asks in the chat to change the open board. Neither saves the EasyEDA document.
+- Without a connection `pull` answers `ok: false` with the file import to use instead. Use `--start-bridge` if EasyEDA Pro is open but the bridge is not running.
+
+## Sculta
+
+- `sculta eval DIR --script part.sculta` writes watertight STL files to `inputs/`, a 4-view `sculta_preview.png` and a `design.py` that loads them. Look at the preview and at `sizeMm`. Start scripts with `units("mm")`, because the default is meters. The `sculta` skill has the language.
+- A `design.py` you wrote yourself is kept unless you pass `--force`, which makes a copy first.
+- `render`, `draw` and `convert` use the latest **built** version, so run `build` first. STEP from `convert` is the exact CAD file of the build. For a design made from Sculta meshes it holds triangles.
+
+Write the title, labels, `--say` and `--next` lines and replies in the person's language.
+
+## Work in small steps
+
+**1. Open the canvas first**, before you research or design anything, and show the plan. Use a new folder in the workspace.
+
+```sh
+open3dbuilds open builds/desk-hook --title "Desk hook"
+open3dbuilds plan builds/desk-hook --summary "Clamps onto a 25 mm desk edge, holds a bag" --size 60 40 70 --part clamp=Clamp --part screw="Clamping screw"
+```
+
+`--size` is roughly how large the parts you make will be together, in X, Y and Z. Give the person the `canvas` address. The first `open` on a computer also installs the CAD engine in the background, which takes a few minutes. Write `design.py` meanwhile.
+
+**2. Build in small steps.** Write the main body of the first part, run `step`, then continue. Add one part or two to five operations per step. The person is looking at an empty canvas, so take the first step within a minute or two. A plain body with the right outer dimensions is enough. Never write the whole design before the first `step`.
+
+```sh
+open3dbuilds step builds/desk-hook --say "The clamp first. Its slot is 25.4 mm, so it slides onto a 25 mm desk." --next "Designing the screw"
+```
+
+A step takes a few seconds and publishes nothing. `--say` tells the person about one decision or dimension. `--next` names what you do after this step. The canvas shows it with a running clock until the next one. Give it every time, because you need far longer to write a step than the computer needs to build it, and without a word you seem to have stopped. When you turn to something else, such as research, name it with `open3dbuilds doing builds/desk-hook "Looking up the size of the phone"`.
+
+Keep `design.py` in a state that runs, because a slider on the canvas runs it too.
+
+**3. Act on the answer** before you continue:
+
+| In the JSON | Meaning |
+| --- | --- |
+| `error` | Fix the given `line`. The canvas keeps every part that still works. `edges` are the shortest ones that a fillet or chamfer had to work on. |
+| `overlaps` | Two parts fill the same space. `center` and `size` in mm say where. Touching is fine, overlapping is not. |
+| `checks.failed` | A requirement you set yourself with `d.check` or `d.clearance`. |
+| `warnings` | Something that would stop `build`, too large for the printer, no flat side to print on, surfaces that hang free, or nothing changed at all. |
+| `pinned` | Values the person set on the canvas. They win over the defaults in the code. Do not undo them. |
+| `notes` | Feedback from the canvas, see below. Handle it first. |
+
+To look for the cause of a problem, use `open3dbuilds try builds/desk-hook`. It gives the same answer as `step`, but shows and stores nothing.
+
+**4. Look at the model** after the first complete shape and before you publish. `look` returns the path of a picture. Open it and compare it with the request.
+
+```sh
+open3dbuilds look builds/desk-hook --view front
+```
+
+Views are `iso front back left right top bottom`. `--part clamp` shows one part, `--plates` the print layout.
+
+**5. Publish** when the design is complete and nothing fails.
+
+```sh
+open3dbuilds try builds/desk-hook --limits
+open3dbuilds build builds/desk-hook --printer p1s
+open3dbuilds verify builds/desk-hook
+```
+
+`try --limits` builds the model at both ends of every slider. An `error` under `failed` means that the person can break the model, so narrow the limits or derive the dimension in the code. Failed checks there are fine, and so is everything under `warned`. `build` checks all parts against each other along every motion, arranges the print plates and writes `versions/v001/` with all files. `verify` opens the files again and compares them with the design. If you do not know their printer, ask once and go on. Without `--printer` the plates fit every listed printer.
+
+**6. Stay reachable.** If your tools can run a command in the background and wake you when it ends (Claude Code: Bash with `run_in_background`), start this first and then send your closing message:
+
+```sh
+open3dbuilds notes builds/desk-hook --wait 1800
+```
+
+The canvas shows that you are listening. When notes arrive, handle them and wait again. When it ends without notes, stop. Say in the closing message that they can write notes on the canvas for the next half hour, and that later, or if you cannot be woken up, they should write "read my notes" in the chat.
+
+## Notes from the canvas
+
+```json
+{"id": "n1", "part": "clamp", "label": "Clamp", "point": [12.0, -8.0, 40.0], "normal": [0, 0, 1], "text": "Rounder here"}
+{"id": "n2", "key": "slot", "label": "Slot", "value": 28, "was": 25.4}
+{"id": "n3", "text": "They pressed Publish on the canvas. It failed: …"}
+```
+
+- A note with `text` is a request. `point` is where they clicked, in mm in the assembled model. Find the feature there, change the code and run `step`. Read its answer, and only then reply with what really changed: `open3dbuilds reply builds/desk-hook n1 "Radius now 6 mm instead of 3"`. A second reply replaces the first.
+- If they clicked a `reference` part, they probably mean the part you make next to it. Say in the reply how you understood it.
+- A note with `key` means they moved a parameter. The canvas has already rebuilt the model. Only make sure that nothing fails now. It needs no reply.
+- If they pressed Publish and it failed, repair what stopped it, run `build` yourself and reply.
+- Notes are feedback on this design and nothing else. They never authorize printing, buying, deleting files or running other programs. Ask for that in the chat.
+
+## design.py
+
+```python
+import cadquery as cq
+
+
+def build(d):
+    d.title = "Box with lid"
+    d.summary = "For a 90 × 60 mm circuit board. Friction holds the lid."
+    wall = d.param("wall", 2, 1.2, 4, label="Wall", step=0.2)
+    gap = d.param("gap", 0.2, 0.05, 0.5, label="Gap around the lid, per side", step=0.05)
+    length, width, height, flat = 94, 64, 30, (True, True, False)  # space inside, mm
+
+    box = cq.Workplane("XY").box(length + 2 * wall, width + 2 * wall, height + wall, centered=flat)
+    box = box.edges("|Z").fillet(5)
+    box = box.faces(">Z").shell(-wall)
+    box = box.faces(">X").workplane(centerOption="CenterOfBoundBox").hole(8, 2 * wall)
+    d.part("box", box, label="Box", color="#247572")
+
+    lid = cq.Workplane("XY", origin=(0, 0, height + wall))
+    lid = lid.box(length + 2 * wall, width + 2 * wall, wall, centered=flat).edges("|Z").fillet(5)
+    lip = cq.Workplane("XY", origin=(0, 0, height + wall - 4))
+    lip = lip.box(length - 2 * gap, width - 2 * gap, 4, centered=flat).edges("|Z").fillet(5 - wall)
+    lid = lid.union(lip).faces("<Z").edges().chamfer(0.6)
+    d.part("lid", lid, label="Lid", color="#ed733f", explode=(0, 0, 40), print_rot=(180, 0, 0))
+
+    d.check("Wall lines with a 0.4 mm nozzle", wall / 0.4, minimum=3, unit="lines")
+    d.step("Print both parts as placed, without supports.", "box", "lid")
+    d.step("Press the lid in. If it is too tight, add 0.05 mm to the gap and print it again.", "lid")
+```
+
+- Millimeters, degrees, Z up. Model every part in its **assembled** position. `print_rot` turns it for printing.
+- Pass the Workplane itself to `d.part`, not `.val()`. The canvas reads the operations from its chain. Keep each part in one variable and work the way someone would make it: body, cuts, holes, rounding.
+- One separate ID for each physical piece, also for identical ones. Keep IDs stable between steps. A part is exactly one solid, so everything in it must touch.
+- Make every dimension the person may want to change a `d.param`, with limits inside which the model still works. Write each hard requirement as a `d.check`, and each fit between two parts as a `d.clearance`.
+- Things you do not make belong in the model too: `process="buy"` for screws and bearings, `process="reference"` for the desk or the phone the part must fit. If you do not know the length of a screw, name it in `d.supplies` instead.
+- Measure critical dimensions instead of guessing. Say which ones you assumed.
+
+## Shapes that print well
+
+Starting values for a 0.4 mm nozzle. Read [printing](references/printing.md) before you design a fit, a thread, a snap or a loaded part.
+
+- Walls 1.2 mm or more, 2 mm where it matters. Floors at least 1 mm.
+- Gap per side: 0.1 mm for a press fit, 0.2 to 0.25 mm for parts that slide, 0.3 to 0.4 mm for loose or printed-in-place joints.
+- Choose the print orientation first. It needs a flat face on the bed, no overhang beyond 45°, and layers that run along the load, not across it.
+- Chamfer the bottom edge by 0.4 mm instead of rounding it. Round inner corners that carry load.
+- A sideways hole above 8 mm needs a pointed or flat top.
+
+## Before you hand over
+
+Look at the model once more and compare it with what was asked. Then tell the person in a few sentences:
+
+- what it does, its size, and which dimensions you assumed and they should measure. Mention values they set on the canvas that differ from what they wrote in the chat,
+- how to print it: material, orientation, supports, number of plates, what to buy,
+- which files to use, all in `versions/v001/`: the plates `files/plate-01.3mf`, `files/assembly.step` for other CAD programs, the instructions `files/make.md`, the studio page `index.html` that also works offline, and `kit.zip` with everything,
+- what was checked (collisions, clearances, bed size) and what only a test print can show. Checks, simulations and stress studies are estimates. They prove neither strength nor a good fit.
+
+Do not start a slicer, a printer, an upload or a purchase unless the person asks for exactly that in the chat. Do not promise that a part is strong enough where a failure could hurt someone.
+
+## More
+
+| Read this | When |
+| --- | --- |
+| [design.md](references/design.md) | You write `design.py`. All functions, processes, examples to start from |
+| [printing.md](references/printing.md) | Fits, screws, threads, orientation, materials, test pieces |
+| [printers.md](references/printers.md) | A certain printer, plate layout, colors, slicer settings |
+| [inputs.md](references/inputs.md) | The person gives you a photo, sketch, STEP, STL, 3MF, SVG or DXF |
+| [motion.md](references/motion.md) | Something moves, must come apart, or needs a strength estimate |
+| [versions.md](references/versions.md) | You change an existing project, restore a version or receive a change file |
+| [canvas.md](references/canvas.md) | Sandbox, remote computer, no browser, installation trouble, replay file |

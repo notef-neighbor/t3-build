@@ -1,0 +1,800 @@
+#!/usr/bin/env python3
+"""Zero-dependency stdio MCP server exposing T3 Build (Design it · Try it · Build it) to T3 Code."""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+CLI = Path(__file__).resolve().parent / "cli.py"
+SERVER_INFO = {"name": "open3dbuilds", "version": "1.1.0"}
+PROTOCOL_VERSION = "2024-11-05"
+
+TOOLS = [
+    {
+        "name": "open3dbuilds_open",
+        "description": (
+            "Open the live 3D CAD canvas server for a project folder. "
+            "Returns the local canvas URL (including its session token) and port — pass the returned `canvas` URL "
+            "to T3 Code's preview_open to show the live 3D canvas side-by-side inside T3 Code."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Absolute or workspace-relative project folder."},
+                "title": {"type": "string", "description": "Design title in the user's language."},
+                "lang": {"type": "string", "enum": ["ja", "en", "zh"]},
+                "port": {"type": "integer", "description": "Optional fixed port (default: auto)."},
+                "no_browser": {"type": "boolean", "description": "Do not launch external browser (default true for T3 Code)."},
+                "fresh": {"type": "boolean"},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_plan",
+        "description": "Display the design plan, bounding envelope (mm), and planned parts on the live canvas.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "title": {"type": "string"},
+                "summary": {"type": "string"},
+                "size": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "description": "Rough [X, Y, Z] size in mm.",
+                },
+                "parts": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of 'id=Label' entries.",
+                },
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_step",
+        "description": "Run design.py, animate changed CAD operations on the live canvas, and return checks/overlaps/notes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "say": {"type": "string", "description": "Short explanation of this step."},
+                "next": {"type": "string", "description": "What you will work on next."},
+                "set": {"type": "array", "items": {"type": "string"}, "description": "Optional KEY=NUMBER overrides."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_try",
+        "description": "Dry-run design.py (optionally testing slider --limits) without modifying the canvas.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "limits": {"type": "boolean"},
+                "set": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_build",
+        "description": (
+            "Publish a complete version (versions/vNNN/): runs motion & FEA stress checks (d.stress), "
+            "arranges print plates, and exports 3MF, STL, STEP, BOM, make.md, and offline Studio index.html."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "printer": {"type": "string", "description": "Optional printer ID (e.g. 'p1s', 'a1_mini', 'mk4s')."},
+                "set": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_verify",
+        "description": "Reopen exported STEP/STL/3MF files and verify integrity against the design.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "version": {"type": "string", "description": "Optional version ID (e.g. 'v001')."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_physics",
+        "description": (
+            "Run a real MuJoCo simulation ('Try it'): drop test, tilt/load stability test, push/tug test, or "
+            "mode='mechanism', which drives the joints made from d.motion/d.driver (gears, slides, racks) by one of "
+            "flick, torque or rpm. Returns the verdict and metrics, writes try_physics.json and refreshes "
+            "t3_preview.html."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "mode": {"type": "string", "enum": ["drop", "stability", "push", "mechanism"], "default": "drop"},
+                "height": {"type": "number", "description": "Drop height in mm (for mode='drop', default 40)."},
+                "tilt": {"type": "number", "description": "Surface tilt angle in degrees (for mode='stability')."},
+                "force": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "description": "External force [Fx, Fy, Fz] in Newtons.",
+                },
+                "part": {"type": "string", "description": "Optional target part ID for external force."},
+                "duration": {"type": "number", "description": "Seconds (default 1.5, or 3 for mechanism)."},
+                "friction": {"type": "number", "description": "Sliding friction coefficient (default 0.6)."},
+                "assembled": {"type": "boolean", "description": "Treat dynamic parts as one rigidly joined assembly."},
+                "torque": {
+                    "type": "number",
+                    "description": "mechanism: constant torque on the driver in N·m (N if the driver slides).",
+                },
+                "rpm": {"type": "number", "description": "mechanism: hold a rotating driver at this speed."},
+                "flick": {
+                    "type": "boolean",
+                    "description": "mechanism: one push on the driver. Default if neither torque nor rpm is given.",
+                },
+                "free_base": {"type": "boolean", "description": "mechanism: let the base move instead of fixing it."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_live_physics",
+        "description": (
+            "Start or stop a real-time interactive MuJoCo 4.2.0 physics server on a local HTTP port. "
+            "Users turn the mechanism or grab, lift, tug, drop and tilt CAD parts with the mouse in real time "
+            "(pass the returned port to T3 Code's preview_open)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "port": {"type": "integer"},
+                "assembled": {"type": "boolean"},
+                "mode": {
+                    "type": "string",
+                    "enum": ["auto", "mechanism", "free"],
+                    "default": "auto",
+                    "description": "auto = mechanism if the design has one, otherwise free parts.",
+                },
+                "free_base": {"type": "boolean", "description": "Let the base of the mechanism move too."},
+                "no_browser": {"type": "boolean", "description": "Default true for T3 Code."},
+                "stop": {"type": "boolean", "description": "Set true to stop the running live physics server."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_studio",
+        "description": (
+            "Start or stop the full-viewport T3 Build 3D Studio server (Editor / Try it / "
+            "Stress FEA / Build it / PCB / Circuit / Firmware / Sculta tabs, Pin-to-Edit comments, and 1-click 3MF/STEP downloads). "
+            "Pass the returned port to T3 Code's preview_open to view it side-by-side with the chat."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "port": {"type": "integer"},
+                "no_browser": {"type": "boolean", "description": "Default true for T3 Code."},
+                "stop": {"type": "boolean"},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_preview_html",
+        "description": (
+            "Generate a compact, self-contained interactive 3D WebGL 2 HTML file (Design + Stress FEA + MuJoCo Physics) "
+            "ready to display inline in T3 Code via html_preview and html_render."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "output": {"type": "string", "description": "Optional output HTML file path."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_look",
+        "description": "Capture a screenshot from the open live canvas for visual inspection.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "view": {"type": "string", "enum": ["iso", "front", "back", "left", "right", "top", "bottom"]},
+                "part": {"type": "string"},
+                "plates": {"type": "boolean"},
+                "all": {"type": "boolean", "description": "Capture all standard angles and plates."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_notes",
+        "description": "Read unread Pin-to-Edit notes and slider changes left by the user on the 3D canvas.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "all": {"type": "boolean"},
+                "wait": {"type": "number", "description": "Optional seconds to wait for a new note."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_reply",
+        "description": "Mark a canvas Pin-to-Edit note as done and post a reply.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "note": {"type": "string"},
+                "text": {"type": "string"},
+            },
+            "required": ["project", "note", "text"],
+        },
+    },
+    {
+        "name": "open3dbuilds_status",
+        "description": "Check live canvas URL, engine status, last run result, and unread notes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project": {"type": "string"}},
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_close",
+        "description": "Stop the live canvas server for a project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project": {"type": "string"}},
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_easyeda_status",
+        "description": "Is EasyEDA Pro connected, and which windows are open? Never starts anything.",
+        "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}}},
+    },
+    {
+        "name": "open3dbuilds_easyeda_pull",
+        "description": (
+            "Read the board open in EasyEDA Pro into pcb_spec.json: outline, mounting holes, component heights and "
+            "connectors. Without a connection it answers ok:false with the file import to use instead."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "window": {"type": "string", "description": "Window ID, needed when several are open."},
+                "start_bridge": {"type": "boolean", "description": "Start the local bridge if it is not running."},
+                "enclosure": {"type": "boolean", "description": "Also write design.py with a two-part enclosure."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_easyeda_import",
+        "description": (
+            "Read a saved board into pcb_spec.json: EasyEDA Pro .epro/.epro2, EasyEDA Std JSON, KiCad .kicad_pcb "
+            "or STEP. Read the warnings, since unknown component heights are assumed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "file": {"type": "string", "description": "Board file. It is only read."},
+                "board": {"type": "string", "description": "Board name if the file holds several."},
+                "thickness": {"type": "number", "description": "Board thickness in mm if the file has none."},
+                "enclosure": {"type": "boolean", "description": "Also write design.py with a two-part enclosure."},
+            },
+            "required": ["project", "file"],
+        },
+    },
+    {
+        "name": "open3dbuilds_easyeda_enclosure",
+        "description": "Write design.py from pcb_spec.json: shell_bottom, shell_top, bosses and connector openings.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "lid": {"type": "string", "enum": ["auto", "screw", "snap"], "default": "auto"},
+                "force": {"type": "boolean", "description": "Replace an existing design.py and keep a backup."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_easyeda_export_outline",
+        "description": (
+            "Write the board outline and holes as DXF, JSON and an EasyEDA script. Set push or replace only when the "
+            "person asked in the chat to change the open board. Never saves the EasyEDA document."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "part": {"type": "string", "description": "Part that has the board shape (default pcb)."},
+                "out": {"type": "string", "description": "Output folder (default <project>/easyeda)."},
+                "push": {"type": "boolean", "description": "Draw the outline into the open board."},
+                "replace": {"type": "boolean", "description": "With push: remove the outline that is there."},
+                "window": {"type": "string"},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_sculta_status",
+        "description": "Is the Sculta modelling engine installed, and which version?",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "open3dbuilds_sculta_eval",
+        "description": (
+            "Evaluate a Sculta script (give script or code) into the project: watertight meshes in inputs/, a "
+            "4-view sculta_preview.png and a design.py that loads them, ready for open3dbuilds_build. "
+            'Start scripts with units("mm").'
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "script": {"type": "string", "description": "Path of a .sculta file."},
+                "code": {"type": "string", "description": "Sculta source text."},
+                "title": {"type": "string"},
+                "scale": {"type": "number", "description": "Uniform scale (default 1)."},
+                "force": {"type": "boolean", "description": "Replace a design.py made by hand and keep a backup."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_sculta_render",
+        "description": "Render the latest built version to a PNG without a browser or an open canvas.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "out": {"type": "string", "description": "PNG path (default <project>/sculta_quad.png)."},
+                "size": {"type": "integer", "minimum": 64, "maximum": 4096, "default": 1024},
+                "view": {
+                    "type": "string",
+                    "enum": ["quad", "front", "back", "right", "left", "top", "iso"],
+                    "default": "quad",
+                },
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_sculta_draw",
+        "description": "Draw a dimensioned 2D SVG blueprint of the latest built version, in mm.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "out": {"type": "string", "description": "SVG path (default <project>/sculta_blueprint.svg)."},
+                "part": {"type": "string", "description": "Draw only this part."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_sculta_convert",
+        "description": (
+            "Export the latest built version to glb gltf obj stl 3mf ply off usda usdz dae amf x3d wrl vox dxf step "
+            "stp svg png blend fbx. STEP is the exact CAD file of the build."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "to": {"type": "string", "description": "Format, or several separated by commas."},
+                "part": {"type": "string", "description": "Export only this part."},
+                "out": {"type": "string", "description": "Output folder (default <project>/exports)."},
+            },
+            "required": ["project", "to"],
+        },
+    },
+    {
+        "name": "open3dbuilds_circuit_status",
+        "description": "Check ngspice SPICE simulator availability, motor presets, and last circuit simulation result.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project": {"type": "string"}},
+        },
+    },
+    {
+        "name": "open3dbuilds_circuit_simulate",
+        "description": (
+            "Run a real ngspice SPICE transient simulation of a PWM MOSFET DC motor driver circuit "
+            "(supply voltage, PWM duty, real motor preset, mechanical load torque, flyback diode). "
+            "Returns voltage/current waveforms, safety checks, and coupled steady-state RPM & torque for MuJoCo 4.2."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "preset": {"type": "string", "enum": ["n20_6v", "dc130_5v", "ga370_12v"], "default": "n20_6v"},
+                "supply_v": {"type": "number"},
+                "pwm_duty": {"type": "number", "description": "PWM duty cycle 0-100%."},
+                "pwm_freq": {"type": "number", "description": "PWM frequency in Hz."},
+                "load_torque": {"type": "number", "description": "Mechanical load torque in mN·m."},
+                "current_limit": {"type": "number", "description": "Supply current limit in mA."},
+                "duration_ms": {"type": "number", "description": "Simulation duration in milliseconds."},
+                "no_diode": {"type": "boolean", "description": "Omit flyback Schottky diode to test inductive kickback."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_circuit_from_pcb",
+        "description": (
+            "Auto-synthesize and simulate a real ngspice SPICE power-tree netlist from the project's "
+            "imported EasyEDA/KiCad board (pcb_spec.json): verifies 5V USB bus, 3.3V LDO rail, inrush, and thermal loss."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "supply_v": {"type": "number", "default": 5.0},
+                "load_duty": {"type": "number", "default": 65.0},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_pcb_status",
+        "description": "Check Pure-Rust Code-to-PCB generator (t3-pcb) availability, board templates, and generated JLCPCB/KiCad files.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project": {"type": "string"}},
+        },
+    },
+    {
+        "name": "open3dbuilds_pcb_generate",
+        "description": (
+            "1-prompt Pure-Rust Code-to-PCB manufacturing pipeline (t3-pcb, zero Node.js): compiles a template or JSON "
+            "board spec into autorouted JLCPCB Gerbers (gerbers.zip), BOM CSV (with LCSC parts), Pick-and-Place CPL CSV, "
+            "jlcpcb_order_pack.zip, real KiCad .kicad_pcb/.kicad_sch/.kicad_pro, PCB & schematic SVGs, ngspice power "
+            "simulation, and auto-fitted CadQuery enclosure design.py."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "template": {"type": "string", "enum": ["pwm_motor_controller", "sensor_breakout", "smart_pocket_gadget"], "default": "pwm_motor_controller"},
+                "spec_file": {"type": "string", "description": "Optional path to a custom board_spec.json."},
+                "no_enclosure": {"type": "boolean"},
+                "no_simulate": {"type": "boolean"},
+                "force": {"type": "boolean", "description": "Overwrite existing design.py with auto-generated enclosure."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_firmware_status",
+        "description": "Check C/Arduino (clang/gcc) and Rust (rustc) firmware HIL compiler availability and current flashed firmware status.",
+        "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}}},
+    },
+    {
+        "name": "open3dbuilds_firmware_flash",
+        "description": "Compile real C/Arduino (clang) or zero-dependency Rust (rustc) firmware and flash it onto the virtual 3D gadget MCU (touchscreen + buttons + LEDs + PWM).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "file": {"type": "string", "description": "Optional path to a .c, .ino, or .rs firmware file."},
+                "lang": {"type": "string", "enum": ["auto", "c", "rust"], "default": "auto", "description": "Firmware language (auto, c, or rust)."},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "open3dbuilds_firmware_step",
+        "description": "Step the flashed 3D gadget firmware with optional button press, touchscreen (x,y) tap, encoder delta, reset, or brownout voltage and return live screen + GPIO state.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "btn": {
+                    "oneOf": [
+                        {"type": "string", "enum": ["btn_a", "btn_b", "btn_action"]},
+                        {"type": "array", "items": {"type": "string", "enum": ["btn_a", "btn_b", "btn_action"]}},
+                    ],
+                    "description": "Optional button ID or list of button IDs to press (btn_a, btn_b, btn_action).",
+                },
+                "touch": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "[x, y] pixel coordinates on 240x160 touchscreen."},
+                "encoder": {"type": "integer", "description": "Optional rotary encoder delta ticks."},
+                "ticks": {"type": "integer", "description": "Number of loop ticks to advance."},
+                "dt_ms": {"type": "integer", "description": "Elapsed milliseconds per step."},
+                "reset": {"type": "boolean", "description": "Trigger MCU reset."},
+                "v3v3": {"type": "number", "description": "Simulated 3.3V rail voltage."},
+                "total_ma": {"type": "number", "description": "Simulated total current in mA."},
+                "brownout": {"type": "boolean", "description": "Trigger 3.3V brownout reboot."},
+            },
+            "required": ["project"],
+        },
+    },
+]
+REQUIRED = {t["name"]: t["inputSchema"].get("required", []) for t in TOOLS}
+
+
+def _run_cli(argv):
+    proc = subprocess.run(
+        [sys.executable, str(CLI), *argv],
+        stdin=subprocess.DEVNULL,  # stdin of this process carries the MCP messages
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    out = proc.stdout.strip()
+    err = proc.stderr.strip()
+    if proc.returncode != 0 and not out:
+        return {"isError": True, "content": [{"type": "text", "text": err or f"Exit code {proc.returncode}"}]}
+    text = out if out else err or "{}"
+    return {"isError": proc.returncode != 0, "content": [{"type": "text", "text": text}]}
+
+
+def _options(args, values=(), flags=()):
+    """--key=value for each argument that is given. The = keeps values that begin with a minus sign intact."""
+    given = [f"--{key.replace('_', '-')}={args[key]}" for key in values if args.get(key) is not None]
+    return given + [f"--{key.replace('_', '-')}" for key in flags if args.get(key)]
+
+
+def _dispatch(name, args):
+    if args is not None and not isinstance(args, dict):
+        return {"isError": True, "content": [{"type": "text", "text": "Invalid arguments: expected a JSON object"}]}
+    a = args or {}
+    missing = [key for key in REQUIRED.get(name, []) if not a.get(key)]
+    if missing:
+        text = f"Missing argument: {', '.join(missing)}"
+        return {"isError": True, "content": [{"type": "text", "text": text}]}
+    proj = a.get("project")
+    if name == "open3dbuilds_open":
+        cmd = ["open", proj]
+        if a.get("title"):
+            cmd += ["--title", a["title"]]
+        if a.get("lang"):
+            cmd += ["--lang", a["lang"]]
+        if a.get("port"):
+            cmd += ["--port", str(a["port"])]
+        if a.get("no_browser", True):
+            cmd.append("--no-browser")
+        if a.get("fresh"):
+            cmd.append("--fresh")
+        return _run_cli(cmd)
+    if name == "open3dbuilds_plan":
+        cmd = ["plan", proj]
+        if a.get("title"):
+            cmd += ["--title", a["title"]]
+        if a.get("summary"):
+            cmd += ["--summary", a["summary"]]
+        if a.get("size"):
+            cmd += ["--size", *[str(x) for x in a["size"]]]
+        for p in a.get("parts") or []:
+            cmd += ["--part", p]
+        return _run_cli(cmd)
+    if name == "open3dbuilds_step":
+        cmd = ["step", proj]
+        if a.get("say"):
+            cmd += ["--say", a["say"]]
+        if a.get("next"):
+            cmd += ["--next", a["next"]]
+        for s in a.get("set") or []:
+            cmd += ["--set", s]
+        return _run_cli(cmd)
+    if name == "open3dbuilds_try":
+        cmd = ["try", proj]
+        if a.get("limits"):
+            cmd.append("--limits")
+        for s in a.get("set") or []:
+            cmd += ["--set", s]
+        return _run_cli(cmd)
+    if name == "open3dbuilds_build":
+        cmd = ["build", proj]
+        if a.get("printer"):
+            cmd += ["--printer", a["printer"]]
+        for s in a.get("set") or []:
+            cmd += ["--set", s]
+        return _run_cli(cmd)
+    if name == "open3dbuilds_verify":
+        return _run_cli(["verify", proj, *_options(a, ("version",))])
+    if name == "open3dbuilds_physics":
+        values = ("mode", "height", "tilt", "part", "duration", "friction", "torque", "rpm")
+        cmd = ["physics", proj, *_options(a, values, ("assembled", "flick", "free_base"))]
+        if a.get("force") is not None:
+            force = a["force"]
+            if not isinstance(force, list) or len(force) != 3:
+                return {"isError": True, "content": [{"type": "text", "text": "Invalid force: expected [Fx, Fy, Fz]"}]}
+            try:
+                nums = [float(x) for x in force]
+            except (TypeError, ValueError):
+                return {"isError": True, "content": [{"type": "text", "text": "Invalid force: elements must be numbers"}]}
+            cmd += ["--force", *[f"{x:.9f}" for x in nums]]  # argparse takes -1e-05 for an option
+        return _run_cli(cmd)
+    if name == "open3dbuilds_live_physics":
+        cmd = ["live-physics", proj]
+        if a.get("stop"):
+            cmd.append("--stop")
+        else:
+            if a.get("port"):
+                cmd += ["--port", str(a["port"])]
+            if a.get("assembled"):
+                cmd.append("--assembled")
+            cmd += _options(a, ("mode",), ("free_base",))
+            if a.get("no_browser", True):
+                cmd.append("--no-browser")
+        return _run_cli(cmd)
+    if name == "open3dbuilds_studio":
+        cmd = ["studio", proj]
+        if a.get("stop"):
+            cmd.append("--stop")
+        else:
+            if a.get("port"):
+                cmd += ["--port", str(a["port"])]
+            if a.get("no_browser", True):
+                cmd.append("--no-browser")
+        return _run_cli(cmd)
+    if name == "open3dbuilds_preview_html":
+        cmd = ["preview-html", proj]
+        if a.get("output"):
+            cmd += ["-o", a["output"]]
+        return _run_cli(cmd)
+    if name == "open3dbuilds_look":
+        cmd = ["look", proj]
+        if a.get("view"):
+            cmd += ["--view", a["view"]]
+        if a.get("part"):
+            cmd += ["--part", a["part"]]
+        if a.get("plates"):
+            cmd.append("--plates")
+        if a.get("all"):
+            cmd.append("--all")
+        return _run_cli(cmd)
+    if name == "open3dbuilds_notes":
+        cmd = ["notes", proj]
+        if a.get("all"):
+            cmd.append("--all")
+        if a.get("wait") is not None:
+            cmd += ["--wait", str(a["wait"])]
+        return _run_cli(cmd)
+    if name == "open3dbuilds_reply":
+        return _run_cli(["reply", proj, a["note"], a["text"]])
+    if name == "open3dbuilds_status":
+        return _run_cli(["status", proj])
+    if name == "open3dbuilds_close":
+        return _run_cli(["close", proj])
+    if name == "open3dbuilds_easyeda_status":
+        return _run_cli(["easyeda", "status", *([proj] if proj else [])])
+    if name == "open3dbuilds_easyeda_pull":
+        return _run_cli(["easyeda", "pull", proj, *_options(a, ("window",), ("start_bridge", "enclosure"))])
+    if name == "open3dbuilds_easyeda_import":
+        return _run_cli(["easyeda", "import", proj, *_options(a, ("file", "board", "thickness"), ("enclosure",))])
+    if name == "open3dbuilds_easyeda_enclosure":
+        return _run_cli(["easyeda", "enclosure", proj, *_options(a, ("lid",), ("force",))])
+    if name == "open3dbuilds_easyeda_export_outline":
+        options = _options(a, ("part", "out", "window"), ("push", "replace"))
+        return _run_cli(["easyeda", "export-outline", proj, *options])
+    if name == "open3dbuilds_sculta_status":
+        return _run_cli(["sculta", "status"])
+    if name == "open3dbuilds_sculta_eval":
+        return _run_cli(["sculta", "eval", proj, *_options(a, ("script", "code", "title", "scale"), ("force",))])
+    if name == "open3dbuilds_sculta_render":
+        return _run_cli(["sculta", "render", proj, *_options(a, ("out", "size", "view"))])
+    if name == "open3dbuilds_sculta_draw":
+        return _run_cli(["sculta", "draw", proj, *_options(a, ("out", "part"))])
+    if name == "open3dbuilds_sculta_convert":
+        return _run_cli(["sculta", "convert", proj, *_options(a, ("to", "part", "out"))])
+    if name == "open3dbuilds_circuit_status":
+        return _run_cli(["circuit", "status", *([proj] if proj else [])])
+    if name == "open3dbuilds_circuit_simulate":
+        opts = _options(a, ("preset", "supply_v", "pwm_duty", "pwm_freq", "load_torque", "current_limit", "duration_ms"), ("no_diode",))
+        return _run_cli(["circuit", "simulate", proj, *opts])
+    if name == "open3dbuilds_circuit_from_pcb":
+        return _run_cli(["circuit", "from-pcb", proj, *_options(a, ("supply_v", "load_duty"))])
+    if name == "open3dbuilds_pcb_status":
+        return _run_cli(["pcb", "status", *([proj] if proj else [])])
+    if name == "open3dbuilds_pcb_generate":
+        opts = _options(a, ("template", "spec_file"), ("no_enclosure", "no_simulate", "force"))
+        return _run_cli(["pcb", "generate", proj, *opts])
+    if name == "open3dbuilds_firmware_status":
+        return _run_cli(["firmware", "status", *([proj] if proj else [])])
+    if name == "open3dbuilds_firmware_flash":
+        return _run_cli(["firmware", "flash", proj, *_options(a, ("file", "lang"))])
+    if name == "open3dbuilds_firmware_step":
+        cmd = ["firmware", "step", proj, *_options(a, ("encoder", "ticks", "dt_ms", "v3v3", "total_ma"), ("reset", "brownout"))]
+        btns = a.get("btn")
+        if isinstance(btns, str):
+            cmd += ["--btn", btns]
+        elif isinstance(btns, list):
+            for b in btns:
+                cmd += ["--btn", str(b)]
+        if a.get("touch") is not None:
+            touch = a["touch"]
+            if not isinstance(touch, list) or len(touch) != 2:
+                return {"isError": True, "content": [{"type": "text", "text": "Invalid touch: expected [x, y]"}]}
+            try:
+                tx, ty = float(touch[0]), float(touch[1])
+            except (TypeError, ValueError):
+                return {"isError": True, "content": [{"type": "text", "text": "Invalid touch: coordinates must be numbers"}]}
+            cmd += ["--touch", str(tx), str(ty)]
+        return _run_cli(cmd)
+    return {"isError": True, "content": [{"type": "text", "text": f"Unknown tool: {name}"}]}
+
+
+def _write(msg):
+    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            req = json.loads(raw)
+        except ValueError:
+            continue
+        req_id = req.get("id")
+        method = req.get("method")
+        params = req.get("params") or {}
+        if method == "initialize":
+            _write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": SERVER_INFO,
+                    },
+                }
+            )
+        elif method == "notifications/initialized":
+            continue
+        elif method == "ping":
+            _write({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        elif method == "tools/list":
+            _write({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+        elif method == "tools/call":
+            if not isinstance(params, dict):
+                res = {"isError": True, "content": [{"type": "text", "text": "Invalid params: expected a JSON object"}]}
+            else:
+                try:
+                    res = _dispatch(params.get("name"), params.get("arguments"))
+                except Exception as exc:
+                    res = {"isError": True, "content": [{"type": "text", "text": f"Tool dispatch error: {exc}"}]}
+            _write({"jsonrpc": "2.0", "id": req_id, "result": res})
+        elif req_id is not None:
+            _write(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+            )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1403 @@
+"""Studio: HTTP routes, live status, physics proxy and the page itself.
+
+Run with the engine Python:  python tests/test_studio.py
+
+`PageTest` drives a headless Chromium through Node's Playwright and is skipped without them.
+`RealEngineTest` needs MuJoCo and `LivePhysicsEngine`, `ScultaTest` the `sculta` program. The boards come from
+`test_easyeda`. No test reaches a real EasyEDA bridge. Everything is written to temporary folders.
+"""
+
+import base64
+import http.client
+import json
+import math
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import trimesh
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(SCRIPTS), str(SCRIPTS / "tests")]
+
+import test_easyeda as boards  # noqa: E402
+
+from open3dbuilds import easyeda, sculta_bridge, studio_server, studio_tools  # noqa: E402
+from open3dbuilds.live import Live  # noqa: E402
+from open3dbuilds.t3_preview import export_preview, render_html  # noqa: E402
+
+GEARS = SCRIPTS.parent / "assets" / "examples" / "gears.py"
+
+
+def box(size, at):
+    mesh = trimesh.creation.box(size)
+    mesh.apply_translation(at)
+    return mesh
+
+
+def part(key, process="print", **more):
+    return {"id": key, "label": key.title(), "process": process, "material": "PLA", "color": "#247572",
+            "explode": [0, 0, 30], **more}  # fmt: skip
+
+
+PARTS = {
+    "case": (box((60, 40, 4), (0, 0, 2)), part("case", bed=1)),
+    "crank": (
+        box((20, 6, 5), (15, 0, 6.5)),
+        part("crank", bed=2, motion={"slide": [0, 0, 0], "axis": [0, 0, 1], "pivot": [15, 0, 0], "degrees": 720}),
+    ),
+    "wheel": (
+        box((26, 8, 5), (-15, 0, 6.5)),
+        part("wheel", bed=1, motion={"slide": [0, 0, 0], "axis": [0, 0, 1], "pivot": [-15, 0, 0], "degrees": -360}),
+    ),
+    "pcb": (box((30, 20, 1.6), (0, 0, 14)), part("pcb", "reference")),
+    "comp_U1": (box((6, 6, 2), (0, 0, 16)), part("comp_U1", "reference")),
+    "port_J1": (box((8, 8, 3), (14, 0, 16)), part("port_J1", "reference")),
+    "cut_J1": (box((10, 10, 4), (24, 0, 16)), part("cut_J1", "reference")),
+    "hand": (box((9, 9, 9), (0, 40, 5)), part("hand", "reference")),
+}
+
+
+def publish(project, name, parts=None, title="Mock crank", frames=None):
+    """A complete version folder without the CAD kernel, moved into place like a real build."""
+    parts = parts or PARTS
+    staging = project / f"staging-{name}"
+    files = staging / "files"
+    (files / "parts").mkdir(parents=True)
+    infos = []
+    for key, (mesh, info) in parts.items():
+        mesh.export(str(files / "parts" / f"{key}.stl"))
+        x = 60.0 * (len(infos) % 3) + 60
+        low = mesh.bounds[0]
+        place = np.eye(4)
+        place[:3, 3] = [x, 60, -low[2]]
+        infos.append({**info, "volume": float(mesh.volume), "placement": place.tolist()})
+    lid = parts["case"][0]
+    studies = []
+    for i, (label, peak) in enumerate((("Strong <b>load</b>", 6.0), ("Middle load", 40.0), ("Weak load", 90.0)), 1):
+        faces = len(lid.faces)
+        np.savez(files / f"study-{i:02d}.npz", vertices=lid.vertices, faces=lid.faces,
+                 disp=np.zeros_like(lid.vertices), stress=np.linspace(0.1, peak, faces))  # fmt: skip
+        studies.append({"id": "case", "label": label, "peak": peak, "p95": peak * 0.5, "force": [0, 0, -50],
+                        "young": 2300, "poisson": 0.33, "elements": faces, "displacement": 0.1})  # fmt: skip
+    driver = {"label": "Crank", "span": 720, "unit": "°", "seconds": 4, "loop": True}
+    report = {
+        "title": title, "size": [60, 40, 20], "parts": infos, "studies": studies, "driver": driver,
+        "machine": {"name": "Test printer"}, "bed": [200, 200, 200],
+        "steps": [{"text": "Take the case", "parts": ["case"]}, {"text": "Add the wheel", "parts": ["wheel"]},
+                  {"text": "Add the crank", "parts": ["crank"]}, {"text": "Check everything", "parts": []}],
+    }  # fmt: skip
+    (files / "report.json").write_text(json.dumps(report), "utf-8")
+    (files / "make.md").write_text(f"guide of {name}", "utf-8")
+    (staging / "kit.zip").write_bytes(b"kit of " + name.encode())
+    (project / "versions").mkdir(exist_ok=True)
+    staging.rename(project / "versions" / name)
+
+
+class FakeEngine:
+    """Section 1.6 of the contract without MuJoCo: ideal gears, no forces."""
+
+    made = []
+
+    def __init__(self, project):
+        self.version = sorted(p.name for p in (Path(project) / "versions").iterdir())[-1]
+        self.lock = threading.Lock()
+        self.clients, self.commands = set(), []
+        self.phase, self.rate, self.seq = 0.0, 0.0, 0
+        self.driving = self.paused = self.closed = self.mute = False
+        self.tilt, self.grab = 0.0, None
+        FakeEngine.made.append(self)
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def info(self):
+        return {"available": True, "engine": "MuJoCo 4.2.0", "mode": "mechanism", "freeBase": False, "zShiftMm": 0.0,
+                "driver": {"joint": "j_crank_rot", "part": "crank", "type": "hinge", "strokeQ": 720},
+                "joints": [], "movable": ["crank", "wheel"], "warnings": []}  # fmt: skip
+
+    def state(self):
+        def turn(degrees, x):
+            a = math.radians(degrees)
+            pose = [x - x * math.cos(a), -x * math.sin(a), 0.0]
+            return {"origin": pose, "quat": [math.cos(a / 2), 0, 0, math.sin(a / 2)]}
+
+        still = {"origin": [0, 0, 0], "quat": [1, 0, 0, 0]}
+        q, rate = 720 * self.phase, 720 * self.rate
+        self.seq += 1
+        return {
+            "v": 3, "seq": self.seq, "t": self.seq / 60, "mode": "mechanism", "paused": self.paused,
+            "driving": self.driving, "phase": self.phase, "rpm": rate / 6, "torqueNm": 0.00012, "grabN": 0.0,
+            "contactN": 0.0, "tilt": 0.0, "gravityTilt": self.tilt,
+            "tether": [[0, 0, 0], self.grab] if self.grab else None,
+            "poses": {**{k: still for k in PARTS}, "crank": turn(q, 15), "wheel": turn(-q / 2, -15)},
+            "joints": {
+                "j_wheel_rot": {"part": "wheel", "type": "hinge", "q": -q / 2, "qd": -rate / 2, "unit": "deg", "driver": False},
+                "j_crank_rot": {"part": "crank", "type": "hinge", "q": q, "qd": rate, "unit": "deg", "driver": True},
+            },
+        }  # fmt: skip
+
+    def _run(self):
+        while not self.closed:
+            time.sleep(1 / 60)
+            with self.lock:
+                if not self.paused:
+                    self.phase += self.rate / 60
+                message = json.dumps(self.state())
+                for q in () if self.mute else tuple(self.clients):
+                    if q.full():
+                        q.get_nowait()
+                    q.put_nowait(message)
+
+    def close(self):
+        self.closed = True
+
+    def command(self, payload):
+        self.commands.append(payload)
+        kind = payload.get("cmd")
+        with self.lock:
+            if kind == "flick":
+                self.rate = 0.25 * payload.get("dir", 1)
+            elif kind == "drive":
+                self.driving = payload["value"]
+                self.rate = 0.25 if self.driving else 0.0
+            elif kind == "reset":
+                self.phase = self.rate = 0.0
+                self.driving = False
+            elif kind == "pause":
+                self.paused = payload["value"]
+            elif kind == "tilt":
+                self.tilt = payload["degrees"]
+            elif kind == "grab_start":
+                self.grab = payload["world_mm"]
+            elif kind == "grab_move":
+                self.grab = payload["target_mm"]
+            elif kind == "grab_end":
+                self.grab = None
+            else:
+                return 409, {"ok": False, "code": "not_applicable", "error": kind}
+        return 200, {"ok": True, "mode": "mechanism"}
+
+    def serve_sse(self, handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        q = queue.Queue(maxsize=4)
+        self.clients.add(q)
+        try:
+            while not self.closed:
+                try:
+                    handler.wfile.write(f"data: {q.get(timeout=0.2)}\n\n".encode())
+                except queue.Empty:
+                    handler.wfile.write(b": keepalive\n\n")
+                handler.wfile.flush()
+        except OSError:
+            pass
+        finally:
+            self.clients.discard(q)
+
+    def serve_cmd(self, handler):
+        raw = handler.rfile.read(int(handler.headers["Content-Length"]))
+        code, reply = self.command(json.loads(raw))
+        body = json.dumps(reply).encode()
+        handler.send_response(code)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+
+def make_fake(project):
+    engine = FakeEngine(project)
+    engine.start()
+    return engine
+
+
+def wait_for(probe, seconds=8.0, what="condition"):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        found = probe()
+        if found:
+            return found
+        time.sleep(0.03)
+    raise AssertionError(f"Timed out: {what}")
+
+
+class StudioCase(unittest.TestCase):
+    """A served project in a temporary folder."""
+
+    engine = staticmethod(make_fake)
+
+    def setUp(self):
+        FakeEngine.made.clear()
+        folder = tempfile.TemporaryDirectory(prefix="o3d_studio_")
+        self.addCleanup(folder.cleanup)
+        self.project = Path(folder.name).resolve() / "project"
+        self.project.mkdir()
+        self.prepare()
+        self.live = Live(self.project)
+        # Somebody may have EasyEDA open on this computer.
+        bridge = mock.patch.object(easyeda, "find_bridge", return_value=None)
+        bridge.start()
+        self.addCleanup(bridge.stop)
+        if self.engine:
+            patch = mock.patch.object(studio_server, "create_engine", self.engine)
+            patch.start()
+            self.addCleanup(patch.stop)
+        thread = threading.Thread(target=studio_server.serve_studio, args=(self.project,), daemon=True)
+        thread.start()
+        info = self.live.root / "studio_server.json"
+        wait_for(info.exists, 60, "studio start")
+        self.port = json.loads(info.read_text())["port"]
+        self.url = f"http://127.0.0.1:{self.port}/"
+
+        def stop():
+            (self.live.root / "studio_stop").touch()
+            thread.join(15)
+            self.assertFalse(thread.is_alive(), "studio did not stop")
+            self.assertFalse(info.exists(), "studio_server.json was left behind")
+
+        self.addCleanup(stop)
+
+    def prepare(self):
+        publish(self.project, "v001")
+
+    def ask(self, method, path, body=None, **headers):
+        link = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            link.request(method, path, body, {k.replace("_", "-"): v for k, v in headers.items()})
+            answer = link.getresponse()
+            return answer.status, answer.read()
+        finally:
+            link.close()
+
+    def json(self, method, path, body=None, **headers):
+        code, raw = self.ask(method, path, body, **headers)
+        return code, json.loads(raw)
+
+    def post(self, path, expect=200, **body):
+        code, answer = self.json("POST", path, json.dumps(body), Origin=self.url.rstrip("/"))
+        self.assertEqual(code, expect, answer)
+        self.assertEqual(answer["ok"], answer["ok"] and expect == 200)
+        return answer
+
+    def status(self):
+        code, data = self.json("GET", "/live-status")
+        self.assertEqual(code, 200)
+        return data
+
+
+class RoutesTest(StudioCase):
+    def test_page_and_ping(self):
+        code, page = self.ask("GET", "/?tab=try")
+        self.assertEqual(code, 200)
+        self.assertIn(b'"liveServer":true', page)
+        self.assertEqual(self.json("GET", "/ping"), (200, {"app": "open3dbuilds-studio", "title": "Mock crank"}))
+        self.assertEqual(self.ask("GET", "/nothing")[0], 404)
+        self.assertEqual(self.ask("GET", "/physics/nothing")[0], 404)
+
+    def test_only_local_hosts(self):
+        for host in ("evil.example", "127.0.0.1.evil.example", f"evil.example:{self.port}", ""):
+            for method, path in (("GET", "/"), ("GET", "/live-status"), ("GET", "/physics/info"), ("POST", "/note")):
+                self.assertEqual(self.ask(method, path, "{}" if method == "POST" else None, Host=host)[0], 403, host)
+        for host in ("127.0.0.1", f"localhost:{self.port}", f"[::1]:{self.port}"):
+            self.assertEqual(self.ask("GET", "/ping", Host=host)[0], 200, host)
+        self.assertEqual(FakeEngine.made, [])
+
+    def test_foreign_origin_cannot_post(self):
+        note = json.dumps({"part": "case", "text": "Bigger"})
+        for origin in ("https://evil.example", "null", f"https://127.0.0.1:{self.port}", "http://127.0.0.1:1",
+                       f"http://localhost:{self.port}"):  # fmt: skip
+            self.assertEqual(self.ask("POST", "/note", note, Origin=origin)[0], 403, origin)
+            self.assertEqual(self.ask("POST", "/physics/cmd", '{"cmd":"flick"}', Origin=origin)[0], 403, origin)
+        self.assertEqual(self.live.inbox(), [])
+        self.assertEqual(FakeEngine.made, [])
+        self.assertEqual(self.ask("POST", "/note", note, Origin=self.url.rstrip("/"))[0], 200)
+        self.assertEqual(self.ask("POST", "/note", note)[0], 200)
+        self.assertEqual([n["text"] for n in self.live.inbox()], ["Bigger", "Bigger"])
+
+    def test_bad_notes(self):
+        for body in ("[1]", "{", "", "x" * (studio_server.MAX_BODY + 1)):
+            self.assertEqual(self.ask("POST", "/note", body)[0], 400, body[:9])
+        self.assertEqual(self.ask("POST", "/other", "{}")[0], 404)
+        self.assertEqual(self.live.inbox(), [])
+
+    def test_downloads_stay_inside_the_version(self):
+        versions = self.project / "versions"
+        # `startswith` would accept this neighbour of v001.
+        (versions / "v0010").mkdir()
+        (versions / "v0010" / "secret.txt").write_text("secret")
+        (self.project / "private.txt").write_text("secret")
+        (versions / "v001" / "link.txt").symlink_to(self.project / "private.txt")
+        self.assertEqual(self.ask("GET", "/download/files/make.md"), (200, b"guide of v001"))
+        self.assertEqual(self.ask("GET", "/download/kit.zip"), (200, b"kit of v001"))
+        for path in ("../v0010/secret.txt", "..%2Fv0010%2Fsecret.txt", "../../private.txt", "/etc/passwd", "//etc/passwd",
+                     "link.txt", "files", "", "missing.txt", "%00"):  # fmt: skip
+            self.assertEqual(self.ask("GET", "/download/" + path)[0], 404, path)
+
+    def test_newest_version_is_served(self):
+        self.assertIn(b'"version":"v001"', self.ask("GET", "/")[1])
+        self.assertEqual(self.status()["version"], "v001")
+        publish(self.project, "v002", title="Second")
+        page = self.ask("GET", "/")[1]
+        self.assertIn(b'"version":"v002"', page)
+        self.assertIn(b"<title>Second</title>", page)
+        self.assertEqual(self.ask("GET", "/download/files/make.md")[1], b"guide of v002")
+        self.assertEqual(self.status()["version"], "v002")
+
+
+class StatusTest(StudioCase):
+    IDLE = {"active": False, "kind": None, "label": None, "since": None}
+
+    def test_run_start_and_end(self):
+        self.assertEqual(self.status(), {"agent": self.IDLE, "listening": False, "version": "v001", "unreadNotes": 0, "replies": []})
+        self.live.emit("say", text="Adding the lid")
+        self.live.emit("run.start", run="a1", kind="step", by="agent", pid=os.getpid())
+        agent = self.status()["agent"]
+        self.assertEqual({k: agent[k] for k in ("active", "kind", "label")},
+                         {"active": True, "kind": "step", "label": "Adding the lid"})  # fmt: skip
+        self.assertAlmostEqual(agent["since"], time.time(), delta=5)
+        self.live.emit("run.end", run="a1", ok=True)
+        self.assertEqual(self.status()["agent"], self.IDLE)
+
+    def test_label_falls_back_to_the_kind(self):
+        self.live.emit("run.start", run="a1", kind="build", pid=os.getpid())
+        self.assertEqual(self.status()["agent"]["label"], "build")
+
+    def test_dead_process_is_not_active_although_the_log_is_unchanged(self):
+        child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        self.live.emit("run.start", run="a1", kind="step", pid=child.pid)
+        self.assertTrue(self.status()["agent"]["active"])
+        child.communicate(b"\n")
+        self.assertEqual(self.status()["agent"], self.IDLE)
+
+    def test_busy_file(self):
+        with self.live.busy("physics"):
+            agent = self.status()["agent"]
+            self.assertEqual((agent["active"], agent["kind"], agent["label"]), (True, "physics", "physics"))
+        self.assertEqual(self.status()["agent"], self.IDLE)
+
+    def test_doing_expires(self):
+        self.live.emit("doing", text="Thinking about ribs")
+        agent = self.status()["agent"]
+        self.assertEqual((agent["active"], agent["kind"], agent["label"]), (True, None, "Thinking about ribs"))
+        with mock.patch.object(studio_server, "DOING_SECONDS", 0):
+            self.assertEqual(self.status()["agent"], self.IDLE)
+        self.live.emit("run.end", run="a1", ok=True)
+        self.assertEqual(self.status()["agent"], self.IDLE)
+
+    def test_notes_and_listening(self):
+        self.ask("POST", "/note", json.dumps({"text": "Thicker"}))
+        self.assertEqual(self.status()["unreadNotes"], 1)
+        self.live.collect()
+        self.assertEqual(self.status()["unreadNotes"], 0)
+        (self.live.root / "listening.json").write_text(json.dumps({"pid": os.getpid(), "until": time.time() + 60}))
+        self.assertTrue(self.status()["listening"])
+        (self.live.root / "listening.json").write_text(json.dumps({"pid": os.getpid(), "until": time.time() - 1}))
+        self.assertFalse(self.status()["listening"])
+
+    def test_log_is_read_only_when_it_changed(self):
+        self.status()
+        with mock.patch.object(Live, "events", side_effect=AssertionError("log was parsed again")):
+            self.status()
+            self.status()
+
+
+class PhysicsTest(StudioCase):
+    def stream(self):
+        link = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(link.close)
+        link.request("GET", "/physics/stream")
+        answer = link.getresponse()
+        self.assertEqual(answer.status, 200)
+        self.assertEqual(answer.getheader("Content-Type"), "text/event-stream")
+        return answer
+
+    def message(self, stream):
+        while line := stream.readline():
+            if line.startswith(b"data: "):
+                return json.loads(line[6:])
+        return None
+
+    def test_info_stream_and_commands(self):
+        self.assertEqual(FakeEngine.made, [])
+        code, info = self.json("GET", "/physics/info")
+        self.assertEqual((code, info["available"], info["mode"]), (200, True, "mechanism"))
+        stream = self.stream()
+        self.assertEqual(self.message(stream)["phase"], 0)
+        code, reply = self.json("POST", "/physics/cmd", '{"cmd":"flick","dir":1}', Origin=self.url.rstrip("/"))
+        self.assertEqual((code, reply), (200, {"ok": True, "mode": "mechanism"}))
+        wait_for(lambda: self.message(stream)["phase"] > 0.05, what="motion")
+        self.assertEqual(self.json("POST", "/physics/cmd", '{"cmd":"drop"}')[0], 409)
+        self.assertEqual(len(FakeEngine.made), 1)
+
+    def test_one_engine_for_simultaneous_requests(self):
+        def slow(project):
+            time.sleep(0.3)
+            return make_fake(project)
+
+        with mock.patch.object(studio_server, "create_engine", slow):
+            threads = [threading.Thread(target=self.ask, args=("GET", "/physics/info")) for _ in range(5)]
+            for t in threads:
+                t.start()
+            self.assertEqual(self.ask("GET", "/ping")[0], 200)
+            for t in threads:
+                t.join()
+        self.assertEqual(len(FakeEngine.made), 1)
+
+    def test_new_version_replaces_the_engine(self):
+        stream = self.stream()
+        self.message(stream)
+        old = FakeEngine.made[0]
+        publish(self.project, "v002")
+        wait_for(lambda: old.closed, what="old engine closed without a request")
+        while self.message(stream):
+            pass
+        self.message(self.stream())
+        self.assertEqual([e.version for e in FakeEngine.made], ["v001", "v002"])
+        self.assertFalse(FakeEngine.made[1].closed)
+
+    def test_failing_engine(self):
+        with mock.patch.object(studio_server, "create_engine", side_effect=ImportError("No module named 'mujoco'")):
+            code, info = self.json("GET", "/physics/info")
+            self.assertEqual((code, info["available"]), (200, False))
+            self.assertIn("mujoco", info["reason"])
+            self.assertEqual(self.ask("GET", "/physics/stream")[0], 503)
+            self.assertEqual(self.ask("POST", "/physics/cmd", '{"cmd":"flick"}')[0], 503)
+            self.assertEqual(self.ask("GET", "/")[0], 200)
+        self.assertTrue(self.json("GET", "/physics/info")[1]["available"])
+
+
+class MissingModuleTest(StudioCase):
+    engine = None
+
+    def test_studio_without_live_physics(self):
+        with mock.patch.dict(sys.modules, {"open3dbuilds.live_physics": None}):
+            code, info = self.json("GET", "/physics/info")
+        self.assertEqual((code, info["available"]), (200, False))
+        self.assertIn("live_physics", info["reason"])
+
+
+def build(project):
+    """A real version, with the CAD kernel."""
+    subprocess.run([sys.executable, str(SCRIPTS / "engine.py"), "build", str(project)], check=True,
+                   capture_output=True, timeout=300)  # fmt: skip
+
+
+BOARD_CASE = """
+import cadquery as cq
+def build(d):
+    def block(x, y, z, at):
+        return cq.Workplane("XY", origin=at).box(x, y, z)
+    d.part("shell_bottom", block(40, 30, 4, (0, 0, 2)))
+    d.part("pcb", block(30, 20, 1.6, (0, 0, 9)), process="reference")
+    d.part("cut_J1", block(4, 8, 4, (20, 0, 9)), process="reference")
+"""
+
+
+def uploaded(file, **more):
+    return {"filename": file.name, "content_b64": base64.b64encode(file.read_bytes()).decode(), **more}
+
+
+def names(project):
+    """Every version that was published."""
+    return sorted(p.name for p in (project / "versions").glob("v*"))
+
+
+TOOL_POSTS = [
+    "/easyeda/start-bridge", "/easyeda/pull", "/easyeda/import", "/easyeda/update-heights", "/easyeda/enclosure",
+    "/easyeda/export-outline", "/sculta/eval", "/sculta/render", "/sculta/draw", "/sculta/convert",
+    "/circuit/simulate", "/circuit/from-pcb", "/circuit/netlist", "/circuit/gadget", "/pcb/generate",
+    "/firmware/flash", "/firmware/step",
+]  # fmt: skip
+
+
+class ToolRoutesTest(StudioCase):
+    """What holds for every route of the PCB and Sculta tabs. Nothing is built here."""
+
+    def test_foreign_requests_change_nothing(self):
+        self.assertEqual(sorted(TOOL_POSTS), sorted(studio_tools.Tools(self.project, self.live).actions))
+        with mock.patch.object(studio_tools.Tools, "run", side_effect=AssertionError("a foreign request ran")):
+            for path in TOOL_POSTS:
+                for origin in ("https://evil.example", "null", "http://127.0.0.1:1", f"http://localhost:{self.port}"):
+                    self.assertEqual(self.ask("POST", path, "{}", Origin=origin)[0], 403, (path, origin))
+                self.assertEqual(self.ask("POST", path, "{}", Host="evil.example")[0], 403, path)
+        for path in ("/easyeda/status", "/sculta/status", "/artifact/blueprint.svg"):
+            self.assertEqual(self.ask("GET", path, Host="evil.example")[0], 403, path)
+
+    def test_bad_requests(self):
+        for path in TOOL_POSTS:
+            for body in ("[1]", "{", ""):
+                self.assertEqual(self.ask("POST", path, body)[0], 400, (path, body))
+        for path, body in (
+            ("/easyeda/import", {}),
+            ("/easyeda/import", {"filename": "a.json", "content_b64": "%%%"}),
+            ("/easyeda/import", {"filename": "a.json", "content_b64": ""}),
+            ("/easyeda/update-heights", {"heights": []}),
+            ("/easyeda/export-outline", {"push": "yes"}),
+            ("/easyeda/pull", {"window": 5}),
+            ("/sculta/eval", {"code": "  "}),
+            ("/sculta/eval", {"code": "x", "scale": True}),
+            ("/sculta/convert", {"formats": "obj"}),
+        ):
+            answer = self.post(path, 400, **body)
+            self.assertTrue(answer["error"], path)
+        self.assertEqual(self.ask("GET", "/sculta/eval")[0], 404)
+        self.assertEqual(self.ask("POST", "/sculta/status", "{}")[0], 404)
+        self.assertFalse((self.project / "inputs").exists())
+
+    def test_upload_limit(self):
+        def upload(size):
+            content = base64.b64encode(bytes(size)).decode()
+            return self.ask("POST", "/easyeda/import", json.dumps({"filename": "a.epro", "content_b64": content}))
+
+        with mock.patch.object(easyeda, "import_pcb", side_effect=ValueError("read")) as read:
+            self.assertEqual(upload(studio_tools.MAX_UPLOAD)[0], 422)
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(upload(studio_tools.MAX_UPLOAD + 1)[0], 413)
+            self.assertEqual(upload(studio_tools.MAX_UPLOAD + 2**20)[0], 413)
+            self.assertEqual(read.call_count, 1)
+
+    def test_upload_name_is_only_a_name(self):
+        seen = []
+
+        def read(project, file, **_):
+            seen.append(file)
+            raise ValueError("enough")
+
+        with mock.patch.object(easyeda, "import_pcb", read):
+            for given in ("../../evil.json", "C:\\boards\\evil.json", "/etc/evil.json", "a\0/evil.json", "..", "", "x" * 400 + ".json"):
+                self.post("/easyeda/import", 422, filename=given, content_b64="e30=")
+        self.assertEqual([f.name for f in seen[:4]], ["evil.json"] * 4)
+        self.assertEqual([f.name for f in seen[4:6]], ["board", "board"])
+        self.assertTrue(seen[6].name.endswith("x.json") and len(seen[6].name) <= 80)
+        self.assertEqual(len({f.parent for f in seen}), 7)
+        self.assertFalse(any(f.exists() or f.is_relative_to(self.project) for f in seen))
+
+    def test_artifacts_are_a_short_list(self):
+        (self.project / "design.py").write_text("secret")
+        (self.project / "exports" / "deep").mkdir(parents=True)
+        (self.project / "easyeda").mkdir()
+        (self.project / "exports" / "model a.obj").write_text("obj")
+        (self.project / "exports" / "deep" / "part.bin").write_text("bin")
+        (self.project / "exports" / ".hidden").write_text("secret")
+        (self.project / "exports" / "link.txt").symlink_to(self.project / "design.py")
+        (self.project / "easyeda" / "out").symlink_to(self.project / ".live")
+        (self.project / "blueprint.svg").write_text("<svg/>")
+        (self.project / "sculta_quad.png").symlink_to(self.project / "design.py")
+        self.assertEqual(self.ask("GET", "/artifact/exports/model%20a.obj?t=1"), (200, b"obj"))
+        self.assertEqual(self.ask("GET", "/artifact/exports/deep/part.bin")[0], 200)
+        self.assertEqual(self.ask("GET", "/artifact/blueprint.svg"), (200, b"<svg/>"))
+        for path in (
+            "../design.py", "design.py", "exports/../design.py", "exports/..%2Fdesign.py", "exports%2F..%2Fdesign.py", "%2e%2e/design.py",
+            ".live/events.jsonl", "exports/../.live/events.jsonl", "easyeda/../.live/studio_server.json", "easyeda/out/events.jsonl",
+            "easyeda/%2e%2e/%2e%2e/etc/passwd", "/etc/passwd", "//etc/passwd", "exports//etc/passwd", "exports/link.txt", "exports/.hidden",
+            "exports", "exports/", "exports/deep", "versions/v001/kit.zip", "sculta_quad.png", "pcb_spec.json", "", "exports/%00", "exports/a%5C..%5Cb",
+        ):  # fmt: skip
+            self.assertEqual(self.ask("GET", "/artifact/" + path)[0], 404, path)
+        link = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(link.close)
+        link.request("GET", "/artifact/blueprint.svg")
+        answer = link.getresponse()
+        self.assertEqual(answer.getheader("Content-Type"), "image/svg+xml")
+        self.assertTrue(answer.getheader("Content-Security-Policy").startswith("sandbox;"))
+
+    def test_one_action_at_a_time(self):
+        inside, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def slow(project, **_):
+            inside.set()
+            go.wait(10)
+            return {"ok": True, "files": {}}
+
+        with mock.patch.object(sculta_bridge, "convert_model", slow), mock.patch.object(studio_tools, "PATIENCE", 0.1):
+            thread = threading.Thread(target=self.post, args=("/sculta/convert",), kwargs={"formats": ["obj"]})
+            thread.start()
+            self.assertTrue(inside.wait(5))
+            self.assertEqual(self.post("/sculta/draw", 409)["code"], "busy")
+            self.assertEqual(self.ask("GET", "/ping")[0], 200)
+            go.set()
+            thread.join()
+
+    def test_bridge_and_pull(self):
+        code, state = self.json("GET", "/easyeda/status")
+        self.assertEqual((code, state["state"], state["spec"], state["outputs"]), (200, "offline", None, []))
+        with mock.patch.object(easyeda, "start_bridge", return_value={"port": 1}) as start:
+            self.assertEqual(self.post("/easyeda/start-bridge")["state"], "offline")
+            start.assert_called_once_with()
+        with mock.patch.object(easyeda, "start_bridge", side_effect=ValueError("The bridge needs Node.js")):
+            self.assertIn("Node", self.post("/easyeda/start-bridge", 422)["error"])
+        with mock.patch.object(easyeda, "start_bridge", side_effect=AssertionError("started unasked")):
+            answer = self.post("/easyeda/pull", build=True, enclosure=True)
+        self.assertEqual((answer["ok"], answer["state"], "built" in answer), (False, "offline", False))
+        self.assertEqual(names(self.project), ["v001"])
+
+    def test_missing_sculta(self):
+        with mock.patch.object(sculta_bridge, "find_sculta", return_value=None):
+            self.assertFalse(self.json("GET", "/sculta/status")[1]["available"])
+            self.assertIn("not installed", self.post("/sculta/eval", 422, code="a")["error"])
+            self.assertIn(b'"sculta":{"available":false', self.ask("GET", "/")[1])
+
+
+class BoardTest(StudioCase):
+    """A board from upload to published case, with the real CAD kernel."""
+
+    def prepare(self):
+        (self.project / "design.py").write_text(BOARD_CASE)
+        self.boards = self.project.parent / "boards"
+        self.boards.mkdir()
+
+    def spec(self, folder=""):
+        return json.loads((self.project / folder / "pcb_spec.json").read_text("utf-8"))
+
+    def page_data(self):
+        page = self.ask("GET", "/")[1].decode()
+        return json.loads(page.split('<script id="scene-data" type="application/json">')[1].split("</script>")[0])
+
+    def test_board_to_case(self):
+        self.assertIsNone(self.page_data()["pcbSpec"])
+        # A design of its own is not replaced without being asked.
+        answer = self.post("/easyeda/import", **uploaded(boards.kicad(self.boards), enclosure=True, build=True))
+        self.assertEqual((answer["needsForce"], answer["built"]), (True, None))
+        self.assertEqual((self.project / "design.py").read_text(), BOARD_CASE)
+        self.assertEqual(answer["counts"], {"holes": 2, "components": 2, "connectors": 1})
+        summary = self.page_data()["pcbSpec"]
+        self.assertEqual(summary, self.json("GET", "/easyeda/status")[1]["spec"])
+        self.assertEqual((summary["size"], summary["holes"], summary["used"]), ([60, 40], 2, False))
+        self.assertEqual(summary["connectors"], [{"ref": "J1", "kind": "usb_c", "side": "+x"}])
+        self.assertEqual([c["ref"] for c in summary["components"]], ["J1", "R1"])
+        self.assertNotIn("outline", json.dumps(summary))
+        refused = self.post("/easyeda/enclosure", build=True)
+        self.assertEqual((refused["ok"], refused["needsForce"]), (False, True))
+        self.assertEqual(names(self.project), [])
+
+        made = self.post("/easyeda/enclosure", lid="snap", force=True, build=True)
+        self.assertEqual((made["built"], made["lid"]), ("v001", "snap"))
+        self.assertEqual(Path(made["backup"]).read_text(), BOARD_CASE)
+        data = self.page_data()
+        ids = [p["id"] for p in data["parts"]]
+        self.assertEqual(data["version"], "v001")
+        self.assertLessEqual({"shell_bottom", "shell_top", "pcb", "port_J1", "comp_R1", "cut_J1"}, set(ids), ids)
+        self.assertTrue(data["pcbSpec"]["used"])
+        # The person did this, so nobody follows the agent.
+        self.assertFalse(self.status()["agent"]["active"])
+        runs = list(self.live.events("run.start", "run.end"))
+        self.assertEqual([(r["type"], r.get("by"), r.get("ok")) for r in runs], [("run.start", "user", None), ("run.end", None, True)])
+
+        self.assertTrue(self.json("GET", "/physics/info")[1]["available"])
+        engine = FakeEngine.made[-1]
+        plug = self.spec()["connectors"][0]
+        tall = self.post("/easyeda/update-heights", heights={"J1": 7.5, "R1": 0.6}, rebuild=True)
+        self.assertEqual((tall["built"], tall["updated"]), ("v002", ["J1", "R1"]))
+        self.assertTrue(engine.closed, "the engine of v001 is gone when the answer arrives")
+        self.assertEqual(self.spec(), self.spec("inputs"))
+        parts = {p["ref"]: p for p in self.spec()["components"]}
+        self.assertEqual([(parts[r]["height"], parts[r]["heightSource"]) for r in ("J1", "R1")], [(7.5, "user"), (0.6, "user")])
+        # The opening of the plug follows the height, as it does in an import.
+        self.assertGreater(self.spec()["connectors"][0]["zCenter"], plug["zCenter"] + 1)
+        self.assertGreater(self.page_data()["size"][2], data["size"][2] + 2)
+
+        # A new file changes the case that already reads the board, without replacing design.py.
+        design = (self.project / "design.py").read_text() + "\n# mine\n"
+        (self.project / "design.py").write_text(design)
+        again = self.post("/easyeda/import", **uploaded(boards.std(self.boards), enclosure=True, build=True, thickness=1.0))
+        self.assertEqual((again["built"], again["board"]["thickness"]), ("v003", 1.0))
+        self.assertEqual((self.project / "design.py").read_text(), design)
+        self.assertEqual({p["ref"]: p["height"] for p in self.spec()["components"]}["J1"], 7.5)
+
+    def test_generated_design_is_replaced_unasked(self):
+        (self.project / "design.py").write_text(sculta_bridge.DESIGN)
+        answer = self.post("/easyeda/import", **uploaded(boards.kicad(self.boards), enclosure=True, build=True))
+        self.assertEqual(answer["built"], "v001")
+        self.assertEqual(self.post("/easyeda/enclosure", lid="snap")["lid"], "snap")
+
+    def test_heights_are_checked_before_anything_is_written(self):
+        self.post("/easyeda/update-heights", 422, heights={"J1": 3})
+        self.post("/easyeda/import", **uploaded(boards.kicad(self.boards)))
+        before = self.spec()
+        for heights, code in (({"J1": 4, "X9": 3}, 422), ({"J1": -1}, 422), ({"J1": "4"}, 400), ({"J1": None}, 400), ({"J1": 9999}, 422)):
+            self.post("/easyeda/update-heights", code, heights=heights)
+        self.assertEqual(self.spec(), before)
+        # Values that a person wrote into the file are not derived from the height any more.
+        for folder in ("", "inputs"):
+            changed = self.spec(folder)
+            changed["connectors"][0]["zCenter"] = 9.0
+            (self.project / folder / "pcb_spec.json").write_text(json.dumps(changed))
+        answer = self.post("/easyeda/update-heights", heights={"J1": 4})
+        self.assertNotIn("built", answer)
+        self.assertEqual(self.spec()["connectors"][0]["zCenter"], 9.0)
+
+    def test_failed_build_keeps_the_board(self):
+        (self.project / "design.py").write_text("raise SystemExit('half edited')")
+        answer = self.post("/easyeda/import", 422, **uploaded(boards.kicad(self.boards), build=True))
+        self.assertEqual((answer["stage"], answer["built"]), ("build", None))
+        self.assertIn("half edited", answer["error"])
+        self.assertTrue((self.project / "pcb_spec.json").is_file())
+        self.assertFalse(list(self.live.events("run.end"))[-1]["ok"])
+        self.assertEqual(self.ask("GET", "/")[0], 200)
+
+    def test_pull_builds_like_an_import(self):
+        def pulled(project, *, window, scaffold):
+            self.assertEqual((window, scaffold), ("w1", True))
+            return easyeda._with_enclosure(project, easyeda.import_pcb(project, boards.kicad(self.boards)))
+
+        (self.project / "design.py").unlink()
+        with mock.patch.object(easyeda, "pull", pulled):
+            answer = self.post("/easyeda/pull", window="w1", enclosure=True, build=True)
+        self.assertEqual(answer["built"], "v001")
+
+    def test_outline_export(self):
+        self.post("/easyeda/export-outline", 422, part="nothing")
+        (self.project / "design.py").unlink()
+        self.post("/easyeda/import", **uploaded(boards.kicad(self.boards)))
+        with mock.patch.object(easyeda, "_window", side_effect=AssertionError("asked for the open board")):
+            answer = self.post("/easyeda/export-outline")
+        self.assertEqual((answer["pushed"], answer["size"]), (False, [60, 40]))
+        self.assertEqual(answer["urls"], {
+            "dxf": "/artifact/easyeda/board_outline.dxf", "json": "/artifact/easyeda/easyeda_outline.json",
+            "script": "/artifact/easyeda/easyeda_push.js"})  # fmt: skip
+        for key, url in answer["urls"].items():
+            self.assertEqual(self.ask("GET", url), (200, Path(answer["files"][key]).read_bytes()))
+        self.assertEqual(json.loads(self.ask("GET", answer["urls"]["json"])[1])["unit"], "mil")
+        self.assertEqual(len(self.json("GET", "/easyeda/status")[1]["outputs"]), 3)
+        self.post("/easyeda/export-outline", 422, replace=True)
+        asked = self.post("/easyeda/export-outline", push=True)
+        self.assertEqual((asked["ok"], asked["pushed"], asked["state"]), (False, False, "offline"))
+
+
+SCRIPT = """units("mm")
+plate = box(40, 30, 4, z0=0) | cut(cyl(3, 10), at=[(12, 8, 2), (-12, -8, 2)])
+post = cyl(4, 12, z0=0, at=(40, 0, 0))
+"""
+
+
+@unittest.skipUnless(sculta_bridge.find_sculta(), "sculta is not installed")
+class ScultaTest(StudioCase):
+    def prepare(self):
+        (self.project / "design.py").write_text(BOARD_CASE)
+
+    def test_script_to_files(self):
+        inputs = self.project / "inputs"
+        state = self.json("GET", "/sculta/status")[1]
+        self.assertEqual((state["available"], state["version"], state["code"], state["outputs"]), (True, "0.6.0", None, []))
+        self.assertIn("No built version", self.post("/sculta/render", 422)["error"])
+
+        # A mistake does not lose the script and touches nothing else.
+        self.assertIn("sculta eval failed", self.post("/sculta/eval", 422, code="plate = bx(1)")["error"])
+        self.assertEqual((inputs / "sculta_source.sculta").read_text(), "plate = bx(1)")
+        self.assertFalse((inputs / "sculta_model.json").exists())
+
+        asked = self.post("/sculta/eval", code=SCRIPT)
+        self.assertEqual((asked["needsForce"], asked["built"]), (True, None))
+        self.assertEqual((self.project / "design.py").read_text(), BOARD_CASE)
+        made = self.post("/sculta/eval", code=SCRIPT, title="Plate", scale=2, force=True)
+        self.assertEqual((made["built"], made["sizeMm"]), ("v001", [128, 60, 24]))
+        self.assertEqual(Path(made["backup"]).read_text(), BOARD_CASE)
+        self.assertEqual((inputs / "sculta_source.sculta").read_text(), SCRIPT)
+        page = self.ask("GET", "/")[1].decode()
+        data = json.loads(page.split('<script id="scene-data" type="application/json">')[1].split("</script>")[0])
+        self.assertEqual([p["id"] for p in data["parts"]], ["plate", "post"])
+        self.assertEqual((data["title"], data["sculta"]), ("Plate", {"available": True, "code": SCRIPT, "scale": 2}))
+
+        self.assertTrue(self.json("GET", "/physics/info")[1]["available"])
+        engine = FakeEngine.made[-1]
+        self.assertEqual(self.post("/sculta/eval", code=SCRIPT, build=False).get("built"), None)
+        self.assertFalse(engine.closed)
+        second = self.post("/sculta/eval", code=SCRIPT)
+        self.assertEqual((second["built"], second["design"]), ("v002", "kept"))
+        self.assertTrue(engine.closed)
+        self.assertEqual(json.loads((inputs / "sculta_model.json").read_text())["title"], "Plate")
+
+        shot = self.post("/sculta/render", size=256, view="quad")
+        self.assertEqual((shot["url"], shot["version"]), ("/artifact/sculta_quad.png", "v002"))
+        self.assertEqual(self.ask("GET", shot["url"])[1][:8], b"\x89PNG\r\n\x1a\n")
+        for size, view in ((9, "quad"), (256, "under")):
+            self.post("/sculta/render", 422, size=size, view=view)
+        drawing = self.post("/sculta/draw", part="plate")
+        self.assertEqual((drawing["url"], drawing["part"]), ("/artifact/blueprint.svg", "plate"))
+        self.assertIn(b"<svg", self.ask("GET", drawing["url"])[1])
+        self.assertIn("Unknown part", self.post("/sculta/draw", 422, part="nothing")["error"])
+
+        formats = ["usdz", "obj", "stl", "3mf", "step", "dxf", "ply", "vox"]
+        files = self.post("/sculta/convert", formats=formats)
+        self.assertEqual(sorted(files["files"]), sorted(formats))
+        for fmt in formats:
+            self.assertEqual(files["files"][fmt]["url"], f"/artifact/exports/model.{fmt}")
+            code, content = self.ask("GET", files["files"][fmt]["url"])
+            self.assertEqual((code, len(content) > 100), (200, True), fmt)
+        self.assertEqual(self.ask("GET", "/artifact/exports/model.usdz")[1][:4], b"PK\x03\x04")
+        self.assertIn(b"\nv ", self.ask("GET", "/artifact/exports/model.obj")[1])
+        self.assertLessEqual({f"exports/model.{f}" for f in formats}, {f["name"] for f in files["links"]})
+        self.post("/sculta/convert", 422, formats=["exe"])
+
+        found = {f["name"]: f["stale"] for f in self.json("GET", "/sculta/status")[1]["outputs"]}
+        self.assertLessEqual({"sculta_quad.png", "blueprint.svg", "sculta_preview.png", "exports/model.usdz"}, set(found))
+        self.assertFalse(any(found.values()), found)
+        self.post("/sculta/eval", code=SCRIPT)
+        found = {f["name"]: f["stale"] for f in self.json("GET", "/sculta/status")[1]["outputs"]}
+        self.assertEqual((found["sculta_quad.png"], found["sculta_preview.png"]), (True, False))
+
+    def test_newest_script_is_shown(self):
+        self.post("/sculta/eval", code=SCRIPT, build=False)
+        sculta_bridge.eval_to_project(self.project, code=SCRIPT + "# from the agent\n")
+        self.assertTrue(self.json("GET", "/sculta/status")[1]["code"].endswith("# from the agent\n"))
+
+
+class RenderTest(unittest.TestCase):
+    def test_references_of_a_real_build(self):
+        # A build leaves references out of model.glb and of parts/.
+        with tempfile.TemporaryDirectory(prefix="o3d_studio_") as folder:
+            project = Path(folder)
+            (project / "design.py").write_text(BOARD_CASE)
+            build(project)
+            # The published version counts, not a design.py that somebody is working on.
+            (project / "design.py").write_text("raise SystemExit('half edited')")
+            _, data = render_html(project)
+        found = {p["id"]: p for p in data["parts"]}
+        self.assertEqual(list(found), ["shell_bottom", "pcb", "cut_J1"])
+        np.testing.assert_allclose(found["pcb"]["bounds"], [[-15, -10, 8.2], [15, 10, 9.8]], atol=0.01)
+        np.testing.assert_allclose(found["shell_bottom"]["bounds"], [[-20, -15, 0], [20, 15, 4]], atol=0.01)
+
+    def test_inline_page(self):
+        with tempfile.TemporaryDirectory(prefix="o3d_studio_") as folder:
+            project = Path(folder)
+            publish(project, "v001")
+            physics = {"stable": True, "mode": "drop", "frames": [{"t": 0}] * 500}
+            (project / "try_physics.json").write_text(json.dumps(physics))
+            result = export_preview(project)
+            page = Path(result["html"]).read_text("utf-8")
+            _, data = render_html(project)
+        self.assertEqual(data["physics"], {"stable": True, "mode": "drop"})
+        self.assertTrue(result["hasPhysics"])
+        self.assertIn('"liveServer":false', page)
+        self.assertNotRegex(page, r"<(script|img|link|iframe)[^>]+(src|href)=")
+        self.assertNotRegex(page, r"https?://|@import|url\(")
+
+
+# The page in a real browser --------------------------------------------------------------------
+
+DRIVER = r"""
+const { chromium } = require('playwright');
+const lines = require('readline').createInterface({ input: process.stdin });
+(async () => {
+  const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+  const page = await browser.newPage({ viewport: { width: 1100, height: 720 } });
+  let requests = [], errors = [], logged = [];
+  page.on('console', m => { if (m.type() === 'error') logged.push(m.text()); });
+  page.on('request', r => requests.push(r.method() + ' ' + r.url()));
+  page.on('pageerror', e => errors.push(String(e)));
+  const act = {
+    goto: a => page.goto(a.url, { waitUntil: 'load' }).then(() => null),
+    eval: a => page.evaluate(a.js),
+    wait: a => page.waitForFunction(a.js, null, { timeout: a.ms, polling: 50 }).then(() => true),
+    mouse: async a => { await page.mouse[a.do](...a.args); },
+    hover: a => page.hover(a.sel), click: a => page.click(a.sel), press: a => page.keyboard.press(a.key),
+    focus: a => page.focus(a.sel), size: a => page.setViewportSize(a), media: a => page.emulateMedia(a.media),
+    shot: a => page.screenshot({ path: a.path }).then(() => null),
+    files: a => page.setInputFiles(a.sel, a.paths), fill: a => page.fill(a.sel, a.text),
+    requests: () => requests, errors: () => errors, logged: () => logged, clear: () => { requests = []; errors = []; logged = []; },
+  };
+  console.log(JSON.stringify({ ok: true }));
+  for await (const line of lines) {
+    const a = JSON.parse(line);
+    try { console.log(JSON.stringify({ ok: true, value: (await act[a.act](a)) ?? null })); }
+    catch (e) { console.log(JSON.stringify({ ok: false, error: String(e).slice(0, 600) })); }
+  }
+  await browser.close();
+})().catch(e => { console.log(JSON.stringify({ ok: false, error: String(e).slice(0, 300) })); process.exit(1); });
+"""
+
+
+class Browser:
+    def __init__(self):
+        root = subprocess.run(["npm", "root", "-g"], capture_output=True, text=True, check=True).stdout.strip()
+        self.folder = tempfile.TemporaryDirectory(prefix="o3d_browser_")
+        script = Path(self.folder.name) / "driver.js"
+        script.write_text(DRIVER)
+        self.child = subprocess.Popen(["node", str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                      env={**os.environ, "NODE_PATH": root})  # fmt: skip
+        hello = json.loads(self.child.stdout.readline() or '{"ok":false,"error":"node ended"}')
+        if not hello["ok"]:
+            self.close()
+            raise RuntimeError(hello["error"])
+
+    def __call__(self, act, **data):
+        self.child.stdin.write(json.dumps({"act": act, **data}) + "\n")
+        self.child.stdin.flush()
+        answer = json.loads(self.child.stdout.readline())
+        if not answer["ok"]:
+            raise AssertionError(f"{act} {data}: {answer['error']}")
+        return answer["value"]
+
+    def js(self, code):
+        return self("eval", js=code)
+
+    def wait(self, code, ms=8000):
+        return self("wait", js=code, ms=ms)
+
+    def close(self):
+        self.child.stdin.close()
+        self.child.wait(20)
+        self.child.stdout.close()
+        self.folder.cleanup()
+
+
+class BrowserCase(StudioCase):
+    @classmethod
+    def setUpClass(cls):
+        if not (shutil.which("node") and shutil.which("npm")):
+            raise unittest.SkipTest("Node is not installed")
+        try:
+            cls.page = Browser()
+        except (RuntimeError, subprocess.CalledProcessError) as exc:
+            raise unittest.SkipTest(f"No Playwright browser: {exc}") from None
+        cls.addClassCleanup(cls.page.close)
+
+    def setUp(self):
+        super().setUp()
+        self.page("clear")
+        self.addCleanup(lambda: self.assertEqual(self.page("errors"), []))
+        self.addCleanup(lambda: self.page("goto", url="about:blank"))
+
+    def open(self, tab):
+        self.page("goto", url=f"{self.url}?tab={tab}")
+
+    def screen(self, point):
+        """Where a world point of the current tab is on the screen."""
+        return self.page.js(f"""(() => {{
+          const r = canvas.getBoundingClientRect();
+          const vp = M4.mul(M4.persp(0.62, r.width / r.height, 0.5, 9999), M4.lookAt(getEye(), cam.target, [0,0,1]));
+          const p = project2D(vp, {json.dumps(point)}, r.width, r.height);
+          return [p[0] + r.left, p[1] + r.top]; }})()""")
+
+    def sent(self, kind):
+        return [c for c in FakeEngine.made[-1].commands if c["cmd"] == kind]
+
+
+class PageTest(BrowserCase):
+    def test_live_physics(self):
+        page = self.page
+        self.open("try")
+        page.wait("mj.on")
+        self.assertEqual(page.js("document.getElementById('try-engine').textContent"), "MuJoCo 4.2 Live")
+        page("click", sel="#try-flick")
+        page.wait("mj.state.phase > 0.2")
+        page.wait("document.getElementById('try-rpm').textContent === '30 RPM'")
+        self.assertEqual(page.js("document.getElementById('try-torque').textContent"), "0.12 mN·m")
+        turns = page.js("[mj.state.phase, document.getElementById('try-c1').textContent, document.getElementById('try-c2').textContent]")
+        self.assertAlmostEqual(float(turns[1]), 2 * turns[0], delta=0.15)
+        self.assertAlmostEqual(float(turns[2]), -turns[0], delta=0.1)
+        # Both engines place every part alike at the same phase.
+        gap = page.js("""(() => {
+          const names = DATA.parts.map(p => p.id), live = DATA.parts.map(partMatrix), phase = mj.state.phase;
+          mj.on = false; mech.t = phase % 1;
+          const js = DATA.parts.map(partMatrix); mj.on = true;
+          return Math.max(...names.map((_, i) => Math.max(...DATA.parts[i].hull.length ? [0,1,2].map(k => {
+            const at = (m, v) => m[k]*v[0] + m[4+k]*v[1] + m[8+k]*v[2] + m[12+k];
+            return Math.abs(at(live[i], DATA.parts[i].bounds[1]) - at(js[i], DATA.parts[i].bounds[1]));
+          }) : [0])));
+        })()""")
+        self.assertLess(gap, 0.1)
+        page("click", sel="#try-pause")
+        page.wait("mj.state.paused && document.getElementById('try-pause').textContent === 'Resume'")
+        page("click", sel="#try-pause")
+        page("click", sel="#try-auto")
+        page.wait("mj.state.driving && document.getElementById('try-auto').textContent === 'Stop'")
+        page.js("(() => { const s = document.getElementById('try-gravity'); s.value = 20; s.dispatchEvent(new Event('input')); })()")
+        page.wait("mj.state.gravityTilt === 20")
+        page("click", sel="#try-restart")
+        page.wait("!mj.state.driving && mj.state.gravityTilt === 0 && mj.state.phase === 0")
+        self.assertEqual(self.sent("flick"), [{"cmd": "flick", "dir": 1}])
+        page("click", sel="[data-tab=editor]")
+        wait_for(lambda: not FakeEngine.made[0].clients, what="stream closed when leaving Try it")
+
+    def test_grab(self):
+        page = self.page
+        self.open("try")
+        page.wait("mj.on")
+        x, y = self.screen([22, 0, 9])
+        page("mouse", do="move", args=[x, y])
+        page("mouse", do="down", args=[])
+        page("mouse", do="move", args=[x + 40, y - 30])
+        wait_for(lambda: len(self.sent("grab_move")) >= 5, 3, "grab_move repeated while the pointer rests")
+        page.wait("mj.state.tether")
+        page("mouse", do="up", args=[])
+        wait_for(lambda: self.sent("grab_end"), what="grab_end")
+        start = self.sent("grab_start")
+        self.assertEqual([c["part"] for c in start], ["crank"])
+        self.assertLess(abs(start[0]["world_mm"][2] - 9), 0.5)
+        kinds = [c["cmd"] for c in FakeEngine.made[0].commands]
+        self.assertEqual((kinds[0], kinds[-1]), ("grab_start", "grab_end"))
+        # The target of a turning part stays in its plane of rotation.
+        self.assertAlmostEqual(self.sent("grab_move")[-1]["target_mm"][2], start[0]["world_mm"][2], delta=0.01)
+
+    def test_silent_engine_falls_back(self):
+        page = self.page
+        self.open("try")
+        page.wait("mj.on")
+        page("click", sel="#try-flick")
+        page.wait("mj.state.phase > 0.1")
+        FakeEngine.made[0].mute = True
+        began = time.monotonic()
+        page.wait("!mj.on", 4500)
+        self.assertTrue(2.0 < time.monotonic() - began < 4.0)
+        self.assertEqual(page.js("document.getElementById('try-engine').textContent"), "Offline JS")
+        self.assertEqual(page.js("document.getElementById('toast').style.display"), "block")
+        self.assertGreater(page.js("mech.t"), 0.1)
+        self.assertNotIn("try-pause", page.js("document.getElementById('dock-wrap').innerHTML"))
+        FakeEngine.made[0].mute = False
+        page("click", sel="#try-engine")
+        page.wait("mj.on")
+        page("click", sel="#try-engine")
+        page.wait("!mj.on && !mj.es")
+        page("click", sel="[data-tab=editor]")
+        page("click", sel="[data-tab=try]")
+        time.sleep(0.4)
+        self.assertFalse(page.js("mj.on || mj.connecting"), "the choice of Offline JS is kept")
+
+    def test_unavailable_engine_stays_offline(self):
+        with mock.patch.object(studio_server, "create_engine", side_effect=ImportError("no mujoco")):
+            self.open("try")
+            self.page.wait("mj.info && !mj.connecting")
+            self.assertEqual(self.page.js("document.getElementById('try-engine').textContent"), "Offline JS")
+            self.page("click", sel="#try-flick")
+            self.page.wait("mech.t > 0.02")
+        self.assertFalse([r for r in self.page("requests") if "/physics/stream" in r or "/physics/cmd" in r])
+
+    def test_follow_banner_and_reload(self):
+        page = self.page
+        self.open("build")
+        page.wait("follow.timer")
+        self.assertTrue(page.js("!document.getElementById('follow-banner').checkVisibility()"))
+        self.live.emit("doing", text="<img src=x onerror=alert(1)> lid")
+        self.live.emit("run.start", run="a1", kind="step", pid=os.getpid())
+        page.wait("document.getElementById('follow-banner').checkVisibility()", 4000)
+        self.assertEqual(page.js("document.getElementById('follow-text').textContent"),
+                         "Following Agent · <img src=x onerror=alert(1)> lid")  # fmt: skip
+        self.assertEqual(page.js("document.getElementById('follow-banner').querySelectorAll('img').length"), 0)
+        self.assertEqual(page.js("getComputedStyle(document.getElementById('follow-banner')).backgroundColor"),
+                         "rgb(217, 119, 87)")  # fmt: skip
+        border = "getComputedStyle(document.getElementById('stage'), '::after').animationName"
+        self.assertEqual(page.js(border), "follow-pulse")
+        page("media", media={"reducedMotion": "reduce"})
+        self.assertEqual(page.js(border), "none")
+        page("media", media={"reducedMotion": "no-preference"})
+        self.live.emit("run.end", run="a1", ok=True)
+        page.wait("!document.getElementById('follow-banner').checkVisibility()", 4000)
+        page.js("window.sameDocument = true")
+        self.assertTrue(page.js("!document.getElementById('btn-reload').checkVisibility()"))
+        publish(self.project, "v002")
+        page.wait("document.getElementById('btn-reload').checkVisibility()", 4000)
+        time.sleep(1.8)
+        self.assertTrue(page.js("window.sameDocument"), "the page must not reload by itself")
+        page("click", sel="#btn-reload")
+        page.wait("DATA.version === 'v002' && activeTab === 'build'")
+        self.assertTrue(page.js("!document.getElementById('btn-reload').checkVisibility()"))
+
+    def test_stress_tab_tip(self):
+        page = self.page
+        self.open("editor")
+        opened = "document.getElementById('tab-tip').classList.contains('open')"
+        text = "document.getElementById('tab-tip').innerText"
+        page("hover", sel="[data-tab=study-1]")
+        page.wait(f"{opened} && {text}", 1000)  # a tip that still fades in has no innerText
+        for part_ in ("Safety factor", "Estimated pass", "Strong <b>load</b>", "6 MPa", "45 MPa"):
+            self.assertIn(part_, page.js(text))
+        self.assertEqual(page.js("document.querySelectorAll('#tab-tip .margin-bar .margin-mark').length"), 1)
+        page("hover", sel="[data-tab=study-3]")
+        page.wait(f"{text}.includes('Likely weak')", 1000)
+        page("hover", sel="[data-tab=editor]")
+        page.wait(f"!{opened}", 1000)
+        page("focus", sel="[data-tab=study-2]")
+        page("press", key="Shift+Tab")
+        page("press", key="Tab")
+        page.wait(f"{opened} && {text}.includes('Marginal')", 1000)
+        page("press", key="Escape")
+        self.assertFalse(page.js(opened))
+
+    def test_reference_layers(self):
+        page = self.page
+        self.open("editor")
+        shown = "DATA.parts.filter(partStyle).map(p => p.id)"
+        self.assertEqual(page.js("[...document.querySelectorAll('[data-layer]')].map(b => [b.dataset.layer, b.classList.contains('on')])"),
+                         [["pcb", True], ["comp", True], ["port", True], ["cut", False], ["other", True]])  # fmt: skip
+        self.assertNotIn("cut_J1", page.js(shown))
+        page("click", sel="[data-layer=cut]")
+        page("click", sel="[data-layer=pcb]")
+        self.assertIn("cut_J1", page.js(shown))
+        self.assertNotIn("pcb", page.js(shown))
+        self.assertEqual(page.js("DATA.parts.find(p => p.id === 'cut_J1').color"), "#d97757")
+        pick = """(() => { const r = canvas.getBoundingClientRect(); layerOn.comp = layerOn.port = layerOn.cut = false;
+          setView('top'); cam.target = [-10, 0, 0];
+          const at = { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+          const hit = []; for (const on of [false, true]) { layerOn.pcb = on; hit.push(pickSurface(at).part.id); }
+          layerOn.pcb = false; return hit; })()"""
+        self.assertEqual(page.js(pick), ["wheel", "pcb"])
+        page("click", sel="[data-tab=try]")
+        self.assertNotIn("pcb", page.js(shown))
+        page("click", sel="[data-tab=editor]")
+        self.assertFalse(page.js("document.querySelector('[data-layer=pcb]').classList.contains('on')"))
+
+    def test_build_views(self):
+        page = self.page
+        self.open("build")
+        self.assertIn("Illustration", page.js("document.getElementById('dock-wrap').innerText"))
+        self.assertEqual(page.js("[plateCount, clipHeight()]"), [2, 1e9])
+        self.assertEqual(page.js("DATA.parts.filter(p => partStyle(p)?.terra).map(p => p.id)"), ["case"])
+        took = page.js("""new Promise(done => {
+          document.getElementById('b-play').click();
+          const began = performance.now(), seen = [];
+          const look = () => { seen.push(clipHeight() / printTop); bedRun.play ? requestAnimationFrame(look) : done([(performance.now() - began) / 1000, seen]); };
+          look(); })""")
+        self.assertAlmostEqual(took[0], 4.0, delta=0.5)
+        self.assertEqual(took[1], sorted(took[1]), "the cut only rises")
+        self.assertGreater(len([z for z in took[1] if 0 < z < 1]), 8)
+        self.assertEqual(page.js("document.getElementById('b-pct').textContent"), "100%")
+        page.js("(() => { const s = document.getElementById('b-slider'); s.value = 50; s.dispatchEvent(new Event('input')); })()")
+        self.assertAlmostEqual(page.js("clipHeight() / printTop"), 0.5, places=3)
+
+        page("click", sel="[data-build=assembly]")
+        self.assertEqual(page.js("clipHeight()"), 1e9)
+        looks = "Object.fromEntries(DATA.parts.map(p => [p.id, partStyle(p)?.alpha ?? null]))"
+        page("click", sel="#b-next")
+        alpha = page.js(looks)
+        self.assertEqual([alpha[k] for k in ("case", "wheel", "crank", "pcb")], [0.35, 1, None, None])
+        heights = page.js("""new Promise(done => { const wheel = DATA.parts.find(p => p.id === 'wheel'), seen = [];
+          moveInStart = performance.now();
+          const step = () => { seen.push(partMatrix(wheel)[14]); performance.now() - moveInStart < 1100 ? requestAnimationFrame(step) : done(seen); };
+          step(); })""")
+        self.assertGreater(heights[0], 25)
+        self.assertEqual(heights[-1], 0)
+        self.assertEqual(heights, sorted(heights, reverse=True))
+        page("click", sel="[data-step='3']")
+        self.assertEqual([page.js(looks)[k] for k in ("case", "wheel", "crank")], [1, 1, 1])
+
+    def test_inline_page_makes_no_request(self):
+        easyeda.import_pcb(self.project, boards.kicad(self.project))
+        (self.project / "inputs" / "sculta_source.sculta").write_text("a = box(1, 1, 1) # </script>@@TITLE@@")
+        target = Path(export_preview(self.project)["html"])
+        self.page("goto", url=target.as_uri() + "?tab=try")
+        self.page.wait("DATA && activeTab === 'try'")
+        self.assertIsNone(self.page.js("document.getElementById('try-engine')"))
+        self.page("click", sel="#try-flick")
+        for tab in ("editor", "build", "study-1", "pcb", "sculta", "try"):
+            self.page("click", sel=f"[data-tab={tab}]")
+            if tab in ("pcb", "sculta"):
+                live = "[...document.querySelectorAll('#drawer [data-live]')]"
+                self.assertGreater(self.page.js(f"{live}.length"), 8)
+                self.assertTrue(self.page.js(f"{live}.every(b => b.disabled && b.title.includes('Studio'))"))
+                self.page.js(f"{live}.forEach(b => b.click())")
+            if tab == "pcb":
+                self.assertIn("60.0 × 40.0 mm", self.page.js("document.getElementById('drawer').innerText"))
+            if tab == "sculta":
+                self.assertTrue(self.page.js("document.getElementById('sc-code').value.endsWith('</script>@@TITLE@@')"))
+            self.assertIsNone(self.page.js("document.getElementById('q-quad')"))
+        time.sleep(1.8)
+        self.assertEqual(self.page("logged"), [])
+        self.assertEqual(self.page("requests"), [f"GET {target.as_uri()}?tab=try"])
+
+
+class PanelTest(BrowserCase):
+    """The PCB and Sculta tabs against the real CAD kernel and the real sculta."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        folder = tempfile.TemporaryDirectory(prefix="o3d_board_")
+        cls.addClassCleanup(folder.cleanup)
+        cls.files = Path(folder.name).resolve()
+        cls.kicad, cls.std = boards.kicad(cls.files), boards.std(cls.files)
+        cls.model = cls.files / "case"
+        easyeda.import_pcb(cls.model, cls.kicad)
+        easyeda.scaffold_enclosure(cls.model)
+        build(cls.model)
+
+    def prepare(self):
+        shutil.copytree(self.model, self.project, dirs_exist_ok=True)
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(lambda: self.assertEqual(self.page("logged"), []))
+
+    def text(self, selector):
+        return self.page.js(f"document.querySelector({json.dumps(selector)}).innerText")
+
+    def rebuilt(self, version, tab):
+        self.page.wait(f"typeof DATA !== 'undefined' && DATA.version === '{version}' && activeTab === '{tab}' && tools.say", 60000)
+
+    def test_board_panel(self):
+        page = self.page
+        self.open("pcb")
+        page.wait("tools.bridge")
+        self.assertEqual(self.text("#ee-state"), "Offline")
+        ready = "Object.fromEntries([...document.querySelectorAll('#drawer button[data-live]')].map(b => [b.id, !b.disabled]))"
+        self.assertEqual(page.js(ready), {
+            "pcb-gen-btn": True, "ee-start": True, "ee-pull": False, "pcb-import": False, "pcb-save": False,
+            "lid-auto": True, "lid-screw": True, "lid-snap": True, "pcb-enclose": True, "pcb-outline": True})  # fmt: skip
+        self.assertEqual(page.js("document.getElementById('drawer').offsetWidth"), 280)
+        for words in ("60.0 × 40.0 mm", "1.6 mm", "J1 usb-c +x"):
+            self.assertIn(words, self.text("#drawer"))
+        # Cutouts are lit here and stay off in the Editor.
+        cut = "partStyle(DATA.parts.find(p => p.id === 'cut_J1'))"
+        self.assertTrue(page.js(f"{cut}.terra && {cut}.alpha > 0.5"))
+        page("click", sel="[data-tab=editor]")
+        self.assertIsNone(page.js(cut))
+        page("click", sel="[data-tab=pcb]")
+
+        page("click", sel="#pcb-outline")
+        page.wait("document.querySelectorAll('#pcb-links a').length === 3")
+        self.assertIn("untouched", self.text("#tool-say"))
+        self.assertEqual(self.ask("GET", page.js("document.querySelector('#pcb-links a').getAttribute('href')"))[0], 200)
+
+        page("fill", sel="#pcb-heights [data-ref=J1]", text="8")
+        page("click", sel="#pcb-save")
+        self.rebuilt("v002", "pcb")
+        self.assertIn("v002", self.text("#tool-say"))
+        self.assertEqual(page.js("document.querySelector('#pcb-heights [data-ref=J1]').value"), "8")
+
+        page("files", sel="#pcb-file", paths=[str(self.std)])
+        page("click", sel="#pcb-import")
+        self.rebuilt("v003", "pcb")
+        self.assertIn("board.json", self.text("#tool-say"))
+        page("click", sel="#lid-snap")
+        page("click", sel="#pcb-enclose")
+        self.rebuilt("v004", "pcb")
+        self.assertIn("snap", self.text("#tool-say"))
+        self.assertEqual(names(self.project), ["v001", "v002", "v003", "v004"])
+
+    def test_own_design_is_replaced_only_after_a_click(self):
+        page = self.page
+        mine = (self.project / "design.py").read_text() + "\n# mine\n"
+        (self.project / "design.py").write_text(mine)
+        self.open("pcb")
+        page("click", sel="#pcb-enclose")
+        page.wait("document.getElementById('say-yes')")
+        page("click", sel="#say-no")
+        self.assertTrue(page.js("document.getElementById('tool-say').hidden"))
+        self.assertEqual((self.project / "design.py").read_text(), mine)
+        page("click", sel="#pcb-enclose")
+        page.wait("document.getElementById('say-yes')")
+        page("click", sel="#say-yes")
+        self.rebuilt("v002", "pcb")
+        self.assertEqual([p.read_text() for p in self.project.glob("design.py.bak-*")], [mine])
+
+    @unittest.skipUnless(sculta_bridge.find_sculta(), "sculta is not installed")
+    def test_sculta_panel(self):
+        page = self.page
+        self.open("sculta")
+        page.wait("document.getElementById('sc-state').textContent === '0.6.0'")
+        self.assertEqual(page.js("document.getElementById('drawer').offsetWidth"), 300)
+        self.assertEqual(page.js("document.getElementById('sc-code').value"), "")
+        self.assertTrue(page.js("document.getElementById('sc-eval').disabled"))
+        page("click", sel="#sc-sample")
+        self.assertIn('units("mm")', page.js("document.getElementById('sc-code').value"))
+        page("click", sel="#sc-eval")
+        self.rebuilt("v002", "sculta")
+        self.assertIn("60 × 40 × 25.5 mm", self.text("#tool-say"))
+        self.assertEqual(page.js("DATA.parts.map(p => p.id)"), ["bracket"])
+
+        # Another tab and a reload keep a script that was not run yet.
+        page("fill", sel="#sc-code", text="units('mm')\nnope = bx(1)")
+        page("click", sel="[data-tab=editor]")
+        page.js("location.reload()")
+        page.wait("typeof tools !== 'undefined' && tools.draft")
+        page("click", sel="[data-tab=sculta]")
+        self.assertIn("nope", page.js("document.getElementById('sc-code').value"))
+
+        page("click", sel="#sc-quad")
+        page.wait("document.querySelector('#sc-shot img')?.naturalWidth === 1024", 30000)
+        page("click", sel="#sc-draw")
+        page.wait("[...document.querySelectorAll('#sc-drawn a')].some(a => a.download === 'blueprint.svg')", 30000)
+        page("click", sel="[data-format='3mf']")
+        self.assertTrue(page.js("document.getElementById('sc-convert').disabled"))
+        for name in ("usdz", "obj"):
+            page("click", sel=f"[data-format={name}]")
+        page("click", sel="#sc-convert")
+        page.wait("['model.usdz', 'model.obj'].every(n => [...document.querySelectorAll('#sc-files a')].some(a => a.download === n))", 30000)
+
+        page("click", sel="[data-tab=build]")
+        for button, name in (("q-quad", "sculta_quad.png"), ("q-draw", "blueprint.svg"), ("q-outline", "board_outline.dxf")):
+            page("click", sel=f"#{button}")
+            page.wait(f"!tools.job && [...document.querySelectorAll('#q-links a')].some(a => a.download === '{name}')", 30000)
+
+    @unittest.skipUnless(sculta_bridge.find_sculta(), "sculta is not installed")
+    def test_script_error_is_shown(self):
+        self.open("sculta")
+        self.page("fill", sel="#sc-code", text="<b>bx</b>")
+        self.page("click", sel="#sc-eval")
+        self.page.wait("tools.say?.bad", 20000)
+        self.assertIn("sculta eval failed", self.text("#tool-say"))
+        self.assertEqual(self.page.js("document.querySelectorAll('#tool-say b').length"), 0)
+        self.assertEqual(names(self.project), ["v001"])
+        # The browser itself logs an answer of 422.
+        self.assertEqual([e for e in self.page("logged") if "422" not in e], [])
+        self.page("clear")
+
+
+class RealEngineTest(BrowserCase):
+    """The page against LivePhysicsEngine with the gears example."""
+
+    engine = None
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import mujoco  # noqa: F401
+
+            from open3dbuilds.live_physics import LivePhysicsEngine  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"No live physics: {exc}") from None
+        super().setUpClass()
+
+    def prepare(self):
+        (self.project / "inputs").mkdir()
+        shutil.copyfile(GEARS, self.project / "design.py")
+        build(self.project)
+
+    def test_gears(self):
+        page = self.page
+        self.open("try")
+        page.wait("mj.on || (mj.info && !mj.info.available)", 30000)
+        self.assertTrue(page.js("mj.on"), page.js("mj.info"))
+        self.assertEqual(page.js("mj.state.mode"), "mechanism")
+        page("click", sel="#try-auto")
+        page.wait("mj.state.phase > 0.1", 15000)
+        gap = page.js("""(() => {
+          const live = DATA.parts.map(partMatrix), phase = mj.state.phase;
+          mj.on = false; mech.t = phase % 1;
+          const js = DATA.parts.map(partMatrix); mj.on = true;
+          const at = (m, v) => [0,1,2].map(k => m[k]*v[0] + m[4+k]*v[1] + m[8+k]*v[2] + m[12+k]);
+          return Math.max(...DATA.parts.flatMap((p, i) => p.bounds.map(b => V3.len(V3.sub(at(live[i], b), at(js[i], b))))));
+        })()""")
+        self.assertLess(gap, 0.1)
+        self.assertGreater(page.js("Math.abs(mj.state.rpm)"), 1)
+        # A paused engine is not a silent one.
+        page("click", sel="#try-pause")
+        page.wait("mj.state.paused")
+        time.sleep(3.6)
+        self.assertTrue(page.js("mj.on"))
+        page("click", sel="#try-pause")
+        page("click", sel="#try-restart")
+        page.wait("!mj.state.driving && Math.abs(mj.state.phase) < 0.001 && Math.abs(mj.state.rpm) < 0.1")
+        x, y = self.screen(page.js("(() => { const p = DATA.parts.find(p => p.id === 'handle'); return [p.com[0], p.com[1], p.bounds[1][2]]; })()"))
+        page("mouse", do="move", args=[x, y])
+        page("mouse", do="down", args=[])
+        self.assertEqual(page.js("mj.grab?.part.id"), "handle")
+        page("mouse", do="move", args=[x + 90, y - 60])
+        page.wait("mj.state.grabN > 0 && Math.abs(mj.state.phase) > 0.01")
+        page("mouse", do="up", args=[])
+        page.wait("mj.state.grabN === 0 && !mj.state.tether")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

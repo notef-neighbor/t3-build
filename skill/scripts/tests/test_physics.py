@@ -1,0 +1,163 @@
+"""Batch replay integrity and live MuJoCo recovery. Run with the engine Python."""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import mujoco
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from open3dbuilds import live_physics, physics
+
+
+BENCH = """
+import cadquery as cq
+
+def build(d):
+    d.title = "Bearing"
+    # The pin clears the bore, but the convex collision hull fills it in.
+    d.part("base", cq.Workplane("YZ").circle(15).circle(6).extrude(8))
+    d.part("pin", cq.Workplane("YZ").circle(5).extrude(16))
+    d.drive("Turn", 360, seconds=1, loop=True)
+    d.move("pin", axis=(1, 0, 0), pivot=(0, 0, 0), degrees=360)
+    d.step("Insert the pin.", "base", "pin")
+"""
+
+
+class Physics(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "design.py").write_text(BENCH, encoding="utf-8")
+        self.path = self.root / "try_physics.json"
+
+    def simulate(self, **kwargs):
+        return physics.simulate(self.root, mode="mechanism", duration_s=.35, **kwargs)
+
+    def test_invalid_numbers_leave_prior_replay_intact(self):
+        self.path.write_bytes(b'{"original":true}')
+        with patch.object(physics, "load_scene") as load:
+            for x in (math.nan, math.inf, -math.inf):
+                for name in ("height_mm", "tilt_deg", "duration_s", "friction", "torque_nm", "rpm"):
+                    with self.subTest(name=name, value=x), self.assertRaisesRegex(ValueError, "finite"):
+                        physics.simulate(self.root, **{name: x})
+                for vector in ((x, 0, 0), (0, x, 0), (0, 0, x)):
+                    with self.assertRaisesRegex(ValueError, "force"):
+                        physics.simulate(self.root, mode="push", force_n=vector)
+            for args in (dict(height_mm=-1), dict(friction=-.1), dict(duration_s=0), dict(duration_s=-1)):
+                with self.assertRaises(ValueError):
+                    physics.simulate(self.root, **args)
+            load.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), b'{"original":true}')
+
+    def test_unknown_target(self):
+        with self.assertRaisesRegex(ValueError, "Unknown part: missing"):
+            physics.simulate(self.root, mode="push", target_part="missing")
+        self.assertFalse(self.path.exists())
+
+    def test_replay_atomic_replace_and_cleanup(self):
+        physics._write_replay(self.path, {"old": True})
+        original = self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            physics._write_replay(self.path, {"frames": [{"rpm": math.nan}]})
+        with patch.object(physics.os, "replace", side_effect=OSError("disk error")):
+            with self.assertRaises(OSError):
+                physics._write_replay(self.path, {"new": True})
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse(list(self.root.glob(".try_physics-*")))
+
+    def test_solver_reset_is_unstable(self):
+        before = mujoco.MjLogConfig.get().logto_file
+        result = self.simulate(torque_nm=1e30)
+        self.assertEqual(before, mujoco.MjLogConfig.get().logto_file)
+        self.assertFalse(result["stable"])
+        self.assertIn("BADQACC", " ".join(result["warnings"]))
+        self.assertEqual(result["mechanism"]["warnings"], result["warnings"])
+
+    def test_peak_speed_warning(self):
+        result = self.simulate(torque_nm=.01)
+        self.assertGreater(result["mechanism"]["peakRpm"], 50000)
+        self.assertIn("RPM", " ".join(result["warnings"]))
+        self.assertFalse(result["stable"])
+
+    def test_coupling_error_alone_marks_unstable(self):
+        with patch.object(physics, "_coupling_error", return_value=.051):
+            result = self.simulate(torque_nm=0)
+        self.assertIn("coupling error", " ".join(result["warnings"]))
+        self.assertFalse(result["stable"])
+
+    def test_nonfinite_state_keeps_only_valid_frames(self):
+        def corrupt(sim, torque):
+            sim.data.qpos[0] = math.nan
+
+        with patch.object(physics, "_step_mechanism", corrupt):
+            result = self.simulate(rpm=60)
+        self.assertFalse(result["stable"])
+        self.assertIn("Non-finite", " ".join(result["warnings"]))
+        self.assertEqual(result["frames_count"], 1)
+        json.dumps(json.loads(self.path.read_text()), allow_nan=False)
+
+    def test_rotating_pin_does_not_tip_base(self):
+        result = self.simulate(rpm=60)
+        self.assertFalse(result["warnings"])
+        self.assertFalse(result["tipped"])
+        self.assertEqual(result["max_tilt_deg"], 0)
+        self.assertGreater(max(p["final_tilt_deg"] for p in result["parts"]), 45)
+
+    def test_initial_penetration_only_for_loose_parts(self):
+        for assembled in (False, True):
+            result = physics.simulate(self.root, mode="drop", assembled=assembled, duration_s=.05,
+                                      friction=0, height_mm=0)
+            self.assertEqual("--assembled" in " ".join(result["warnings"]), not assembled)
+
+    def engine(self):
+        engine = live_physics.LivePhysicsEngine(self.root)
+        self.addCleanup(engine.close)
+        engine.start()
+        return engine, engine.subscribe()
+
+    def test_extreme_grabs_preserve_valid_tether_and_stream(self):
+        engine, queue = self.engine()
+        self.assertEqual(engine.command(dict(cmd="grab_start", part="pin", world_mm=[5, 0, 15]))[0], 200)
+        for x in (1e300, -1e300, math.nan, math.inf, -math.inf):
+            for cmd in (dict(cmd="grab_start", part="pin", world_mm=[x, 0, 0]),
+                        dict(cmd="grab_move", target_mm=[0, x, 0])):
+                status, result = engine.command(cmd)
+                self.assertEqual((status, result["code"]), (400, "bad_request"))
+        self.assertEqual(engine.latest()["tether"][1], [5, 0, 15])
+        self.assertEqual(engine.command(dict(cmd="grab_move", target_mm=[5, 10, 15]))[0], 200)
+        first = json.loads(queue.get(timeout=2))
+        self.assertGreater(json.loads(queue.get(timeout=2))["t"], first["t"])
+        self.assertTrue(engine._thread.is_alive())
+
+    def test_step_failure_resets_and_resumes(self):
+        step = live_physics.LivePhysicsEngine._step
+        failed = []
+
+        def fail_once(engine):
+            if not failed:
+                failed.append(True)
+                raise ArithmeticError("bad step")
+            step(engine)
+
+        with self.assertLogs(level="ERROR"), patch.object(live_physics.LivePhysicsEngine, "_step", fail_once):
+            engine, queue = self.engine()
+            for _ in range(10):
+                if json.loads(queue.get(timeout=2))["t"] > 0:
+                    break
+            else:
+                self.fail("Simulation did not resume")
+            self.assertTrue(failed)
+            self.assertTrue(engine._thread.is_alive())
+            self.assertEqual(engine.command(dict(cmd="reset"))[0], 200)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

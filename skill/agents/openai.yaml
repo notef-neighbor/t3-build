@@ -1,0 +1,9 @@
+interface:
+  display_name: "T3 Build"
+  short_description: "Design parametric 3D CAD, PCBs, MuJoCo physics, FEA & C/Rust firmware live in T3 Code"
+  icon_small: "./assets/icon.svg"
+  icon_large: "./assets/icon.png"
+  brand_color: "#D97757"
+  default_prompt: "Use $open3dbuilds to design a desk phone stand and open it in T3 Build Studio."
+policy:
+  allow_implicit_invocation: true

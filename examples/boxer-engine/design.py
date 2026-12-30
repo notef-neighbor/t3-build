@@ -440,7 +440,7 @@ def build(d):
         cq.Workplane("XZ")
         .workplane(offset=-1.8)
         .center(0.0, Zc)
-        .rect(2.0 * R_crank + 7.6, 8.6)
+        .rect(2.0 * R_crank + 7.6, 9.4)
         .extrude(1.8)
     )
     # Right crankpin: Y in [-5.4, 0.2] (conrod_right rides at Y in [-4.3, -0.7])
@@ -702,7 +702,7 @@ def build(d):
     # Assembly Steps for Build it tab
     d.supplies = ["Epoxy suitable for the printed parts.", "0.4, 0.6 and 0.9 mm spacers."]
     d.step(
-        "Print both rods flat in PETG. Remove supports and dry-fit the journals. Leave the cylinders and heads loose.",
+        "Print both rods flat in PETG (no supports needed). Remove slicer supports from the crankcase, cylinders, pistons, crankshaft, and flywheel, then dry-fit the journals.",
         "crankcase", "crankshaft", "conrod_left", "conrod_right",
     )
     d.step(

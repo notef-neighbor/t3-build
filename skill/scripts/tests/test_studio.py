@@ -1563,15 +1563,20 @@ class CarrierTest(BrowserCase):
         page("click", sel="#btn-dl-menu")
         page.wait("circuitFailed()")
         self.assertEqual(page.js(build), [["blocked"], bad])
+        self.assertIn("SHORT CIRCUIT", page.js("[...document.querySelectorAll('#dl-menu a')].find(a => a.href.endsWith('jlcpcb_order_pack.zip')).querySelector('span').textContent"))
+        self.assertEqual(page.js("[...document.querySelectorAll('#dl-menu a')].find(a => a.href.endsWith('jlcpcb_order_pack.zip')).getAttribute('download')"), "INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip")
         page("click", sel="[data-tab=pcb]")
         page.wait("tools.pcbGen?.generated")
         self.assertEqual(page.js(board), [True, bad])
+        self.assertEqual(page.js("document.querySelector('#pcb-mfg-links a').getAttribute('download')"), "INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip")
         self.simulated("pass")
         # Somebody repairs the board and simulates it on this page.
         page.js("circuitDone('pcb', '', { ...tools.boardSim, verdict: 'pass', checks: [] })")
         self.assertEqual(page.js(board), [False, good])
+        self.assertEqual(page.js("document.querySelector('#pcb-mfg-links a').getAttribute('download')"), "jlcpcb_order_pack.zip")
         page("click", sel="[data-tab=build]")
         self.assertEqual(page.js(build), [["primary"], good])
+        self.assertEqual(page.js("[...document.querySelectorAll('#dl-menu a')].find(a => a.href.endsWith('jlcpcb_order_pack.zip')).getAttribute('download')"), "jlcpcb_order_pack.zip")
 
     def test_labels_are_japanese_for_a_japanese_model(self):
         page = self.page

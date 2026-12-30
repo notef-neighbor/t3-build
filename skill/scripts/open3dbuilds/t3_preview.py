@@ -333,11 +333,18 @@ def _order_download(pcb, mfg, circuit, lang):
     circuit_failed = sim.get("verdict") == "fail" and (
         not sim.get("board") or not names or sim["board"] in names
     )
+    circuit_shorted = circuit_failed and any(
+        c.get("id") == "power_short" and c.get("status") == "fail"
+        for c in (sim.get("checks") or [])
+    )
     pcb_blocked = circuit_failed or mfg.get("packReady") is False
     circuit_warning = ("⚠️ 回路エラー — 通電・発注禁止（調査用 ZIP）" if lang == "ja"
                        else "⚠️ Circuit Fail — Do not order (Inspect ZIP)")
     preflight_warning = ("⚠️ 基板チェック未通過 — 確認用 ZIP" if lang == "ja"
                          else "⚠️ DRC/Preflight Fail — Inspect ZIP only")
+    short_desc = ("電源が短絡しています。通電・発注しないでください" if lang == "ja"
+                  else "SHORT CIRCUIT — do not power or order this board")
+    normal_desc = "Gerbers, LCSC BOM, Pick & Place CPL & KiCad project"
     return {
         "path": "pcb_mfg/jlcpcb_order_pack.zip",
         "url": "/artifact/pcb_mfg/jlcpcb_order_pack.zip",
@@ -347,7 +354,9 @@ def _order_download(pcb, mfg, circuit, lang):
         "label": circuit_warning if circuit_failed else preflight_warning if pcb_blocked else "JLCPCB Order Pack (ZIP)",
         "circuitWarning": circuit_warning,
         "preflightWarning": preflight_warning,
-        "desc": "Gerbers, LCSC BOM, Pick & Place CPL & KiCad project",
+        "shortDesc": short_desc,
+        "normalDesc": normal_desc,
+        "desc": short_desc if circuit_shorted else normal_desc,
     }
 
 
@@ -1930,13 +1939,31 @@ gl.bindVertexArray(null);
 // Stress GPU cache --------------------------------------------------------------------------
 const stressCache = new Map();
 let exaggerateBending = true;
-const bendScale = () => exaggerateBending ? 6.0 : 0.0;
+// Cap exaggerated deflection to ~15% of part diagonal so large deflections stay legible instead of looking snapped.
+const bendScale = (st) => {
+  if (!exaggerateBending) return 0.0;
+  if (!st || !st.v || !st.d || !st.v.length) return 6.0;
+  if (st._maxBendScale == null) {
+    let mnX = 1e9, mnY = 1e9, mnZ = 1e9, mxX = -1e9, mxY = -1e9, mxZ = -1e9, maxD = 0;
+    for (let i = 0; i < st.v.length; i += 3) {
+      const x = st.v[i], y = st.v[i + 1], z = st.v[i + 2];
+      if (x < mnX) mnX = x; if (x > mxX) mxX = x;
+      if (y < mnY) mnY = y; if (y > mxY) mxY = y;
+      if (z < mnZ) mnZ = z; if (z > mxZ) mxZ = z;
+      const dm = Math.hypot(st.d[i], st.d[i + 1], st.d[i + 2]);
+      if (dm > maxD) maxD = dm;
+    }
+    const span = Math.hypot(mxX - mnX, mxY - mnY, mxZ - mnZ) || 1;
+    st._maxBendScale = maxD > 1e-6 ? Math.min(6.0, (span * 0.15) / maxD) : 6.0;
+  }
+  return st._maxBendScale;
+};
 // Stress of the reddest color. It is below the peak, so that a single hot corner does not leave everything else blue.
 const colorTop = st => Math.max(st.p95 * 1.35, st.peak * 0.55, 0.01);
 function getStressGpu(st) {
   const key = st.id + ':' + (exaggerateBending ? '6' : '0');
   if (stressCache.has(key)) return stressCache.get(key);
-  const scale = bendScale();
+  const scale = bendScale(st);
   const vmax = colorTop(st);
   const def = new Float32Array(st.v.length);
   for (let i=0;i<st.v.length;i++) def[i] = st.v[i] + st.d[i] * scale;
@@ -2664,7 +2691,7 @@ function partMatrix(p) {
 // A strength tab shows nothing but its own mesh, so nothing else can be meant. The ray meets the mesh as it is drawn,
 // bent, and the place is given on the part as it was designed.
 function pickStudy(st, { ro, rd, fwd }) {
-  const bend = bendScale(), at = (i, k) => st.v[i+k] + st.d[i+k] * bend;
+  const bend = bendScale(st), at = (i, k) => st.v[i+k] + st.d[i+k] * bend;
   let best = null;
   for (let i=0;i<st.f.length;i+=3) {
     const [a, b, c] = [0,1,2].map(j => { const n = st.f[i+j]*3; return [at(n,0), at(n,1), at(n,2)]; });
@@ -3731,14 +3758,19 @@ function renderDrawer() {
           const warning = d.group !== 'pcb' ? '' : circuitFailed() ? d.circuitWarning
             : d.blocked ? d.label : pcbPack()?.packReady === false ? d.preflightWarning : '';
           const label = esc(warning || d.label);
+          const desc = d.group === 'pcb' && typeof circuitShorted === 'function' && circuitShorted()
+            ? (d.shortDesc || SHORTED()) : (d.normalDesc || d.desc || '');
           const style = warning ? 'blocked' : i === 0 || d.primary ? 'primary' : '';
+          const dlAttr = d.group === 'pcb'
+            ? ` download="${circuitFailed() ? 'INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip' : 'jlcpcb_order_pack.zip'}"`
+            : ' download';
           if (DATA.liveServer) {
-            return `<a class="dl-item ${style}" href="${esc(href)}" download><b>${label}</b><span>${esc(d.desc || '')}</span></a>`;
+            return `<a class="dl-item ${style}" href="${esc(href)}"${dlAttr}><b>${label}</b><span>${esc(desc)}</span></a>`;
           }
           if (isKit(d)) {
             return `<button type="button" class="dl-item primary" id="dl-offline-kit"><b>${esc(d.label)}</b><span>${esc(d.desc || '')}</span></button>`;
           }
-          return `<div class="dl-item disabled ${warning ? 'blocked' : ''}"><b>${label}</b><span>${esc(d.desc || 'Open in Studio to download')}</span></div>`;
+          return `<div class="dl-item disabled ${warning ? 'blocked' : ''}"><b>${label}</b><span>${esc(desc || 'Open in Studio to download')}</span></div>`;
         }).join('') + (DATA.liveServer
           ? ''
           : hasOfflineKit
@@ -3746,13 +3778,25 @@ function renderDrawer() {
             : '<div class="caption" style="padding:4px 8px;margin:0">Run <code>t3build studio</code> to enable direct file downloads.</div>')
       : `<div class="caption" style="padding:6px 8px;margin:0">Build once (<code>t3build build</code>) to generate ${hasBed ? '3MF' : 'DXF'}, STEP &amp; kit files.</div>`;
 
+    const groupedBuy = new Map();
+    for (const p of DATA.parts.filter(x => x.process === 'buy')) {
+      const mat = p.material && !/^(PLA|PETG|TPU|ABS|ASA|Nylon|Resin)$/i.test(p.material) ? p.material : '';
+      const key = `${(p.label || p.id || '').trim().toLowerCase()}|${mat.toLowerCase()}`;
+      const prev = groupedBuy.get(key);
+      if (prev) prev.count += 1;
+      else groupedBuy.set(key, { label: mat && !(p.label || '').toLowerCase().includes(mat.toLowerCase()) ? `${p.label} (${mat})` : p.label, rawLabel: (p.label || '').trim().toLowerCase(), count: 1 });
+    }
+    const buyLabels = new Set([...groupedBuy.values()].map(g => g.rawLabel));
+    const supplyItems = (DATA.supplies || [])
+      .map(s => typeof s === 'string' ? { label: s.trim(), qty: '' } : { label: String(s.label || s.name || s).trim(), qty: s.qty != null ? String(s.qty) : '' })
+      .filter(s => s.label && !buyLabels.has(s.label.toLowerCase()));
     const buyItems = [
-      ...(DATA.supplies || []).map(s => typeof s === 'string' ? { label: s, qty: '' } : { label: s.label || s.name || String(s), qty: s.qty || '' }),
-      ...DATA.parts.filter(p => p.process === 'buy').map(p => ({ label: p.label, qty: p.material })),
+      ...[...groupedBuy.values()].map(g => ({ label: g.label, qty: `×${g.count}` })),
+      ...supplyItems.map(s => ({ label: s.label, qty: s.qty })),
     ];
     const shopHtml = `<div class="shop-box"><h4>Shopping list</h4>${
       buyItems.length
-        ? buyItems.map(b => `<div class="kv"><span>${esc(b.label)}</span><b>${esc(b.qty || '1')}</b></div>`).join('')
+        ? buyItems.map(b => `<div class="kv"><span>${esc(b.label)}</span>${b.qty ? `<b>${esc(b.qty)}</b>` : ''}</div>`).join('')
         : `<div class="caption" style="margin:0">No purchased hardware declared${cutParts.length ? '' : ' — 100% 3D printed parts'}.</div>`
     }</div>`;
 

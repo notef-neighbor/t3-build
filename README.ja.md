@@ -43,7 +43,7 @@
    ```bash
    t3build update skill
    ```
-   *(旧バージョンからの初回更新のみ、上の `install.sh` 1 行コマンドを再実行してください。以降は Studio 上部バーと `t3build doctor` で新バージョンを自動通知します。)*
+   *(Studio 上部バーと `t3build doctor` が新バージョンを自動通知します。`v0.1.x` からの初回更新のみ、上の `install.sh` / `install.ps1` 1 行コマンドを一度再実行してください。)*
 
 2. **環境チェック**
    ```bash

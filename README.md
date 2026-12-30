@@ -92,7 +92,7 @@ No 3D printer yet? Export `.3mf`, `.stl`, or `.step` in 1 click and upload direc
 1. **T3 Build Skill & CLI** (`t3build` / `open3dbuilds`) symlinked for Claude, Codex/GPT, and Gemini in T3 Code
 2. **Isolated Python 3.12 CAD + FEA + Physics Engine** (`uv`, CadQuery, Manifold3D, trimesh, gmsh, scikit-fem, **MuJoCo 4.2**)
 3. **Sculta** native binary + `sculta-mcp` (from official GitHub releases)
-4. **ngspice** SPICE circuit simulator (Homebrew on macOS; `apt-get install ngspice` on Linux)
+4. **ngspice** SPICE circuit simulator (auto-installed via Homebrew on macOS; on Linux, `install.sh` prints the `apt-get install ngspice` command to run manually)
 5. **Code-to-PCB Engine** (`t3-pcb`, compiled offline with the Rust standard library — zero external crates, zero Node.js)
 6. **EasyEDA Pro API skill** (for live ECAD bridge)
 

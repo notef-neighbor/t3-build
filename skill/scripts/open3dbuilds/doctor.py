@@ -311,4 +311,15 @@ def update(components: list[str] | None = None) -> dict:
         results["easyeda"] = _update_easyeda_skill()
     if "pcb" in wanted and "skill" not in wanted:
         results["pcb"] = _install_pcb_gen()
-    return {"ok": all(v.get("ok") for v in results.values()), "updated": results, "doctor": doctor()}
+    diag = None
+    if "skill" in wanted and results.get("skill", {}).get("ok") and results["skill"].get("path"):
+        fresh_cli = Path(results["skill"]["path"]) / "scripts" / "cli.py"
+        if fresh_cli.is_file():
+            env = {**os.environ, "T3_BUILD_NO_UPDATE_CHECK": "1"}
+            proc = subprocess.run([sys.executable, str(fresh_cli), "doctor"], capture_output=True, text=True, timeout=30, env=env, check=False)
+            if proc.returncode == 0:
+                try:
+                    diag = json.loads(proc.stdout)
+                except ValueError:
+                    diag = None
+    return {"ok": all(v.get("ok") for v in results.values()), "updated": results, "doctor": diag if isinstance(diag, dict) else doctor()}

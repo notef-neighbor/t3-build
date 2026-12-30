@@ -97,8 +97,8 @@ def build(d):
     d.part("cup_pad", make_coaster(), label="Pen Cup Pad", color="#4e9f8e", explode=(0, 0, 58),
            roughness=0.75, note="Soft accent base pad.")
 
-    d.drive("Tilt phone angle", 20, seconds=3.2, samples=21)
-    d.move("phone_backrest", axis=(1, 0, 0), pivot=(HINGE_X, HINGE_Y, HINGE_Z), degrees=20)
+    d.drive("Tilt phone angle", 12, seconds=3.2, samples=21)
+    d.move("phone_backrest", axis=(1, 0, 0), pivot=(HINGE_X, HINGE_Y, HINGE_Z), degrees=12)
 
     d.step("Print the five parts as oriented without supports.", "base_tray", "phone_backrest", "hinge_pin", "pin_collar", "cup_pad")
     d.step("Drop the teal accent pad into the bottom of the pen cup.", "base_tray", "cup_pad")

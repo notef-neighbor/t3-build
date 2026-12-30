@@ -37,31 +37,31 @@ def make_dustpan():
 
 
 def make_brush_back():
-    # Matching mini hand-brush body resting neatly above the pan
+    # Matching mini hand-brush body seated cleanly in the pan
     grip = (
-        cq.Workplane("XY", origin=(0, -12, 28.0))
+        cq.Workplane("XY", origin=(0, -12, 22.4))
         .box(76.0, 22.0, 14.0, centered=(True, True, False))
         .edges("|Z").fillet(8.0)
         .edges(">Z").chamfer(1.5)
     )
     stem = (
-        cq.Workplane("XY", origin=(0, 30, 28.0))
+        cq.Workplane("XY", origin=(0, 30, 22.4))
         .box(16.0, 66.0, 14.0, centered=(True, True, False))
         .edges("|Z").fillet(7.0)
         .edges(">Z").chamfer(1.5)
     )
-    hole = cq.Workplane("XY", origin=(0, 54, 26.0)).circle(3.5).extrude(20.0)
+    hole = cq.Workplane("XY", origin=(0, 54, 20.4)).circle(3.5).extrude(20.0)
     # Open socket faces up on the plate. Both grip and stem share the same flat top.
-    socket = cq.Workplane("XY", origin=(0, -12, 30)).box(64.4, 10.4, 6)
+    socket = cq.Workplane("XY", origin=(0, -12, 24.4)).box(64.4, 10.4, 6)
     return grip.union(stem).cut(hole).cut(socket)
 
 
 def make_bristles():
     # A 4 mm spine carries 35 flexible, 1 mm thick sweeping fins.
-    head = cq.Workplane("XY", origin=(0, -12, 17.9)).box(69, 10, 19.8)
-    slots = (cq.Workplane("XY", origin=(0, -12, 7))
+    head = cq.Workplane("XY", origin=(0, -12, 12.3)).box(69, 10, 19.8)
+    slots = (cq.Workplane("XY", origin=(0, -12, 1.4))
              .rarray(2, 1, 34, 1).rect(1, 12).extrude(16.8))
-    tongue = cq.Workplane("XY", origin=(0, -12, 30.3)).box(64, 10, 5)
+    tongue = cq.Workplane("XY", origin=(0, -12, 24.7)).box(64, 10, 5)
     return head.cut(slots).union(tongue)
 
 

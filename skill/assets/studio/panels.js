@@ -358,18 +358,24 @@ function takeBoardSim(res) {
 const CIRCUIT_WARNING = T('⚠️ 回路エラー — 通電・発注禁止（調査用 ZIP）', '⚠️ Circuit Fail — Do not order (Inspect ZIP)');
 const PREFLIGHT_WARNING = T('⚠️ 基板チェック未通過 — 確認用 ZIP', '⚠️ DRC/Preflight Fail — Inspect ZIP only');
 const orderWarning = () => circuitFailed() ? CIRCUIT_WARNING : pcbPack()?.packReady === false ? PREFLIGHT_WARNING : '';
+const circuitShorted = () => circuitFailed() && (tools.boardSim?.checks || []).some(isShort);
 const ORDER_PACK = 'JLCPCB Order Pack (ZIP)';
+const ORDER_FILE = () => circuitFailed() ? 'INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip' : 'jlcpcb_order_pack.zip';
 // `Build it` was drawn with what the page knew when it was loaded. Its link follows every later result.
 function paintOrderLink() {
   const d = (DATA.downloads || []).find(q => q.group === 'pcb');
   if (!d) return;
   // Without the state of the pack, a link that was blocked at the start is not declared good.
   const warning = orderWarning() || (d.blocked && !pcbPack() ? PREFLIGHT_WARNING : '');
-  Object.assign(d, { blocked: Boolean(warning), primary: !warning, label: warning || ORDER_PACK });
+  const desc = circuitShorted() ? (d.shortDesc || SHORTED()) : (d.normalDesc || d.desc || '');
+  Object.assign(d, { blocked: Boolean(warning), primary: !warning, label: warning || ORDER_PACK, desc });
   const link = [...document.querySelectorAll('#dl-menu a.dl-item')].find(a => a.getAttribute('href') === d.url);
   if (!link) return;
   link.classList.toggle('blocked', d.blocked); link.classList.toggle('primary', d.primary);
+  link.setAttribute('download', ORDER_FILE());
   link.querySelector('b').textContent = d.label;
+  const sub = link.querySelector('span');
+  if (sub) sub.textContent = desc;
 }
 // The agent may have simulated the board since this page was opened.
 async function loadBoardSim() {
@@ -471,7 +477,8 @@ function paintPcbGen() {
   other.hidden = !hasBoard() || !packBoard() || packBoard() === pcbName();
   if (!other.hidden) other.textContent = T(`下の図と製造データは別の基板 ${packBoard()} のものです。`, `The drawing and files below belong to another board, ${packBoard()}.`);
   const pills = [];
-  if (f.jlcpcbOrderPack) pills.push(`<a class="dl-pill ${orderWarning() ? 'blocked' : ''}" href="${esc(f.jlcpcbOrderPack.url)}" download="jlcpcb_order_pack.zip">${orderWarning() || ORDER_PACK}</a>`);
+  const warn = orderWarning();
+  if (f.jlcpcbOrderPack) pills.push(`<a class="dl-pill ${warn ? 'blocked' : ''}" href="${esc(f.jlcpcbOrderPack.url)}" download="${ORDER_FILE()}">${warn || ORDER_PACK}</a>`);
   if (f.kicadPcb) pills.push(`<a class="dl-pill sec" href="${esc(f.kicadPcb.url)}" download="${esc(baseName(f.kicadPcb))}">KiCad PCB</a>`);
   if (f.gerbersZip) pills.push(`<a class="dl-pill sec" href="${esc(f.gerbersZip.url)}" download="gerbers.zip">Gerbers</a>`);
   if (f.bomCsv) pills.push(`<a class="dl-pill sec" href="${esc(f.bomCsv.url)}" download="bom_jlcpcb.csv">BOM CSV</a>`);

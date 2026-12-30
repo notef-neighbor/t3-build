@@ -152,6 +152,41 @@ class CommandLine(unittest.TestCase):
             cli.main(["--help"])
         self.assertRegex(out.getvalue(), r"(?s)\n    easyeda .*\n    sculta ")
 
+    def test_replay_scrubs_paths_in_all_events(self):
+        from open3dbuilds.live import Live
+
+        home = str(Path.home().resolve())
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            live = Live(proj)
+            live.create()
+            live.emit("run.start", run=1, t=1.0)
+            live.emit(
+                "run.end",
+                run=1,
+                ok=False,
+                t=2.0,
+                error={"message": f"missing {home}/secret/part.step", "file": f"{proj}/design.py", "source": "secret_code()"},
+            )
+            live.emit("note", id="n1", text=f"Publish failed: FileNotFoundError: '{home}/secret/part.step'")
+            live.emit("run.start", run=2, t=3.0)
+            out = Path(tmp) / "replay.html"
+            cli.replay(live, out)
+            html = out.read_text(encoding="utf-8")
+            self.assertNotIn(home, html)
+            self.assertNotIn(str(proj.resolve()), html)
+            self.assertNotIn("secret_code()", html)
+            blob = html.split('<script id="replay" type="application/json">', 1)[1].split("</script>", 1)[0]
+            payload = json.loads(blob)
+            events = payload["events"]
+            err = next(e["error"] for e in events if e.get("type") == "run.end" and e.get("run") == 1)
+            self.assertEqual(err["file"], "<project>/design.py")
+            self.assertEqual(err["message"], "missing ~/secret/part.step")
+            note = next(e["text"] for e in events if e.get("type") == "note")
+            self.assertIn("~/secret/part.step", note)
+            self.assertTrue(any(e.get("type") == "run.end" and e.get("run") == 2 and e.get("ok") is False for e in events))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

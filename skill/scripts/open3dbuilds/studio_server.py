@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -427,6 +428,8 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
 
 
 def serve_studio(project: Path, port: int = 0):
+    if hasattr(signal, "SIGPIPE") and threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     project = Path(project).resolve()
     live = Live(project)
     live.root.mkdir(parents=True, exist_ok=True)

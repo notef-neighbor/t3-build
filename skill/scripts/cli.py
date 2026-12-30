@@ -394,7 +394,29 @@ def replay(live, target):
     keep += ("checks", "motion", "plates", "release", "note", "note.read", "note.done")
     raw_events = [{k: v for k, v in e.items() if k not in ("n", "pid")} for e in live.events(*keep)]
     proj_str = str(live.project.resolve())
+    proj_raw = str(live.project)
+    proj_aliases = [proj_str, proj_raw]
+    if proj_str.startswith("/private/"):
+        proj_aliases.append(proj_str[len("/private"):])
     home_str = str(Path.home().resolve())
+    home_raw = str(Path.home())
+    replacements = [
+        *((p, "<project>") for p in dict.fromkeys(proj_aliases) if p),
+        *((h, "~") for h in dict.fromkeys((home_str, home_raw)) if h),
+    ]
+
+    def _scrub(obj):
+        if isinstance(obj, str):
+            for old, new in replacements:
+                if old in obj:
+                    obj = obj.replace(old, new)
+            return obj
+        if isinstance(obj, list):
+            return [_scrub(item) for item in obj]
+        if isinstance(obj, dict):
+            return {k: _scrub(v) for k, v in obj.items()}
+        return obj
+
     events = []
     open_runs = {}
     for ev in raw_events:
@@ -403,15 +425,10 @@ def replay(live, target):
         if cleaned.get("type") == "run.end":
             open_runs.pop(cleaned.get("run"), None)
             if isinstance(cleaned.get("error"), dict):
-                err = {k: v for k, v in cleaned["error"].items() if k != "source"}
-                for field in ("message", "file", "where"):
-                    if isinstance(err.get(field), str):
-                        val = err[field].replace(proj_str, "<project>").replace(home_str, "~")
-                        err[field] = val
-                cleaned["error"] = err
+                cleaned["error"] = {k: v for k, v in cleaned["error"].items() if k != "source"}
         elif cleaned.get("type") == "run.start":
             open_runs[cleaned.get("run")] = cleaned
-        events.append(cleaned)
+        events.append(_scrub(cleaned))
     for run_id, start_ev in open_runs.items():
         events.append({"type": "run.end", "run": run_id, "ok": False, "t": start_ev.get("t", 0)})
     names = set(re.findall(r'"(?:mesh|removed|added)":"([0-9a-f]{20})"', live.log.read_text("utf-8")))

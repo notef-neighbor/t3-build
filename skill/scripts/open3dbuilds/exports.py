@@ -413,19 +413,28 @@ def plates(lines, d, report, t):
     if d.settings.get("embedSettings") and any(
         p.info.get("setup") and p.info.get("bed") for p in d.parts.values()
     ):
-        has_layers = any(
-            p.info.get("bed")
+        layer_fit = [
+            p.info["setup"]["layer"] <= m["nozzle"] * 0.8 + 1e-9
+            for p in d.parts.values()
+            if p.info.get("bed")
             and isinstance(p.info.get("setup"), dict)
             and p.info["setup"].get("layer")
-            and p.info["setup"]["layer"] <= m["nozzle"] * 0.8 + 1e-9
-            for p in d.parts.values()
-        )
-        if has_layers:
+        ]
+        if layer_fit and all(layer_fit):
             lines.append(
                 t(
                     "3MF 附有逐件壁数和填充建议。拓竹及 Orca 格式另含合适的层高范围。导入后核对参数，若未生效请按下表设置。",
                     "The 3MF files include walls and infill per part, and layer heights for Bambu Studio and "
                     "OrcaSlicer. Check them after importing, and enter the values below if they were not read.",
+                )
+            )
+        elif any(layer_fit):
+            lines.append(
+                t(
+                    "3MF 附有逐件壁数和填充建议。未超出喷嘴上限的零件另含层高范围；超出上限的零件已省略层高，请在切片软件中手动调整。",
+                    "The 3MF files include walls and infill per part, plus layer heights for parts within the "
+                    "nozzle limit (layer heights exceeding the nozzle limit were omitted — adjust those "
+                    "manually in your slicer).",
                 )
             )
         else:

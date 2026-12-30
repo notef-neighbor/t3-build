@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 import re
+import signal
 import sys
 import tempfile
 import unittest
@@ -40,10 +41,13 @@ class SurfaceTest(unittest.TestCase):
         import cadquery as cq
 
         case = dict(young=2400, poisson=0.35, size=3, fixed="-x", loaded="+x", force=(0, 0, -10))
+        sig_before = signal.getsignal(signal.SIGPIPE) if hasattr(signal, "SIGPIPE") else None
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "beam.step"
             cq.Workplane("XY").box(12, 6, 4).export(str(path))
             _, data = stress.solve(path, case, 288)
+        if hasattr(signal, "SIGPIPE"):
+            self.assertEqual(signal.getsignal(signal.SIGPIPE), sig_before)
         faces = data["faces"]
         edges = Counter((a, b) for face in faces for a, b in zip(face, np.roll(face, -1)))
         self.assertTrue(edges)

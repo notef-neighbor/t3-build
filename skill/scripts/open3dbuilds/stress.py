@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import signal
+import threading
 
 import numpy as np
 
@@ -15,6 +17,10 @@ def tetrahedra(path, size):
     except ImportError as exc:
         raise ValueError("Strength studies need the packages gmsh and scikit-fem") from exc
 
+    # gmsh.initialize() resets POSIX SIGPIPE from Python's SIG_IGN to SIG_DFL, which can
+    # terminate the process with exit 141 when an HTTP/Studio socket closes later in-process.
+    save_sigpipe = hasattr(signal, "SIGPIPE") and threading.current_thread() is threading.main_thread()
+    prev_sigpipe = signal.getsignal(signal.SIGPIPE) if save_sigpipe else None
     gmsh.initialize([], readConfigFiles=False, interruptible=False)
     try:
         gmsh.option.setNumber("General.Terminal", 0)
@@ -33,7 +39,11 @@ def tetrahedra(path, size):
         order = np.argsort(ids)
         return xyz.reshape(-1, 3), order[np.searchsorted(ids[order], elements.reshape(-1, 4))]
     finally:
-        gmsh.finalize()
+        try:
+            gmsh.finalize()
+        finally:
+            if save_sigpipe and prev_sigpipe is not None:
+                signal.signal(signal.SIGPIPE, prev_sigpipe)
 
 
 def patch(mesh, selector):

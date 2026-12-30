@@ -629,9 +629,8 @@ class TestPcbGen(unittest.TestCase):
                 self.assertEqual(pcb.count("(pad "), count)
                 self.assertIn(expected, pcb)
                 if kind == "dip":
-                    self.assertIn("(drill 0.85)", pcb)
-                    self.assertIn("(size 1.6 1.6)", pcb)
-                    self.assertIn("C0.850000", (Path(result["files"]["gerberDir"]) / "drill-L1-L2.drl").read_text())
+                    self.assertEqual(pcb.count("(size 1.7 1.7) (drill 1)"), 40)
+                    self.assertIn("C1.000000", (Path(result["files"]["gerberDir"]) / "drill-L1-L2.drl").read_text())
                 if kind == "custom":
                     self.assertIn('(pad "7" smd rect (at -1.250000 -0.750000 37)', pcb)
                     data = json.loads(Path(result["files"]["circuitJson"]).read_text())
@@ -643,6 +642,127 @@ class TestPcbGen(unittest.TestCase):
                 if kind == "qfn":
                     self.assertIn('(pad "17" smd rect', pcb)
                     self.assertIn("(size 1.2 1.5)", pcb)
+
+    def test_drill_overrides_and_fabrication_limits(self):
+        for kind in ("dip", "pinheader"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                part = dict(name="J", type=kind, pinCount=2, lcsc="C998", drillMm=1.1, padDiameterMm=1.4)
+                spec = dict(components=[part], traces=[{"from": ".J > .pin1", "to": ".J > .pin2"}])
+                res = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+                self.assertTrue(res["packReady"], res["preflightIssues"])
+                self.assertEqual(Path(res["files"]["kicadPcb"]).read_text().count("(size 1.4 1.4) (drill 1.1)"), 2)
+                for drill in (0, 0.29, 1.101, 1.4, -1, None):
+                    part["drillMm"] = drill
+                    with self.assertRaisesRegex(ValueError, "drill|annular"):
+                        pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            for part, reason in (
+                (dict(type="custom", pads=[dict(w=1, h=1, drill=0.01)]), "0.30"),
+                (dict(type="custom", pads=[dict(w=2, h=1, drill=0.99)]), "annular ring"),
+                (dict(type="hole", diameter=0.29), "0.30"),
+            ):
+                with self.subTest(part=part), self.assertRaisesRegex(ValueError, reason):
+                    pcb_gen.generate_pcb(Path(tmp), spec={"components": [dict(part, name="A")]},
+                                         enclosure=False, simulate=False)
+
+    def test_npth_pad_clearance_boundary_and_reroute(self):
+        parts = [dict(name=ref, type="pinheader", pinCount=1, pcbX=x, lcsc="C998")
+                 for ref, x in (("J1", -6), ("J2", 6))]
+        parts.append(dict(name="H1", type="hole", diameter=2, pcbX=-6))
+        spec = dict(components=parts, clearanceMm=0.15, gridMm=0.1,
+                    traces=[{"from": ".J1 > .pin1", "to": ".J2 > .pin1", "widthMm": 0.2}])
+        with tempfile.TemporaryDirectory() as tmp:
+            for gap, clearance, ready in ((0.24, 0.15, False), (0.25, 0.15, True), (0.25, 0.30, False)):
+                spec["clearanceMm"] = clearance
+                parts[-1]["pcbY"] = 1 + 0.85 + gap
+                res = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+                self.assertEqual(res["packReady"], ready, res["preflightIssues"])
+                self.assertEqual(any("NPTH pad clearance" in w for w in res["drcWarnings"]), not ready)
+            # A straight path would leave 0.20 mm to the hole. Both layers must detour.
+            parts[-1].update(pcbX=0, pcbY=1.3)
+            spec["clearanceMm"] = 0.15
+            res = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+            self.assertTrue(res["packReady"], res["preflightIssues"])
+            records = json.loads(Path(res["files"]["circuitJson"]).read_text())
+            route = next(r["route"] for r in records if r["type"] == "pcb_trace")
+            self.assertLess(min(p["y"] for p in route), 16)
+            for drill, y, reason in ((0.29, 12, "minimum drill"), (0.36, 12, "annular ring"),
+                                     (0.3, 15.8, "NPTH copper clearance")):
+                via = dict(type="pcb_via", outer_diameter=0.65, hole_diameter=drill, x=24, y=y)
+                Path(res["files"]["circuitJson"]).write_text(json.dumps(records + [via]))
+                report = pcb_gen.preflight(Path(tmp))
+                self.assertFalse(report["packReady"])
+                self.assertIn(reason, str(report["issues"]))
+
+    def test_body_overlap_requires_explicit_opt_in(self):
+        u = dict(name="U1", type="soic", pinCount=8, lcsc="C998", noConnect=list(range(2, 8)))
+        cap = dict(name="C1", type="capacitor", value="100nF", lcsc="C14663", pcbRotation=90)
+        spec = dict(components=[u, cap], traces=[{"from": ".U1 > .pin1", "to": ".C1 > .pin2"},
+                                                 {"from": ".U1 > .pin8", "to": ".C1 > .pin1"}])
+        with tempfile.TemporaryDirectory() as tmp:
+            for allow in (False, True):
+                cap["allowOverlap"] = allow
+                result = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+                self.assertEqual(result["packReady"], allow, result["preflightIssues"])
+                if not allow:
+                    self.assertIn("body overlap: U1 and C1", str(result["preflightIssues"]))
+            for bad in (None, 1, "true"):
+                cap["allowOverlap"] = bad
+                with self.assertRaisesRegex(ValueError, "allowOverlap"):
+                    pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+            cap.update(allowOverlap=True, pcbX=-2.7, pcbY=1.905)
+            result = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+            self.assertIn("short circuit", str(result["preflightIssues"]))
+
+    def test_dnp_keeps_copper_and_excludes_assembly(self):
+        spec = copy.deepcopy(pcb_gen.BOARD_TEMPLATES["sensor_breakout"])
+        header = spec["components"][0]
+        header.pop("lcsc")
+        with tempfile.TemporaryDirectory() as tmp:
+            for dnp in (False, True):
+                header["dnp"] = dnp
+                result = pcb_gen.generate_pcb(Path(tmp), spec=spec, enclosure=False, simulate=False)
+                self.assertEqual(result["packReady"], dnp, result["preflightIssues"])
+            self.assertEqual(result["dnpParts"], ["J_I2C"])
+            self.assertEqual(result["unverifiedParts"], [])
+            records = json.loads(Path(result["files"]["circuitJson"]).read_text())
+            self.assertTrue(next(r["dnp"] for r in records if r.get("name") == "J_I2C"))
+            self.assertEqual(sum(r.get("pcb_port_id", "").startswith("J_I2C.") for r in records), 4)
+            with zipfile.ZipFile(result["files"]["jlcpcbOrderPack"]) as pack:
+                for name in ("bom_jlcpcb.csv", "cpl_jlcpcb.csv"):
+                    self.assertNotIn(b"J_I2C", pack.read(name))
+            self.assertTrue(pcb_gen.preflight(Path(tmp))["packReady"])
+
+    def test_spec_key_typos_never_use_defaults(self):
+        spec = copy.deepcopy(pcb_gen.BOARD_TEMPLATES["sensor_breakout"])
+        with tempfile.TemporaryDirectory() as tmp:
+            for key in ("widthmm", "heightmm", "width", "height", "gridmm", "tracewidthmm", "powerwidthmm"):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                    pcb_gen.generate_pcb(Path(tmp), spec={**spec, key: 2.0}, enclosure=False, simulate=False)
+            spec["traces"][0]["widthmm"] = 2
+            path = Path(tmp) / "custom.json"
+            path.write_text(json.dumps(spec))
+            with self.assertRaisesRegex(ValueError, r"traces\[0\].widthmm.*widthMm"):
+                pcb_gen.generate_pcb(Path(tmp), board_file=path, enclosure=False, simulate=False)
+
+    def test_switching_board_names_backs_up_previous_spec(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "pcb_mfg/board_spec.json"
+            custom = root / "custom.json"
+            custom.write_text(json.dumps(dict(pcb_gen.BOARD_TEMPLATES["sensor_breakout"], name="mine")))
+            pcb_gen.generate_pcb(root, board_file=custom, enclosure=False, simulate=False)
+            pcb_gen.generate_pcb(root, board_file=spec, enclosure=False, simulate=False)
+            self.assertEqual(list(spec.parent.glob("board_spec.json.bak-*")), [])
+            with self.assertRaises(ValueError):
+                pcb_gen.generate_pcb(root, spec={"name": "invalid", "components": []}, enclosure=False, simulate=False)
+            self.assertEqual(spec.read_bytes(), custom.read_bytes())
+            pcb_gen.generate_pcb(root, enclosure=False, simulate=False)
+            default_data = spec.read_bytes()
+            pcb_gen.generate_pcb(root, board_file=custom, enclosure=False, simulate=False)
+            self.assertCountEqual([p.read_bytes() for p in spec.parent.glob("board_spec.json.bak-*")],
+                                  [custom.read_bytes(), default_data])
+            self.assertEqual(spec.read_bytes(), custom.read_bytes())
 
     def test_power_widths_and_explicit_overrides(self):
         parts = [dict(name=name, type="pinheader", pinCount=4, pcbX=x, lcsc="C124378", pcbRotation=90,

@@ -14,7 +14,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import __version__, circuit, easyeda, environment, pcb_gen, sculta_bridge
+from . import __version__, environment
 
 UPDATE_REPO = os.environ.get("T3_BUILD_REPO") or "https://github.com/notef-neighbor/t3-build.git"
 UPDATE_VERSION_URL = os.environ.get("T3_BUILD_VERSION_URL") or (
@@ -83,14 +83,15 @@ def _probe_engine_packages(py: Path | None) -> dict:
     if not py:
         return {"ok": False, "packages": {}}
     code = (
-        "import importlib, json\n"
-        "mods = ['cadquery', 'manifold3d', 'trimesh', 'gmsh', 'skfem', 'mujoco', 'websockets']\n"
+        "import json\n"
+        "from importlib.metadata import PackageNotFoundError, version\n"
+        "mods = ['cadquery', 'manifold3d', 'trimesh', 'gmsh', 'scikit-fem', 'mujoco', 'websockets']\n"
         "out = {}\n"
-        "for m in mods:\n"
+        "for dist in mods:\n"
+        "    m = 'skfem' if dist == 'scikit-fem' else dist\n"
         "    try:\n"
-        "        mod = importlib.import_module(m)\n"
-        "        out[m] = getattr(mod, '__version__', 'installed')\n"
-        "    except Exception:\n"
+        "        out[m] = version(dist)\n"
+        "    except PackageNotFoundError:\n"
         "        out[m] = None\n"
         "print(json.dumps(out))\n"
     )
@@ -119,13 +120,20 @@ def _find_rustc() -> str | None:
 
 def doctor() -> dict:
     """Return a complete health report of T3 Build and all companion engines."""
+    from concurrent.futures import ThreadPoolExecutor
+
     py = _engine_python()
-    eng = _probe_engine_packages(py)
+    # Let the engine interpreter start while loading the independent CLI probes.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        packages = pool.submit(_probe_engine_packages, py)
+        from . import circuit, easyeda, pcb_gen, sculta_bridge
+
+        sculta = pool.submit(sculta_bridge.status)
+        spice = pool.submit(circuit.status)
+        pcb = pool.submit(pcb_gen.status)
+        ee = easyeda.status()
+        eng, sc, sp, pg = packages.result(), sculta.result(), spice.result(), pcb.result()
     pkgs = eng.get("packages") or {}
-    sc = sculta_bridge.status()
-    sp = circuit.status()
-    ee = easyeda.status()
-    pg = pcb_gen.status()
 
     t3_bin = shutil.which("t3build") or (str(Path.home() / ".local/bin/t3build") if (Path.home() / ".local/bin/t3build").is_file() else None)
     uv_bin = shutil.which("uv")
@@ -188,6 +196,8 @@ def _install_mujoco(py: Path) -> dict:
 
 
 def _install_ngspice() -> dict:
+    from . import circuit
+
     if circuit.find_ngspice():
         return {"ok": True, "status": "already installed", "engine": circuit.ngspice_version()}
     sys_name = platform.system()
@@ -277,6 +287,8 @@ def _update_t3_skill() -> dict:
 
 
 def _install_pcb_gen() -> dict:
+    from . import pcb_gen
+
     try:
         binary = pcb_gen.ensure_t3_pcb(rebuild=True)
     except ValueError as exc:

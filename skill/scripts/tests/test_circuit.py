@@ -101,6 +101,59 @@ class CircuitTest(unittest.TestCase):
         self.assertEqual(gadget["metrics"]["vBusAvgV"], "—")
         self.assertIn("3V3", gadget["rails"][0]["name"])
 
+    def test_imu_ldo_drives_real_output_net_and_drops_out(self):
+        self.board(template="imu_servo_controller")
+        result = circuit.simulate_pcb_power_tree(self.project)
+        self.assertTrue(result["detected"]["ldo"])
+        self.assertEqual(result["verdict"], "warn", result["checks"])
+        self.assertEqual(sum(line.startswith("Vsrc") for line in result["netlist"].splitlines()), 1)
+        self.assertIn("Cldo ldoout 0 10.3u", result["netlist"])
+        self.assertIn("U3 AMS1117-3.3", str(result["assumptions"]))
+        self.assertNotIn("no on-board regulator", str(result["assumptions"]))
+        for model in ("PCA9685", "BMI270"):
+            self.assertTrue(any(model in s and "unmodeled" in s for s in result["assumptions"]))
+        self.assertEqual(next(r["regulator"] for r in result["rails"] if "3V3" in r["name"]), "U3")
+        m = result["metrics"]
+        self.assertAlmostEqual(m["v3v3AvgV"], 3.3, delta=0.01)
+        self.assertAlmostEqual(m["avgCurrentMa"], 6.685, delta=0.02)
+        self.assertGreater(m["ldoLossMw"], 10)
+        self.assertAlmostEqual(m["inputPowerMw"], m["loadPowerMw"] + m["ldoLossMw"], delta=0.1)
+        result = circuit.simulate_pcb_power_tree(self.project, supply_v=3.6)
+        self.assertEqual(result["verdict"], "fail", result["checks"])
+        self.assertAlmostEqual(result["metrics"]["v3v3AvgV"], 2.4, delta=0.02)
+        self.assertIn("rail_3v3", [c["id"] for c in result["checks"] if c["status"] == "fail"])
+        self.assert_replay("pcb_wave.dat")
+
+    def test_cmos_ldo_resolves_labelled_pins_and_requires_ground(self):
+        for kind in ("to252", "custom"):
+            ldo = dict(value="AP2112-3.3", lcsc="C901", pinLabels=["VIN", "GND", "VOUT", "TAB"],
+                       noConnect=[4])
+            if kind == "custom":
+                ldo["pads"] = [dict(x=x, w=1, h=1) for x in (-3, -1, 1, 3)]
+            parts = [("J", "pinheader", dict(pinCount=2, lcsc="C124375", pinLabels=["5V", "GND"])),
+                     ("U", kind, ldo), ("R", "resistor", dict(value="1k", lcsc="C21190"))]
+            wires = [("J.pin1", "U.VIN"), ("U.VOUT", "R.pin1"), ("J.pin2", "R.pin2")]
+            with self.subTest(kind=kind):
+                self.bare_board(parts, [*wires, ("J.pin2", "U.GND")])
+                result = circuit.simulate_pcb_power_tree(self.project, supply_v=3.6)
+                self.assertTrue(result["detected"]["ldo"])
+                self.assertAlmostEqual(result["metrics"]["v3v3AvgV"], 3.3, delta=0.02)
+                self.assertIn("0.3 V dropout", str(result["assumptions"]))
+                ldo["noConnect"].append(2)
+                self.bare_board(parts, wires)
+                result = circuit.simulate_pcb_power_tree(self.project)
+                self.assertFalse(result["detected"]["ldo"])
+                self.assertEqual(result["verdict"], "warn")
+
+    def test_unknown_active_ic_cannot_pass_with_zero_load(self):
+        self.bare_board([("J", "pinheader", dict(pinCount=2, lcsc="C124375", pinLabels=["3V3", "GND"])),
+                         ("U", "soic", dict(value="MysteryIC", lcsc="C987", noConnect=list(range(2, 8))))],
+                        [("J.pin1", "U.pin1"), ("J.pin2", "U.pin8")])
+        result = circuit.simulate_pcb_power_tree(self.project)
+        self.assertEqual(result["verdict"], "warn")
+        self.assertEqual([c["id"] for c in result["checks"] if c["status"] == "warn"], ["unmodeled_ic"])
+        self.assertIn("MysteryIC: unmodeled", str(result["assumptions"]))
+
     def test_pcb_short_fails_without_simulating(self):
         spec = copy.deepcopy(pcb_gen.BOARD_TEMPLATES["sensor_breakout"])
         spec["components"][0]["pinLabels"][:2] = ["VCC_5V", "GROUND"]

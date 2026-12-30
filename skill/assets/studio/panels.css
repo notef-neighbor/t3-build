@@ -4,6 +4,24 @@
   .drawer.wide-firmware { width: 316px; }
   .drawer.wide-sculta { width: 300px; }
   .drawer { max-width: calc(100% - 24px); }
+  .pcb-name { min-width: 0; overflow-wrap: anywhere; }
+  .tool-sec.pcb-card h3 { margin-bottom: 4px; }
+  .pcb-facts { margin-bottom: 8px; font-size: 11.5px; line-height: 1.4; color: var(--c-muted); }
+  .pcb-facts:empty { display: none; }
+  .pcb-issues {
+    margin-bottom: 8px; padding: 6px 8px; border-radius: 7px; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere;
+    background: rgba(245,158,11,0.13); border: 1px solid rgba(245,158,11,0.45); color: #fde68a;
+  }
+  .pcb-issues[hidden] { display: none; }
+  .pcb-issues ul { margin: 3px 0 0; padding-left: 15px; }
+  .pcb-issues summary { margin-top: 3px; cursor: pointer; }
+  .pcb-card .shot { margin-top: 6px; background: #0f1210; }
+  .pcb-card .shot img { max-height: 210px; padding: 4px; object-fit: contain; }
+  .tool-sec .pcb-tap { margin-top: 4px; text-align: center; }
+  .tool-sec .pcb-fold { margin: 0; padding: 0; border: 0; }
+  .tool-sec .pcb-fold[open] summary { margin-bottom: 8px; }
+  .action-btn.confirming, .action-btn.confirming:hover { background: var(--c-amber); border-color: transparent; color: #1a1206; font-weight: 600; }
+  .pcb-gen-note:empty { display: none; }
   .tool-sec { padding: 2px 0 12px; margin-bottom: 12px; border-bottom: 1px solid var(--c-border); }
   .tool-sec:last-child { border-bottom: 0; margin-bottom: 0; }
   .tool-sec h3 {
@@ -129,6 +147,12 @@
   }
   .cir-chk.pass { border-color: rgba(74,222,128,0.35); color: #bbf7d0; }
   .cir-chk.warn { border-color: rgba(245,158,11,0.45); color: #fde68a; }
+  .cir-assume {
+    margin-top: 8px; padding: 6px 8px; border-radius: 7px; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere;
+    background: rgba(255,255,255,0.03); border: 1px dashed var(--c-border); color: var(--c-muted);
+  }
+  .cir-assume b { color: var(--c-text); font-weight: 600; }
+  .cir-assume ul { margin: 3px 0 0; padding-left: 15px; }
   .cir-chk.fail { border-color: rgba(248,113,113,0.55); color: #fecaca; background: rgba(248,113,113,0.08); }
   /* Firmware HIL Touchscreen & GPIO Monitor */
   .fw-screen-wrap {
@@ -158,4 +182,7 @@
   @media (max-width: 560px) {
     .drawer.wide-pcb, .drawer.wide-circuit, .drawer.wide-firmware, .drawer.wide-sculta { width: auto; max-width: none; }
     .code-box { height: 140px; min-height: 96px; }
+    /* Room for the board, its drawing and the order pack at once. The model stays visible above. */
+    .stage .drawer.wide-pcb:not(.sheet-collapsed) { max-height: min(46vh, 54%); }
+    .pcb-card .shot img { max-height: 128px; }
   }

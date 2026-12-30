@@ -727,6 +727,42 @@ def _new_model() -> dict:
     return {"rails": [], "elements": [], "ldo": None, "hazards": [], "checks": [], "assumptions": []}
 
 
+def _regulator_pins(part, ground, nominal):
+    """Resolve a wired 3.3 V regulator. A package alone does not establish pin order."""
+    value = part["value"].upper()
+    if part["ftype"] not in ("sot223", "to252") and not LDO_LABEL.search(value):
+        return None
+    pins = part["pins"]
+    nets = {p["net"] for p in pins.values() if p["net"]}
+    if not nets.intersection(ground):
+        return None
+    by_label = {re.sub(r"[\s_-]", "", p["label"].upper()): p["net"] for p in pins.values()}
+    vin = next((by_label[k] for k in ("VIN", "IN", "VI", "INPUT", "VBUS") if k in by_label), None)
+    vout = next((by_label[k] for k in ("VOUT", "OUT", "VO", "OUTPUT") if k in by_label), None)
+    if "1117" in value:
+        # Fixed 1117: GND, OUT, IN, and a tab common with OUT.
+        if vin is None:
+            vin = pins.get(3, {}).get("net")
+        if vout is None:
+            vout = pins.get(2, {}).get("net") or pins.get(4, {}).get("net")
+    if vin is None:
+        inputs = [n for n in nets if nominal.get(n, 0) > 3.6]
+        if len(inputs) == 1:
+            vin = inputs[0]
+    if vout is None:
+        outputs = [n for n in nets if 3.0 <= nominal.get(n, 0) <= 3.6]
+        if len(outputs) == 1:
+            vout = outputs[0]
+    if not vin or not vout or vin == vout or {vin, vout} & ground:
+        return None
+    # Do not present another voltage variant as a modelled 3V3 supply.
+    variant = re.search(r"[-_](\d[.V]\d+)", value)
+    target = float(variant[1].replace("V", ".")) if variant else LOGIC_V
+    if target != LOGIC_V or nominal.get(vout, target) != target:
+        return None
+    return vin, vout
+
+
 def _wired_model(wiring: dict, supply_v: float | None) -> dict:
     """Turn the board's own connections into SPICE rails and elements."""
     from . import pcb_gen
@@ -744,6 +780,7 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
                     header_nets.add(pin["net"])
     ground: set[int] = set()
     rail_v: dict[int, float] = {}
+    nominal_v: dict[int, float] = {}
     for net, names in labels.items():
         roles = [(pcb_gen._rail(n), n) for n in names]
         if any(role == 0 for role, _ in roles):
@@ -753,6 +790,8 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
         if not found:
             continue
         nominal = next((role for role, _ in found if role != "supply"), None)
+        if nominal is not None:
+            nominal_v[net] = nominal
         if nominal is None or 4.5 <= nominal <= 5.5:
             volts = DEFAULT_BUS_V if supply_v is None else supply_v
         elif 3.0 <= nominal <= 3.6 and supply_v is not None and 3.0 <= supply_v <= 3.6:
@@ -774,6 +813,55 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
 
     by_kind = {kind: [p for p in parts.values() if p["ftype"] == kind]
                for kind in ("resistor", "capacitor", "led", "diode", "mosfet", "simple_pin_header")}
+
+    active = [p for p in parts.values() if p["ftype"] not in by_kind]
+    output_rail = None
+    regulator = None
+    for part in active:
+        ports = _regulator_pins(part, ground, nominal_v)
+        if not ports:
+            continue
+        vin, vout = ports
+        regulator = part
+        # Include even plain IN and OUT labels. Keep OUT available to the
+        # component and capacitor passes, then remove it from the ideal sources.
+        for net, default, voltage in ((vin, "VIN", supply_v if supply_v is not None else rail_v.get(vin, DEFAULT_BUS_V)),
+                                      (vout, "3V3", LOGIC_V)):
+            rail = next((r for r in model["rails"] if r["net"] == net), None)
+            if rail is None:
+                rail = {"key": str(net), "net": net, "name": default, "capUf": 0.0, "external": False}
+                model["rails"].append(rail)
+            rail.update(volts=voltage, logic=net == vout)
+            rail_v[net] = voltage
+            if net == vout:
+                output_rail = rail
+        dropout = 1.2 if "1117" in part["value"] else 0.3
+        model["ldo"] = {"in": node(vin), "out": node(vout), "dropout": dropout, "ref": part["name"]}
+        model["assumptions"].append(
+            f"{part['name']} {part['value']}: on-board 3.3 V LDO from {node(vin)} to {node(vout)}, "
+            f"{dropout:g} V dropout assumed, quiescent current excluded")
+        break
+
+    # Typical no-load operating IDD (NXP PCA9685 Table 14) and full-ODR
+    # consumption (Bosch BMI270). These loads do not model output activity.
+    nominal_loads = {"PCA9685": 0.006, "BMI270": 0.000685}
+    for part in active:
+        if part is regulator:
+            continue
+        label = f"{part['name']} {part['value']}"
+        amps = next((a for code, a in nominal_loads.items() if code in part["value"].upper()), None)
+        pins = part["pins"].values()
+        power = next((p["net"] for p in pins if p["label"].upper() in ("VDD", "VCC")
+                      and p["net"] in rail_v), None)
+        if amps and power and any(p["net"] in ground for p in pins):
+            model["elements"].append({"type": "R", "ref": part["name"], "a": node(power), "b": "0",
+                                      "ohms": rail_v[power] / amps, "rating": None})
+            note = (f"{label}: {amps * 1000:g} mA nominal resistive load only, "
+                    "IC activity and external loads (including servos) unmodeled")
+        else:
+            note = f"{label}: unmodeled IC or module, supply current excluded"
+        model["assumptions"].append(note)
+        model["checks"].append({"id": "unmodeled_ic", "status": "warn", "label": note})
 
     def two(part):
         a, b = part["pins"][1], part["pins"][2]
@@ -868,7 +956,7 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
         if state == "pwm":
             model["assumptions"].append(f"{part['name']}: gate driven by an external PWM at the load duty")
 
-    logic = next((r for r in model["rails"] if r["logic"]), None)
+    logic = output_rail or next((r for r in model["rails"] if r["logic"]), None)
     for part in by_kind["simple_pin_header"]:
         ref = part["name"]
         pins = [part["pins"][i] for i in sorted(part["pins"])]
@@ -907,10 +995,13 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
                 f"{'/'.join(dict.fromkeys(filter(None, labels[net])))}: GPIO held {'high' if direction == 'source' else 'low'}"
                 " so the LED is lit")
 
+    if output_rail:
+        model["rails"].remove(output_rail)
+        model["ldo"].update(capUf=max(1.0, output_rail["capUf"]), name=output_rail["name"])
     for rail in model["rails"]:
         if rail["logic"]:
             model["assumptions"].append(
-                f"{rail['name']}: no on-board regulator, fed at {rail['volts']:g} V from outside through the header")
+                f"{rail['name']}: assumed external {rail['volts']:g} V supply, source unverified")
     model["assumptions"].append("Buttons released, I2C and other signal lines idle")
     model["hazards"] = list(dict.fromkeys(model["hazards"]))
     return model
@@ -926,9 +1017,11 @@ def _generic_model(refs: list[tuple[str, str]], supply_v: float | None) -> dict:
     bus["capUf"] = min(470.0, 10.0 * sum(1 for ref, _ in refs if ref.startswith("C")))
     load = "nbus"
     load_v = volts
-    if any(LDO_LABEL.search(label) for _, label in refs):
+    ldo_label = next((label for _, label in refs if LDO_LABEL.search(label)), None)
+    if ldo_label:
         load, load_v = "nv33", LOGIC_V
-        model["ldo"] = {"in": "nbus", "out": "nv33", "capUf": 10.0}
+        model["ldo"] = {"in": "nbus", "out": "nv33", "capUf": 10.0,
+                        "dropout": 1.2 if "1117" in ldo_label else 0.3}
     for ref, label in refs:
         amps = 0.0
         if ref.startswith(("LED", "D_LED")) or label.startswith("LED"):
@@ -989,7 +1082,7 @@ def _emit_power_netlist(model: dict, title: str, duty: float) -> tuple[str, list
     if ldo:
         nodes.add(ldo["out"])
         lines += [f"Vpass {ldo['in']} passin 0",
-                  f"Bldo passin ldoout I=max(0,(min(3.3,v({ldo['in']})-0.25)-v(ldoout))/0.22)",
+                  f"Bldo passin ldoout I=max(0,(min(3.3,v({ldo['in']})-{ldo['dropout']:g})-v(ldoout))/0.22)",
                   f"Cldo ldoout 0 {ldo['capUf']:.1f}u IC=0",
                   f"Vldoload ldoout {ldo['out']} 0"]
         probe("ldoin", f"v({ldo['in']})")
@@ -1183,6 +1276,10 @@ def simulate_pcb_power_tree(project: Path, *, supply_v: float | None = None, loa
                            "label": f"{rail['name']} rail {low:.2f} V min from {rail['volts']:g} V"})
     if v33 is not None:
         low = metrics["v3v3MinV"]
+        if model["ldo"]:
+            rail_report.append({"name": model["ldo"].get("name", "3V3"), "sourceV": LOGIC_V,
+                                "minV": low, "avgMa": round(1000 * mean(data["ildoload"]), 2),
+                                "external": False, "regulator": model["ldo"].get("ref", "LDO")})
         checks.append({"id": "rail_3v3", "status": "pass" if 3.0 <= low <= 3.6 else "fail",
                        "label": f"3.3V rail {metrics['v3v3AvgV']:.2f} V avg, {low:.2f} V min"})
     result["rails"] = rail_report

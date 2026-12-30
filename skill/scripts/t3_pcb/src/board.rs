@@ -4,8 +4,12 @@ use std::collections::{HashMap, HashSet};
 pub type XY = (f64, f64);
 const DEFAULT_WIDTH: f64 = 0.25;
 const DEFAULT_CLEAR: f64 = 0.2;
+pub const NPTH_CLEARANCE: f64 = 0.25;
+const MIN_DRILL: f64 = 0.30;
+const MIN_RING: f64 = 0.15;
 pub const VIA: f64 = 0.65;
 pub const DRILL: f64 = 0.3;
+const _: () = assert!(DRILL >= MIN_DRILL && VIA >= DRILL + 2. * MIN_RING);
 pub fn transform(origin: XY, local: XY, angle: f64) -> XY {
     let (s, c) = angle.to_radians().sin_cos();
     (
@@ -53,15 +57,16 @@ impl Pad {
         let (x, y) = (self.size.0 / 2., self.size.1 / 2.);
         [(-x, -y), (x, -y), (x, y), (-x, y)].map(|v| transform(self.at, v, self.angle))
     }
-    fn separates(&self, other: &Self) -> bool {
+    fn separates(&self, other: &Self, tolerance: f64) -> bool {
         let (x, y) = transform(
             (0., 0.),
             (other.at.0 - self.at.0, other.at.1 - self.at.1),
             -self.angle,
         );
         let (s, c) = (other.angle - self.angle).to_radians().sin_cos();
-        2. * x.abs() > self.size.0 + c.abs() * other.size.0 + s.abs() * other.size.1
-            || 2. * y.abs() > self.size.1 + s.abs() * other.size.0 + c.abs() * other.size.1
+        2. * x.abs() + tolerance > self.size.0 + c.abs() * other.size.0 + s.abs() * other.size.1
+            || 2. * y.abs() + tolerance
+                > self.size.1 + s.abs() * other.size.0 + c.abs() * other.size.1
     }
     pub fn clearance(&self, other: &Self) -> f64 {
         match (self.circle(), other.circle()) {
@@ -72,7 +77,7 @@ impl Pad {
             (true, false) => other.point_distance(self.at) - self.size.0 / 2.,
             (false, true) => self.point_distance(other.at) - other.size.0 / 2.,
             // Crossing edges can intersect without either rectangle containing a corner.
-            _ if !self.separates(other) && !other.separates(self) => 0.,
+            _ if !self.separates(other, 0.) && !other.separates(self, 0.) => 0.,
             _ => self
                 .corners()
                 .into_iter()
@@ -237,12 +242,38 @@ fn rail(label: &str) -> Option<Rail> {
     }
 }
 
+fn check_keys(obj: &Json, rules: &[&str]) -> Result<()> {
+    if let Json::Object(fields) = obj {
+        for name in fields.keys() {
+            for &key in rules {
+                if name != key
+                    && (name.eq_ignore_ascii_case(key)
+                        || name.eq_ignore_ascii_case(key.trim_end_matches("Mm")))
+                {
+                    return Err(format!("unknown key {name}, use {key}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn bounded(obj: &Json, key: &str, default: f64, lo: f64, hi: f64) -> Result<f64> {
     let n = obj.number(key, default)?;
     if !(lo..=hi).contains(&n) {
         return Err(format!("invalid {key}: expected {lo}..{hi} mm"));
     }
     Ok(n)
+}
+
+fn through_hole(c: &Json) -> Result<(f64, f64, f64)> {
+    if c.get("drillMm").is_none() {
+        check_keys(c, &["drillMm"])?;
+    }
+    check_keys(c, &["padDiameterMm"])?;
+    let diameter = bounded(c, "padDiameterMm", 1.7, 0.01, 500.)?;
+    let drill = bounded(c, "drillMm", 1., MIN_DRILL, 500.)?;
+    Ok((diameter, diameter, drill))
 }
 
 fn integer(value: f64, min: usize, max: usize, key: &str) -> Result<usize> {
@@ -373,9 +404,6 @@ impl Package {
                 bounded(p, "h", 0., 0.01, 500.)?,
             );
             let drill = bounded(p, "drill", 0., 0., 500.)?;
-            if drill >= size.0.min(size.1) {
-                return Err("custom drill must fit inside pad".into());
-            }
             for other in &self.lands {
                 pitch = pitch.min((other.local.0 - local.0).hypot(other.local.1 - local.1));
             }
@@ -467,14 +495,14 @@ impl Package {
         let (length, breadth, drill) = match kind {
             "soic" | "sop" => (1.55, 0.6, 0.),
             "tssop" | "ssop" | "msop" => (1.45, (pitch * 0.6).min(0.38), 0.),
-            "dip" => (1.6, 1.6, 0.85),
+            "dip" => through_hole(c)?,
             _ if qfp => (1.5, (pitch * 0.56).min(0.28), 0.),
             _ => (0.8, (pitch * 0.56).min(0.28), 0.),
         };
         let w = bounded(c, "padWidthMm", length, 0.01, 500.)?;
         let h = bounded(c, "padHeightMm", breadth, 0.01, 500.)?;
-        if drill >= w.min(h) {
-            return Err("DIP drill must fit inside pad".into());
+        if kind == "dip" && c.get("padDiameterMm").is_some() && (w != length || h != breadth) {
+            return Err("conflicting padDiameterMm and padWidthMm/padHeightMm".into());
         }
         let span = |k: usize| counts[k].max(counts[k + 2]) as f64 * pitch;
         let (bw, bh, row) = match kind {
@@ -537,11 +565,14 @@ pub struct Part {
     pub kind: String,
     pub value: String,
     pub lcsc: String,
+    pub dnp: bool,
+    allow_overlap: bool,
     pub footprint: String,
     pub at: XY,
     pub rot: f64,
     pub pads: std::ops::Range<usize>,
     pub body: Option<XY>,
+    physical_size: XY,
     pub pitch: f64,
 }
 impl Part {
@@ -614,6 +645,17 @@ fn header_pins(code: &str) -> Option<usize> {
 impl Board {
     pub fn read(spec: Json) -> Result<Self> {
         let name = spec.string("name", "board")?;
+        check_keys(
+            &spec,
+            &[
+                "widthMm",
+                "heightMm",
+                "gridMm",
+                "clearanceMm",
+                "traceWidthMm",
+                "powerWidthMm",
+            ],
+        )?;
         let (w, h) = (spec.number("widthMm", 48.)?, spec.number("heightMm", 32.)?);
         if !valid_id(&name) {
             return Err(format!(
@@ -649,7 +691,7 @@ impl Board {
             if !names.insert(p.name.clone()) {
                 return Err(format!("duplicate designator {}", p.name));
             }
-            if p.kind == "pinheader" {
+            if p.kind == "pinheader" && !p.dnp {
                 let count = p.pads.len();
                 let expected = *headers
                     .entry(p.lcsc.clone())
@@ -697,6 +739,7 @@ impl Board {
         }
         board.grid_step = step;
         board.check_pads();
+        board.check_bodies();
         Ok(board)
     }
     fn add(&mut self, c: &Json) -> Result<()> {
@@ -716,7 +759,10 @@ impl Board {
         }
         let rot = c.number("pcbRotation", 0.)?.rem_euclid(360.);
         let lcsc = c.string("lcsc", "")?;
+        let dnp = c.number("dnp", 0.)? == 1.;
+        let allow_overlap = c.number("allowOverlap", 0.)? == 1.;
         if kind != "hole"
+            && !dnp
             && !(lcsc.starts_with('C')
                 && lcsc.len() > 1
                 && lcsc[1..].bytes().all(|b| b.is_ascii_digit()))
@@ -748,6 +794,18 @@ impl Board {
             |number: Option<usize>, local: XY, size: XY, drill: f64, alias: &str| -> Result<()> {
                 let i = self.pads.len() - start;
                 let num = number.unwrap_or(if kind == "hole" { 0 } else { i + 1 });
+                if drill > 0. {
+                    if drill < MIN_DRILL {
+                        return Err(format!(
+                            "{name}.{num}: minimum drill diameter is {MIN_DRILL:.2} mm"
+                        ));
+                    }
+                    if num != 0 && (size.0.min(size.1) - drill) / 2. < MIN_RING - 1e-9 {
+                        return Err(format!(
+                            "{name}.{num}: minimum plated drill annular ring is {MIN_RING:.2} mm"
+                        ));
+                    }
+                }
                 let label = match labels.get(i) {
                     Some(j) => j.text()?.to_string(),
                     None => alias.to_string(),
@@ -828,12 +886,13 @@ impl Board {
                     {
                         return Err(format!("{name}: expected 1..128 pins at 2.54 mm pitch"));
                     }
+                    let (w, h, drill) = through_hole(c).map_err(|e| format!("{name}: {e}"))?;
                     for i in 0..count as usize {
                         pad(
                             None,
                             ((i as f64 - (count - 1.) / 2.) * 2.54, 0.),
-                            (1.7, 1.7),
-                            1.,
+                            (w, h),
+                            drill,
                             "",
                         )?;
                     }
@@ -899,6 +958,25 @@ impl Board {
         if lands.iter().any(|p| !nums.insert(p.num)) {
             return Err(format!("{name}: duplicate pad number"));
         }
+        // Use the package's F.Fab rectangle, or the nominal body (without
+        // solder lands or courtyard margin) for the primitive footprints.
+        let physical_size = match body {
+            Some(size) => size,
+            None if kind == "hole" => (0., 0.),
+            None => {
+                let (w, h) = match footprint.as_str() {
+                    "0603" => (1.6, 0.8),
+                    "0805" => (2., 1.25),
+                    "sod123" => (2.7, 1.6),
+                    "sot23" => (1.3, 2.9),
+                    _ => (lands.len() as f64 * 2.54, 2.54),
+                };
+                (
+                    bounded(c, "bodyWidthMm", w, 0.01, 500.)?,
+                    bounded(c, "bodyHeightMm", h, 0.01, 500.)?,
+                )
+            }
+        };
         let base = footprint.clone();
         let mut variant = 1;
         while self.parts.iter().any(|prev| {
@@ -914,6 +992,9 @@ impl Board {
         }
         self.parts.push(Part {
             body,
+            physical_size,
+            dnp,
+            allow_overlap,
             pitch,
             name,
             kind,
@@ -950,6 +1031,7 @@ impl Board {
         // Compute electrical equivalence before routing, including branched and cyclic nets.
         let mut groups: Vec<_> = (0..self.pads.len()).collect();
         for edge in edges {
+            check_keys(edge, &["widthMm"])?;
             let width = if edge.get("widthMm").is_some() {
                 bounded(edge, "widthMm", 0., 0.127, 5.)?
             } else {
@@ -1050,6 +1132,26 @@ impl Board {
         }
         Ok(())
     }
+    fn check_bodies(&mut self) {
+        // Reuse the oriented rectangle separating-axis test on both local frames.
+        let mut bodies = Vec::new();
+        for part in self.parts.iter().filter(|p| !p.hole() && !p.allow_overlap) {
+            let rect = Pad {
+                at: part.at,
+                size: part.physical_size,
+                angle: part.rot,
+                ..Pad::default()
+            };
+            for (name, other) in &bodies {
+                // Edge contact alone is not an overlap.
+                if !rect.separates(other, 1e-9) && !other.separates(&rect, 1e-9) {
+                    self.warnings
+                        .push(format!("component body overlap: {name} and {}", part.name));
+                }
+            }
+            bodies.push((&part.name, rect));
+        }
+    }
     fn check_pads(&mut self) {
         for (i, p) in self.pads.iter().enumerate() {
             let (x, y) = p.at;
@@ -1065,7 +1167,9 @@ impl Board {
                 let (u, v) = q.radius();
                 let dx = (x - q.at.0).abs() - w - u;
                 let dy = (y - q.at.1).abs() - h - v;
-                let clearance = if p.owner == q.owner && self.parts[p.owner].pitch < 1. {
+                let clearance = if p.hole() != q.hole() {
+                    self.clearance.max(NPTH_CLEARANCE)
+                } else if p.owner == q.owner && self.parts[p.owner].pitch < 1. {
                     0.12
                 } else {
                     self.clearance
@@ -1075,13 +1179,44 @@ impl Board {
                     if gap >= clearance - 1e-9 {
                         continue;
                     }
-                    let issue = if gap <= 1e-9 && !p.hole() && !q.hole() {
+                    let issue = if p.hole() != q.hole() {
+                        "NPTH pad clearance"
+                    } else if gap <= 1e-9 {
                         "short circuit or overlapping pads"
                     } else {
                         "pad clearance"
                     };
                     self.warnings
                         .push(format!("{issue}: {} and {}", p.id, q.id));
+                }
+            }
+        }
+    }
+    // Check final copper independently of the router's grid, including the
+    // off-grid segments leading from the terminal pads on either layer.
+    pub fn check_npth_routes(&mut self) {
+        for hole in self.pads.iter().filter(|p| p.hole()) {
+            let (x, y) = hole.at;
+            let limit = hole.drill / 2. + self.clearance.max(NPTH_CLEARANCE) - 1e-9;
+            for &((u, v), _) in &self.vias {
+                if (x - u).hypot(y - v) < limit + VIA / 2. {
+                    self.warnings.push(format!(
+                        "NPTH via clearance: {} and via at ({u}, {v})",
+                        hole.id
+                    ));
+                }
+            }
+            for trace in &self.traces {
+                if trace.route.windows(2).any(|pair| {
+                    let (a, b) = (pair[0].at, pair[1].at);
+                    let dx = x - x.clamp(a.0.min(b.0), a.0.max(b.0));
+                    let dy = y - y.clamp(a.1.min(b.1), a.1.max(b.1));
+                    pair[0].back == pair[1].back && dx.hypot(dy) < limit + trace.width / 2.
+                }) {
+                    self.warnings.push(format!(
+                        "NPTH track clearance: {} and {} -> {}",
+                        hole.id, self.pads[trace.a].id, self.pads[trace.b].id
+                    ));
                 }
             }
         }
@@ -1228,9 +1363,32 @@ mod tests {
             assert!(b
                 .pads
                 .iter()
-                .all(|p| p.drill == 0.85 && p.size == (1.6, 1.6)));
+                .all(|p| p.drill == 1.0 && p.size == (1.7, 1.7)));
         }
     }
+    #[test]
+    fn rotated_bodies_use_local_extents_and_allow_touching() {
+        // Axis-aligned bounds overlap throughout. Only the local Y separation changes.
+        for (gap, overlaps) in [(0.01, false), (0., false), (-0.01, true)] {
+            let d = (1. + gap) / 2f64.sqrt();
+            let spec = format!(
+                r#"{{"components":[
+                {{"type":"custom","name":"A","pcbRotation":45,"pads":[{{"w":0.1,"h":0.1}}],
+                 "bodyWidthMm":8,"bodyHeightMm":1}},
+                {{"type":"custom","name":"B","pcbRotation":45,"pads":[{{"w":0.1,"h":0.1}}],
+                 "bodyWidthMm":8,"bodyHeightMm":1,"pcbX":-{d},"pcbY":{d}}}
+            ]}}"#
+            );
+            let b = Board::read(crate::json::parse(&spec).unwrap()).unwrap();
+            assert_eq!(
+                b.warnings
+                    .iter()
+                    .any(|s| s.contains("body overlap: A and B")),
+                overlaps
+            );
+        }
+    }
+
     #[test]
     fn regulators_tab_and_custom_aliases() {
         for kind in ["sot223", "to252"] {
@@ -1289,6 +1447,9 @@ mod tests {
             r#""clearanceMm":0.1"#,
             r#""traceWidthMm":0.126"#,
             r#""traces":[{"widthMm":6}]"#,
+            r#""traces":[{"widthmm":2}]"#,
+            r#""width":60"#,
+            r#""powerwidthmm":2"#,
         ] {
             let spec = format!(r#"{{"components":[{{"type":"soic","name":"U"}}],{rule}}}"#);
             assert!(

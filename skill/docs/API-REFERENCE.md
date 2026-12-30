@@ -76,13 +76,17 @@ t3build physics builds/gears --mode mechanism --rpm 60 --duration 2
 | Command | Options | MCP tool |
 | --- | --- | --- |
 | `pcb status [PROJECT]` | List board templates and check the native router | `open3dbuilds_pcb_status` |
-| `pcb generate PROJECT` | `--template pwm_motor_controller\|sensor_breakout\|smart_pocket_gadget` or `--spec-file JSON`, `--no-enclosure` `--no-simulate` `--force` | `open3dbuilds_pcb_generate` |
+| `pcb generate PROJECT` | `--template pwm_motor_controller\|sensor_breakout\|smart_pocket_gadget\|imu_servo_controller` or `--spec-file JSON`, `--no-enclosure` `--no-simulate` `--force` | `open3dbuilds_pcb_generate` |
 | `circuit status [PROJECT]` | Check ngspice and the latest simulation | `open3dbuilds_circuit_status` |
 | `circuit simulate PROJECT` | `--preset n20_6v\|dc130_5v\|ga370_12v` `--supply-v` `--pwm-duty` `--pwm-freq` `--load-torque` `--current-limit` `--duration-ms` `--no-diode` | `open3dbuilds_circuit_simulate` |
 | `circuit from-pcb PROJECT` | `--supply-v` `--load-duty` | `open3dbuilds_circuit_from_pcb` |
 | `circuit netlist PROJECT` | `--file FILE` (required), repeatable `--probe NAME` | CLI only |
 
 Use underscores in MCP option names, for example `spec_file` and `supply_v`. The CLI also accepts `--board-file` for the JSON spec. Generation writes `pcb_mfg/`. Use `--force` only to replace an existing enclosure design. Run `circuit from-pcb` after generating or importing a board in the same project.
+
+For `dip` and `pinheader`, `drillMm` defaults to 1.0 and `padDiameterMm` to 1.7. The generator requires a 0.30 mm minimum drill, a 0.15 mm minimum plated annular ring and at least `max(clearanceMm, 0.25)` mm from mounting holes to copper.
+
+Set `"dnp": true` to keep a hand-fitted part on the board while omitting it from the JLCPCB BOM and placement files. Generation lists these designators in `dnpParts`. Set `"allowOverlap": true` on a component only for intentional body overlap, such as a capacitor under a socket. Copper checks still apply. Switching board names preserves the previous spec as `pcb_mfg/board_spec.json.bak-<timestamp>`.
 
 ### Virtual firmware
 

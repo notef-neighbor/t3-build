@@ -18,13 +18,15 @@ bracket = union([_base, _stand])
 const script = () => tools.draft ?? (DATA.sculta?.code || '');
 // An exported page has no server: its panels show results first, and the controls that cannot work come last.
 const IS_STUDIO = Boolean(DATA.liveServer);
-// Template id, its name here, and the name that its generator gives the board.
+// Until `/pcb/status` names the templates of the engine. `board` is the name that a template gives its board.
 const PCB_TEMPLATES = [
-  ['smart_pocket_gadget', 'Gadget Button & Status Carrier (48×68 mm)', 't3_smart_pocket_gadget'],
-  ['pwm_motor_controller', '5V Pin-Header PWM Motor & LED Controller (46×32 mm)', 't3_pwm_motor_controller'],
-  ['sensor_breakout', 'I2C Pull-Up & Status Breakout (34×24 mm)', 't3_i2c_sensor_node'],
+  { id: 'smart_pocket_gadget', label: 'Gadget Button & Status Carrier', sizeMm: [48, 68], board: 't3_smart_pocket_gadget' },
+  { id: 'pwm_motor_controller', label: '5V Pin-Header PWM Motor & LED Controller', sizeMm: [46, 32], board: 't3_pwm_motor_controller' },
+  { id: 'sensor_breakout', label: 'I2C Pull-Up & Status Breakout', sizeMm: [34, 24], board: 't3_i2c_sensor_node' },
+  { id: 'imu_servo_controller', label: 'PCA9685 TSSOP-28 + BMI270 LGA-14 IMU & Servo Controller', sizeMm: [64, 44], board: 't3_imu_servo_controller' },
 ];
-const boardTemplate = PCB_TEMPLATES.find(t => t[2] === DATA.pcbSpec?.source?.board);
+const FIRST_TEMPLATE = 'pwm_motor_controller';
+const CONFIRM_MS = 6000; // long enough to read what gets replaced, short enough that a forgotten click is harmless
 const inOrder = (results, controls) => IS_STUDIO ? controls + results : results + offlineNote() + controls;
 const isModelTab = () => ['editor', 'pcb', 'circuit', 'firmware', 'sculta'].includes(activeTab);
 
@@ -37,7 +39,7 @@ const simmed = (mode, key, fallback) => (lastCirMode === mode ? lastCircuit.para
 const tools = {
   job: null, say: null, bridge: null, poll: 0, file: null, lid: 'auto', enclosure: true,
   draft: null, formats: new Set(['3mf']), outputs: [], links: [], outline: [], shotAt: 0,
-  pcbTpl: boardTemplate?.[0] || 'pwm_motor_controller', pcbGen: null, pcbSvgMode: 'layout', pcbSim: true,
+  pcbTpl: null, pcbGen: null, pcbCounts: DATA.boardCounts || null, pcbFold: false, pcbSure: 0, pcbSvgMode: 'layout', pcbSim: true,
   cirMode: lastCirMode || 'motor', cirPreset: (lastCirMode === 'motor' && lastCircuit.preset) || 'n20_6v',
   cirV: simmed('motor', 'supplyV', 6.0), cirDuty: simmed('motor', 'pwmDuty', 75), cirLoad: simmed('motor', 'loadTorqueMnm', 18),
   cirLimit: simmed('motor', 'currentLimitMa', 1500), cirDiode: simmed('motor', 'flybackDiode', true),
@@ -214,12 +216,13 @@ const mergeFiles = (old, fresh) => [...old.filter(f => !fresh.some(g => g.name =
 async function pollBridge() {
   clearTimeout(tools.poll);
   if (!DATA.liveServer || activeTab !== 'pcb') return;
+  if (!tools.pcbGen) loadPcbStatus();
   if (!document.hidden && !tools.job) {
     const answer = await callTool('/easyeda/status');
     if (activeTab !== 'pcb') return;
     if (answer.ok) {
       tools.outline = (answer.outputs || []).filter(f => f.name.startsWith('easyeda/'));
-      if (answer.pcbGen) tools.pcbGen = answer.pcbGen;
+      if (answer.pcbGen) takePcbStatus(answer.pcbGen);
     }
     tools.bridge = answer.ok ? answer : { state: 'offline', hint: answer.error, windows: [] };
     paintBridge(); paintPcbGen(); paintTools();
@@ -302,61 +305,150 @@ function heightRow(c) {
     <input class="field num" type="number" min="0.01" max="500" step="any" value="${c.height}" data-ref="${esc(c.ref)}" data-live aria-label="${esc(c.ref)} height in mm"></label>`;
 }
 function boardHtml(s) {
-  if (!s) return '<div class="caption" style="margin:0">No board loaded yet. Pull from EasyEDA or import a file above.</div>';
+  if (!s) return `<div class="caption" style="margin:0">${hasPcb() ? T('基板の寸法データはまだ読み込まれていません。', 'The size and parts of this board are not loaded.') : T('基板はまだありません。', 'No board loaded yet. Generate, pull or import one above.')}</div>`;
   if (s.error) return `<div class="caption" style="margin:0;color:var(--c-red)">${esc(s.error)}</div>`;
   const plugs = s.connectors.map(c => `${esc(c.ref)} ${esc(c.kind.replace('_', '-'))} ${esc(c.side)}`).join('<br>') || 'none';
   return `
-    <div class="kv"><span>Board</span><b>${esc(s.source.board || s.source.file || s.source.kind)}</b></div>
-    <div class="kv"><span>Size</span><b>${s.size.map(x => x.toFixed(1)).join(' × ')} mm</b></div>
+    <div class="kv"><span>Source</span><b>${esc(s.source.file || s.source.kind)}</b></div>
     <div class="kv"><span>Thickness</span><b>${s.thickness} mm${s.thicknessSource === 'default' ? ' (assumed)' : ''}</b></div>
     <div class="kv"><span>Mounting holes</span><b>${s.holes}</b></div>
-    <div class="kv"><span>Components</span><b>${s.componentCount}</b></div>
     <div class="kv" style="align-items:flex-start"><span>Connectors</span><b>${plugs}</b></div>
     ${s.warnings.length ? `<details class="tool-more" style="margin-top:8px"><summary>${s.warnings.length} warnings</summary><ul>${s.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></details>` : ''}`;
 }
 
+const pcbPack = () => tools.pcbGen || DATA.pcbSpec?.mfg || null;
+const hasPcb = () => Boolean(DATA.pcbSpec || pcbPack()?.generated || pcbPack()?.files?.pcbSvg || DATA.boardImages?.layout);
+const packBoard = () => { const f = pcbPack()?.files?.kicadPcb; return f ? baseName(f).replace(/\.kicad_pcb$/, '') : null; };
+const pcbName = () => DATA.pcbSpec?.source?.board || DATA.pcbSpec?.source?.file || packBoard() || DATA.pcbSpec?.source?.kind || 'PCB';
+
+function pcbTemplates() {
+  const live = pcbPack()?.templates;
+  if (!live?.length) return PCB_TEMPLATES;
+  return live.map(t => ({ ...t, board: t.name || PCB_TEMPLATES.find(k => k.id === t.id)?.board || `t3_${t.id}` }));
+}
+const templateName = t => `${t.label.replace(/ \(JLCPCB-ready\)$/, '')}${t.sizeMm ? ` (${t.sizeMm.join('×')} mm)` : ''}`;
+const currentTemplate = () => hasPcb() ? pcbTemplates().find(t => t.board === pcbName())?.id ?? '' : null;
+// What somebody picked, else the template of the board on screen. A board of another origin leaves it open.
+const chosenTemplate = () => tools.pcbTpl ?? currentTemplate() ?? FIRST_TEMPLATE;
+function templateOptions() {
+  const chosen = chosenTemplate();
+  return `${currentTemplate() === '' ? `<option value="">${T('テンプレートを選ぶ…', 'Choose a template…')}</option>` : ''}`
+    + pcbTemplates().map(t => `<option value="${esc(t.id)}"${chosen === t.id ? ' selected' : ''}>${esc(templateName(t))}</option>`).join('');
+}
+function takePcbStatus(mfg) {
+  const had = hasPcb();
+  tools.pcbGen = mfg;
+  if (hasPcb() !== had && activeTab === 'pcb') renderDrawer();
+}
+async function loadPcbStatus() {
+  const mfg = await callTool('/pcb/status');
+  if (activeTab !== 'pcb' || tools.pcbGen || !mfg.templates) return;
+  takePcbStatus(mfg);
+  paintPcbGen(); paintTools();
+}
+
+const ISSUES_SHOWN = 3;
+function issuesHtml(mfg) {
+  if (!mfg?.generated || mfg.packReady !== false) return '';
+  const all = mfg.preflightIssues || [], item = i => `<li>${esc(i)}</li>`;
+  return `<b>⚠ ${T('発注する前に確認', 'Check before you order')}${all.length ? ` (${all.length})` : ''}</b>`
+    + (all.length ? `<ul>${all.slice(0, ISSUES_SHOWN).map(item).join('')}</ul>` : `<div>${T('製造データの検査が完了していません。', 'The manufacturing files did not pass the check.')}</div>`)
+    + (all.length > ISSUES_SHOWN ? `<details><summary>${T(`ほか ${all.length - ISSUES_SHOWN} 件`, `+${all.length - ISSUES_SHOWN} more`)}</summary><ul>${all.slice(ISSUES_SHOWN).map(item).join('')}</ul></details>` : '');
+}
+function pcbFacts() {
+  const s = hasBoard() ? DATA.pcbSpec : null, n = tools.pcbCounts, own = !s || !packBoard() || packBoard() === pcbName();
+  return [
+    s && `${s.size.map(x => x.toFixed(1)).join(' × ')} mm`,
+    s && count(s.componentCount, 'part', '部品'),
+    n && own && count(n.traces, 'trace', '配線'),
+    n && own && count(n.vias, 'via', 'ビア'),
+  ].filter(Boolean).join(' · ');
+}
+// An exported page carries the drawings themselves. A link can only open them as a blob.
+const drawingUrls = {};
+function storedDrawing(mode) {
+  const images = DATA.boardImages || {}, key = images[mode] ? mode : images.layout ? 'layout' : 'schematic';
+  if (!images[key]) return null;
+  drawingUrls[key] ||= URL.createObjectURL(new Blob([Uint8Array.from(atob(images[key]), c => c.charCodeAt(0))], { type: 'image/svg+xml' }));
+  return { src: `data:image/svg+xml;base64,${images[key]}`, href: drawingUrls[key] };
+}
+
 function paintPcbGen() {
-  const mfg = tools.pcbGen || DATA.pcbSpec?.mfg || null;
-  const st = document.getElementById('pcb-gen-state');
+  const mfg = pcbPack(), st = document.getElementById('pcb-gen-state');
   if (st) {
-    const ok = mfg ? Boolean(mfg.available) : DATA.liveServer;
     const ready = mfg?.packReady !== undefined ? Boolean(mfg.packReady) : Boolean(mfg?.generated);
-    const pillCls = !DATA.liveServer ? '' : (mfg?.generated ? (ready ? 'good' : 'half') : (ok ? 'good' : ''));
-    st.className = `state-pill ${pillCls}`;
-    st.textContent = !DATA.liveServer ? 'Studio Only' : (mfg?.generated ? (ready ? 'Pack Ready' : 'Review DRC/BOM') : (ok ? 'Ready' : 'Not Installed'));
+    const [cls, label] = mfg?.generated ? (ready ? ['good', 'Pack Ready'] : ['half', 'Review DRC/BOM'])
+      : !IS_STUDIO ? ['', 'Studio Only']
+      : hasPcb() ? ['', T('製造データなし', 'No order pack')]
+      : mfg && !mfg.available ? ['', 'Not Installed'] : ['good', 'Ready'];
+    st.className = `state-pill ${cls}`; st.textContent = label;
   }
+  const select = document.getElementById('pcb-tpl');
+  if (select) setHtml(select, templateOptions());
+  const missing = document.getElementById('pcb-gen-missing');
+  if (missing) missing.hidden = !mfg || Boolean(mfg.available);
+  setText('pcb-facts', pcbFacts());
+  const issues = document.getElementById('pcb-issues');
+  if (issues) { setHtml(issues, issuesHtml(mfg)); issues.hidden = !issues.innerHTML; }
+
   const box = document.getElementById('pcb-mfg-out');
   if (!box) return;
-  if (!mfg?.generated || !mfg.files) { box.hidden = true; return; }
-  box.hidden = false;
-  const f = mfg.files;
+  const f = mfg?.files || {};
   const svg = tools.pcbSvgMode === 'schematic' ? (f.schematicSvg || f.pcbSvg) : (f.pcbSvg || f.schematicSvg);
+  const live = svg && `${svg.url}?t=${tools.shotAt || 1}`;
+  const drawing = IS_STUDIO ? live && { src: live, href: live } : storedDrawing(tools.pcbSvgMode);
+  box.hidden = !drawing && !mfg?.generated;
   const preview = document.getElementById('pcb-svg-shot');
-  const images = DATA.boardImages || {}, stored = images[tools.pcbSvgMode] || images.layout || images.schematic;
-  const url = IS_STUDIO ? svg && `${svg.url}?t=${tools.shotAt || 1}` : stored && `data:image/svg+xml;base64,${stored}`;
-  if (preview && url) {
+  document.getElementById('pcb-shot').hidden = !drawing;
+  // The status arrives every few seconds. A new picture each time would flicker and swallow a tap.
+  if (drawing && preview.dataset.src !== drawing.src) {
     const img = document.createElement('img');
-    img.alt = svg?.label || 'PCB preview'; img.src = url; img.style.cssText = 'background:#0f1210;padding:4px';
-    if (IS_STUDIO) preview.href = url;
+    img.alt = svg?.label || T('基板のプレビュー', 'PCB preview'); img.src = drawing.src;
+    preview.dataset.src = drawing.src; preview.href = drawing.href;
     preview.replaceChildren(img);
-    preview.hidden = false;
-  } else if (preview) {
-    preview.hidden = true;
   }
+  const other = document.getElementById('pcb-other');
+  other.hidden = !hasBoard() || !packBoard() || packBoard() === pcbName();
+  if (!other.hidden) other.textContent = T(`下の図と製造データは別の基板 ${packBoard()} のものです。`, `The drawing and files below belong to another board, ${packBoard()}.`);
   const pills = [];
   if (f.jlcpcbOrderPack) pills.push(`<a class="dl-pill" href="${esc(f.jlcpcbOrderPack.url)}" download="jlcpcb_order_pack.zip">JLCPCB Order Pack (ZIP)</a>`);
+  if (f.kicadPcb) pills.push(`<a class="dl-pill sec" href="${esc(f.kicadPcb.url)}" download="${esc(baseName(f.kicadPcb))}">KiCad PCB</a>`);
   if (f.gerbersZip) pills.push(`<a class="dl-pill sec" href="${esc(f.gerbersZip.url)}" download="gerbers.zip">Gerbers</a>`);
   if (f.bomCsv) pills.push(`<a class="dl-pill sec" href="${esc(f.bomCsv.url)}" download="bom_jlcpcb.csv">BOM CSV</a>`);
   if (f.cplCsv) pills.push(`<a class="dl-pill sec" href="${esc(f.cplCsv.url)}" download="cpl_jlcpcb.csv">CPL CSV</a>`);
-  if (f.kicadPcb) pills.push(`<a class="dl-pill sec" href="${esc(f.kicadPcb.url)}" download="${esc(baseName(f.kicadPcb))}">KiCad PCB</a>`);
-  const linksEl = document.getElementById('pcb-mfg-links');
   // Without a server there is nothing behind the links.
-  if (linksEl) linksEl.innerHTML = IS_STUDIO ? pills.join('') : '';
+  setHtml(document.getElementById('pcb-mfg-links'), IS_STUDIO ? pills.join('') : '');
 }
 
-async function generatePcbPack(force = false) {
+// A second click within CONFIRM_MS, before a template replaces a board that it did not make.
+function askOverwrite(on) {
+  clearTimeout(tools.pcbSure);
+  tools.pcbSure = on ? setTimeout(askOverwrite, CONFIRM_MS, false) : 0;
+  const b = document.getElementById('pcb-gen-btn'), note = document.getElementById('pcb-gen-note');
+  if (!b) return;
+  b.classList.toggle('confirming', on);
+  b.textContent = on ? T('今の基板を上書きしますか？', 'Overwrite current PCB?') : GENERATE();
+  const next = pcbTemplates().find(t => t.id === chosenTemplate());
+  note.textContent = on ? T(`もう一度押すと ${pcbName()} が「${templateName(next)}」に置き換わります。`, `Click again to replace ${pcbName()} with ${templateName(next)}.`) : '';
+}
+const GENERATE = () => T('基板と JLCPCB 発注データを生成', 'Generate PCB & JLCPCB Pack');
+function clickGenerate(e) {
+  const template = chosenTemplate();
+  if (!template) {
+    document.getElementById('pcb-gen-note').textContent = T('先にテンプレートを選んでください。', 'Choose a template first.');
+    document.getElementById('pcb-tpl').focus();
+    return;
+  }
+  const replaces = hasPcb() && template !== currentTemplate();
+  if (replaces && !tools.pcbSure) return askOverwrite(true);
+  if (replaces && e.detail > 1) return; // The second half of a double click is no answer.
+  askOverwrite(false);
+  generatePcbPack(template);
+}
+
+async function generatePcbPack(template, force = false) {
   const answer = await runTool('Autorouting PCB & JLCPCB pack', '/pcb/generate', {
-    template: tools.pcbTpl,
+    template,
     enclosure: tools.enclosure,
     simulate: tools.pcbSim,
     force,
@@ -365,57 +457,83 @@ async function generatePcbPack(force = false) {
   if (!answer) return;
   if (answer.mfg) tools.pcbGen = answer.mfg;
   tools.shotAt = Date.now();
+  if (answer.summary) {
+    // The board is replaced even if the case is not built, so the card may not show the old one.
+    DATA.pcbSpec = answer.summary;
+    tools.pcbCounts = Number.isFinite(answer.routedTraces) ? { traces: answer.routedTraces, vias: Number(answer.vias) || 0 } : null;
+    tools.pcbTpl = null;
+    if (activeTab === 'pcb') renderDrawer();
+  }
   if (answer.needsForce) {
-    paintPcbGen();
     askReplace(
       `Generated ${answer.board} (${answer.components} parts, ${answer.routedTraces} traces) + JLCPCB Pack. Your existing design.py is custom — replace it with the auto-fitted enclosure?`,
-      () => generatePcbPack(true),
-      () => { tools.say = null; paintSay(); }
+      () => generatePcbPack(template, true),
     );
     return;
   }
   if (answer.ok) {
-    const msg = `Generated ${answer.board} (${answer.components} parts, ${answer.routedTraces} routed traces) · JLCPCB Gerbers + BOM + CPL + KiCad ready.`;
+    const check = answer.packReady === false ? 'review the listed issues before you order.' : 'JLCPCB Gerbers + BOM + CPL + KiCad ready.';
+    const msg = `Generated ${answer.board} (${answer.components} parts, ${answer.routedTraces} routed traces) · ${check}`;
     if (answer.built) return reopen({ text: `${msg} Built ${answer.built}.` });
-    paintPcbGen();
     succeed(msg);
   }
 }
 
-function renderPcbPanel(el) {
+function pcbCardHtml() {
+  const svgBtn = (id, label) => `<button data-psvg="${id}" class="${tools.pcbSvgMode === id ? 'on' : ''}" aria-pressed="${tools.pcbSvgMode === id}">${label}</button>`;
   const s = hasBoard() ? DATA.pcbSpec : null;
-  const lid = (id, label) => `<button data-lid="${id}" data-live id="lid-${id}" class="${tools.lid === id ? 'on' : ''}" aria-pressed="${tools.lid === id}">${label}</button>`;
-  const svgBtn = (id, label) => `<button data-psvg="${id}" class="${tools.pcbSvgMode === id ? 'on' : ''}">${label}</button>`;
-  const mfgOut = `
-        <div id="pcb-mfg-out" hidden style="margin-top:8px">
-          <div class="tool-label" style="margin-bottom:4px"><span>Preview</span><span class="seg">${svgBtn('layout', 'Copper PCB')}${svgBtn('schematic', 'Schematic')}</span></div>
-          <a class="shot" id="pcb-svg-shot" target="_blank" hidden></a>
+  return `
+      <section class="tool-sec pcb-card" id="pcb-card">
+        <h3><span class="pcb-name" title="${esc(pcbName())}">${esc(pcbName())}</span><span class="state-pill" id="pcb-gen-state"></span></h3>
+        <div class="pcb-facts" id="pcb-facts"></div>
+        <div class="pcb-issues" id="pcb-issues" role="note" hidden></div>
+        <div id="pcb-mfg-out" hidden>
+          <div class="caption" id="pcb-other" hidden></div>
+          <div id="pcb-shot" hidden>
+            <div class="seg fill" role="group" aria-label="${T('図の種類', 'Drawing')}">${svgBtn('layout', T('基板（銅箔）', 'Copper PCB'))}${svgBtn('schematic', T('回路図', 'Schematic'))}</div>
+            <a class="shot" id="pcb-svg-shot" target="_blank" rel="noopener"></a>
+            <div class="caption pcb-tap">${T('図をタップして拡大表示', 'Tap diagram to open full-size SVG')}</div>
+          </div>
           <div class="tool-links" id="pcb-mfg-links"></div>
           ${s && !s.used ? '<div class="caption">This carrier is a separate board. The model on screen does not read it, so its fit is not checked.</div>' : ''}
-        </div>`;
-  const summary = `
-      <section class="tool-sec">
-        <h3>Board Summary</h3>
-        ${boardHtml(DATA.pcbSpec)}
-        ${IS_STUDIO ? '' : mfgOut}
+        </div>
       </section>`;
-  el.innerHTML = `
-    <div class="drawer-scroll">
-      ${IS_STUDIO ? '' : summary + offlineNote()}
-      <section class="tool-sec">
-        <h3>Code → PCB (JLCPCB) <span class="state-pill" id="pcb-gen-state"></span></h3>
+}
+function pcbGeneratorHtml(exists) {
+  const form = `
         <div class="tool-stack">
-          <select class="field" id="pcb-tpl" data-live aria-label="PCB template">
-            ${PCB_TEMPLATES.map(([id, name]) => `<option value="${id}"${tools.pcbTpl === id ? ' selected' : ''}>${esc(name)}</option>`).join('')}
-          </select>
+          <select class="field" id="pcb-tpl" data-live aria-label="PCB template"></select>
           <div class="tool-row" style="gap:10px">
             <label class="tool-check"><input type="checkbox" id="pcb-gen-enc" data-live ${tools.enclosure ? 'checked' : ''}> Auto-Enclosure</label>
             <label class="tool-check"><input type="checkbox" id="pcb-gen-sim" data-live ${tools.pcbSim ? 'checked' : ''}> Run SPICE</label>
           </div>
-          <button class="action-btn strong" id="pcb-gen-btn" data-live>Generate PCB &amp; JLCPCB Pack</button>
+          <button class="action-btn ${exists ? '' : 'strong'}" id="pcb-gen-btn" data-live>${esc(GENERATE())}</button>
         </div>
-        ${IS_STUDIO ? mfgOut : ''}
-      </section>
+        <div class="caption pcb-gen-note" id="pcb-gen-note" role="status"></div>
+        <div class="caption" id="pcb-gen-missing" hidden>${T('基板エンジン t3-pcb が入っていません。', 'The t3-pcb engine is not installed.')}</div>`;
+  return exists ? `
+      <section class="tool-sec">
+        <details class="details-fold pcb-fold" id="pcb-regen" ${tools.pcbFold ? 'open' : ''}>
+          <summary>${T('テンプレートから再生成', 'Regenerate from template')}</summary>${form}
+        </details>
+      </section>` : `
+      <section class="tool-sec">
+        <h3>Code → PCB (JLCPCB) <span class="state-pill" id="pcb-gen-state"></span></h3>${form}
+      </section>`;
+}
+
+function renderPcbPanel(el) {
+  const s = hasBoard() ? DATA.pcbSpec : null, exists = hasPcb();
+  const lid = (id, label) => `<button data-lid="${id}" data-live id="lid-${id}" class="${tools.lid === id ? 'on' : ''}" aria-pressed="${tools.lid === id}">${label}</button>`;
+  const summary = `
+      <section class="tool-sec">
+        <h3>Board Summary</h3>
+        ${boardHtml(DATA.pcbSpec)}
+      </section>`;
+  el.innerHTML = `
+    <div class="drawer-scroll">
+      ${exists ? pcbCardHtml() + (IS_STUDIO ? pcbGeneratorHtml(true) + summary : summary + offlineNote() + pcbGeneratorHtml(true))
+        : (IS_STUDIO ? '' : summary + offlineNote()) + pcbGeneratorHtml(false)}
       <section class="tool-sec">
         <h3>EasyEDA Pro <span class="state-pill" id="ee-state"></span></h3>
         <div class="tool-stack">
@@ -439,7 +557,7 @@ function renderPcbPanel(el) {
           <button class="action-btn strong" id="pcb-import" data-live>Import &amp; Build</button>
         </div>
       </section>
-      ${IS_STUDIO ? summary : ''}
+      ${IS_STUDIO && !exists ? summary : ''}
       ${s?.components.length ? `<section class="tool-sec">
         <h3>Component Height <span class="pmat">mm</span></h3>
         <div id="pcb-heights">${s.components.map(heightRow).join('')}</div>
@@ -462,17 +580,19 @@ function renderPcbPanel(el) {
 
   // A file input cannot be filled again after the panel was drawn anew.
   tools.file = null;
-  document.getElementById('pcb-tpl')?.addEventListener('change', e => { tools.pcbTpl = e.target.value; });
-  document.getElementById('pcb-gen-enc')?.addEventListener('change', e => { tools.enclosure = e.target.checked; const cb = document.getElementById('pcb-enclosure'); if (cb) cb.checked = tools.enclosure; });
-  document.getElementById('pcb-gen-sim')?.addEventListener('change', e => { tools.pcbSim = e.target.checked; });
-  onClick('pcb-gen-btn', () => generatePcbPack(false));
+  askOverwrite(false);
+  document.getElementById('pcb-tpl').addEventListener('change', e => { tools.pcbTpl = e.target.value || null; askOverwrite(false); });
+  document.getElementById('pcb-regen')?.addEventListener('toggle', e => { tools.pcbFold = e.target.open; });
+  document.getElementById('pcb-gen-enc').addEventListener('change', e => { tools.enclosure = e.target.checked; document.getElementById('pcb-enclosure').checked = tools.enclosure; });
+  document.getElementById('pcb-gen-sim').addEventListener('change', e => { tools.pcbSim = e.target.checked; });
+  onClick('pcb-gen-btn', clickGenerate);
   el.querySelectorAll('[data-psvg]').forEach(b => b.addEventListener('click', () => {
     tools.pcbSvgMode = b.dataset.psvg;
-    el.querySelectorAll('[data-psvg]').forEach(q => q.classList.toggle('on', q === b));
+    el.querySelectorAll('[data-psvg]').forEach(q => { q.classList.toggle('on', q === b); q.setAttribute('aria-pressed', String(q === b)); });
     paintPcbGen();
   }));
   document.getElementById('pcb-file').addEventListener('change', e => { tools.file = e.target.files[0] || null; paintTools(); });
-  document.getElementById('pcb-enclosure').addEventListener('change', e => { tools.enclosure = e.target.checked; const cb = document.getElementById('pcb-gen-enc'); if (cb) cb.checked = tools.enclosure; });
+  document.getElementById('pcb-enclosure').addEventListener('change', e => { tools.enclosure = e.target.checked; document.getElementById('pcb-gen-enc').checked = tools.enclosure; });
   onClick('ee-start', async () => {
     const answer = await runTool('Starting bridge', '/easyeda/start-bridge', {});
     if (answer?.ok) { tools.bridge = answer; paintBridge(); succeed(answer.state === 'connected' ? 'Connected to EasyEDA Pro' : 'Bridge started. Waiting for EasyEDA Pro…'); }
@@ -708,7 +828,9 @@ function circuitConditions(res) {
 
 function circuitMetricsHtml(res) {
   if (!res) return '<div class="caption" style="margin:0">Run SPICE to inspect waveforms, thermal margins, and coupled motor RPM.</div>';
-  const m = res.metrics || {};
+  const m = res.metrics || {}, on = res.detected || {};
+  // "—" stands for a rail or a regulator that this board does not have.
+  const has = v => v !== undefined && v !== null && v !== '—';
   const badge = res.verdict === 'pass' ? ['good', 'PASS'] : res.verdict === 'warn' ? ['half', 'WARN'] : ['bad', 'FAIL'];
   const kvs = res.kind === 'motor_driver' ? [
     ['Avg motor V', `${m.avgMotorV} V`],
@@ -718,18 +840,19 @@ function circuitMetricsHtml(res) {
     ['Coupled RPM', `${m.steadyRpm} RPM`],
     ['Motor torque', `${m.outputTorqueMnm} mN·m`],
   ] : res.kind === 'pcb_power' ? [
-    ['USB V_bus', `${m.vBusAvgV} V`],
-    ['3.3V rail', `${m.v3v3AvgV} V (min ${m.v3v3MinV} V)`],
-    ['Avg / Peak I', `${m.avgCurrentMa} / ${m.peakCurrentMa} mA`],
-    ['LDO loss', `${m.ldoLossMw} mW`],
-  ] : Object.entries(m).slice(0, 6).map(([k, v]) => [k, String(v)]);
+    has(m.vBusAvgV) && [on.usb === false ? 'V_bus' : 'USB V_bus', `${m.vBusAvgV} V`],
+    has(m.v3v3AvgV) && ['3.3V rail', `${m.v3v3AvgV} V${has(m.v3v3MinV) ? ` (min ${m.v3v3MinV} V)` : ''}`],
+    has(m.avgCurrentMa) && ['Avg / Peak I', `${m.avgCurrentMa} / ${m.peakCurrentMa} mA`],
+    on.ldo !== false && has(m.ldoLossMw) && ['LDO loss', `${m.ldoLossMw} mW`],
+  ].filter(Boolean) : Object.entries(m).slice(0, 6).map(([k, v]) => [k, String(v)]);
   const checks = (res.checks || []).map(c => `<div class="cir-chk ${esc(c.status)}">${esc(c.label)}</div>`).join('');
   return `
     <div class="cir-head"><span class="state-pill ${badge[0]}">${badge[1]}</span><span class="cir-stale" id="cir-stale" role="status" hidden>${T('入力が変わりました。Simulate を押すと更新されます', 'Inputs changed — click Simulate to update')}</span><span class="pmat">${esc(res.engine || 'ngspice')}</span></div>
     ${circuitConditions(res) ? `<div class="kv cir-for"><span>${T('計算した条件', 'Simulated at')}</span><b>${esc(circuitConditions(res))}</b></div>` : ''}
     ${scopeSvg(res)}
     ${kvs.map(([k, v]) => `<div class="kv"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join('')}
-    ${checks ? `<div class="cir-checks">${checks}</div>` : ''}`;
+    ${checks ? `<div class="cir-checks">${checks}</div>` : ''}
+    ${res.assumptions?.length ? `<div class="cir-assume" id="cir-assume"><b>${T('この計算の前提', 'Assumed in this simulation')}</b><ul>${res.assumptions.map(a => `<li>${esc(a)}</li>`).join('')}</ul></div>` : ''}`;
 }
 
 async function driveMechanismFromCircuit(res) {
@@ -774,7 +897,7 @@ function renderCircuitPanel(el) {
     <section class="tool-sec">
       <h3>PCB Power Tree</h3>
       <div class="tool-stack">
-        <label class="tool-label">USB V_bus, V<input class="field num" id="cir-v" type="number" min="3.3" max="20" step="0.1" value="${tools.cirBusV}" data-live></label>
+        <label class="tool-label">${hasBoard() && !DATA.pcbSpec.connectors.some(c => /usb/i.test(c.kind)) ? 'Supply' : 'USB V_bus'}, V<input class="field num" id="cir-v" type="number" min="3.3" max="20" step="0.1" value="${tools.cirBusV}" data-live></label>
         <label class="tool-label">Load duty, %<input class="field num" id="cir-duty" type="number" min="5" max="100" step="5" value="${tools.cirBusDuty}" data-live></label>
         <button class="action-btn strong" id="cir-pcb" data-live>Simulate Board Power Tree</button>
       </div>
@@ -851,7 +974,8 @@ function renderCircuitPanel(el) {
     const answer = await runTool('Simulating PCB power tree', '/circuit/from-pcb', { supplyV: tools.cirBusV, loadDuty: tools.cirBusDuty });
     if (!answer?.ok) return;
     circuitDone('pcb', ran, answer);
-    succeed(`${answer.verdict.toUpperCase()}: V_3V3 ${answer.metrics.v3v3AvgV} V · ${answer.metrics.avgCurrentMa} mA avg`);
+    const m = answer.metrics, facts = [[m.v3v3AvgV, v => `V_3V3 ${v} V`], [m.avgCurrentMa, v => `${v} mA avg`]].filter(([v]) => Number.isFinite(v)).map(([v, say]) => say(v));
+    succeed([answer.verdict.toUpperCase(), facts.join(' · ')].filter(Boolean).join(': '));
   });
   onClick('cir-net-run', async () => {
     tools.cirNet = netBox.value;

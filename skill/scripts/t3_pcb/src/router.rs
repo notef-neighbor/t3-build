@@ -20,6 +20,7 @@ struct Obstacle<'a> {
     net: usize,
     layers: u8,
     drill_keepout: bool,
+    npth: bool,
 }
 impl<'a> Obstacle<'a> {
     fn pad(p: &'a Pad) -> Self {
@@ -32,6 +33,7 @@ impl<'a> Obstacle<'a> {
             net: p.net,
             layers: if p.drill > 0. { 3 } else { 1 },
             drill_keepout: true,
+            npth: p.hole(),
         }
     }
     fn segment(a: Point, z: Point, net: usize, width: f64) -> Self {
@@ -43,6 +45,7 @@ impl<'a> Obstacle<'a> {
             net,
             layers: if a.back { 2 } else { 1 },
             drill_keepout: false,
+            npth: false,
         }
     }
     fn via(center: XY, net: usize) -> Self {
@@ -54,7 +57,16 @@ impl<'a> Obstacle<'a> {
             net,
             layers: 3,
             drill_keepout: true,
+            npth: false,
         }
+    }
+    fn keepout(&self, clearance: f64) -> f64 {
+        self.radius
+            + if self.npth {
+                clearance.max(NPTH_CLEARANCE)
+            } else {
+                clearance
+            }
     }
     // Squared distance from the core to [a, a + delta], axis aligned.
     fn distance2(&self, a: XY, delta: XY) -> f64 {
@@ -163,7 +175,7 @@ impl Grid {
             if !other && !o.drill_keepout {
                 continue;
             }
-            let r = o.radius + self.clearance - EPS;
+            let r = o.keepout(self.clearance) - EPS;
             let track2 = (r + self.radius).powi(2);
             let via2 = (r + VIA / 2.).powi(2);
             let margin = r + self.radius.max(VIA / 2.) + s;
@@ -214,7 +226,7 @@ impl Grid {
                 o.net == p.net
                     || o.layers & layer == 0
                     || o.distance2(a, (b.0 - a.0, b.1 - a.1))
-                        >= (o.radius + self.clearance + self.radius - EPS).powi(2)
+                        >= (o.keepout(self.clearance) + self.radius - EPS).powi(2)
             })
         };
         let mut best = None;
@@ -272,7 +284,7 @@ impl Grid {
                 .map(|end| {
                     let j = end.index;
                     ((i % self.cols).abs_diff(j % self.cols)
-                        + (i % self.plane / self.cols).abs_diff(j % self.plane))
+                        + (i % self.plane / self.cols).abs_diff(j % self.plane / self.cols))
                         as u32
                         * 10
                 })
@@ -424,6 +436,7 @@ pub fn route(b: &mut Board) {
                 .push(format!("unrouted connection: {} -> {}", a.id, z.id));
         }
     }
+    b.check_npth_routes();
 }
 #[cfg(test)]
 mod tests {
@@ -467,6 +480,55 @@ mod tests {
         }
         grid.cost.fill(u32::MAX);
         assert!(grid.search(a, b, &obs).is_none());
+    }
+
+    #[test]
+    fn npth_blocks_via_and_both_copper_layers_and_final_drc() {
+        let mut board = Board::read(
+            json::parse(
+                r#"{
+            "widthMm":20,"heightMm":10,"clearanceMm":0.15,"gridMm":0.1,
+            "components":[
+                {"name":"A","type":"pinheader","pinCount":1,"pcbX":-6,"lcsc":"C1"},
+                {"name":"B","type":"pinheader","pinCount":1,"pcbX":6,"lcsc":"C1"},
+                {"name":"H","type":"hole","diameter":2}
+            ],
+            "traces":[{"from":".A > .pin1","to":".B > .pin1","widthMm":0.2}]
+        }"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut grid = Grid::new(&board);
+        grid.prepare(&[Obstacle::pad(&board.pads[2])], 1, 0.2);
+        let center = 50 * grid.cols + 100;
+        for layer in [0, grid.plane] {
+            assert_eq!(grid.copper[layer + center + 13] & BLOCK, BLOCK);
+            assert_eq!(grid.copper[layer + center + 14] & BLOCK, 0);
+        }
+        assert!(grid.drill[center + 15]);
+        assert!(!grid.drill[center + 16]);
+        // Deliberately bypass the search to exercise the independent post-route check.
+        board.vias.push(((11.5, 5.), 1));
+        board.traces[0].route = vec![
+            Point {
+                at: (4., 6.3),
+                back: true,
+            },
+            Point {
+                at: (16., 6.3),
+                back: true,
+            },
+        ];
+        board.check_npth_routes();
+        assert!(board
+            .warnings
+            .iter()
+            .any(|s| s.contains("NPTH via clearance")));
+        assert!(board
+            .warnings
+            .iter()
+            .any(|s| s.contains("NPTH track clearance")));
     }
 
     #[test]

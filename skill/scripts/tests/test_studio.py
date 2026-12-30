@@ -1315,6 +1315,224 @@ class PageTest(BrowserCase):
         self.assertLessEqual(page.js("new TextEncoder().encode(fileStem('𠮷'.repeat(200))).length"), 240)
 
 
+class CarrierTest(BrowserCase):
+    """The PCB, Circuit and Build it tabs with the files of a generated board, without the board engine."""
+
+    TEMPLATES = [
+        {"id": "pwm_motor_controller", "label": "PWM Motor Controller (JLCPCB-ready)", "sizeMm": [46, 32]},
+        {"id": "imu_servo_controller", "label": "IMU & Servo Controller", "sizeMm": [64, 44]},
+        {"id": "from_the_engine", "label": "Only the engine knows this one", "sizeMm": [10, 10]},
+    ]
+
+    def setUp(self):
+        super().setUp()
+        self.made = []
+        status = {"available": True, "engine": "t3-pcb", "binary": "t3-pcb", "version": "0", "templates": self.TEMPLATES}
+        for target, name, new in ((studio_tools.pcb_gen, "status", lambda *_: status),
+                                  (studio_tools.pcb_gen, "generate_pcb", self.generate)):  # fmt: skip
+            patch = mock.patch.object(target, name, new)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def carrier(self, board="t3_imu_servo_controller", issues=()):
+        """What `pcb generate` leaves in the project."""
+        source = boards.kicad(self.project).rename(self.project / f"{board}.kicad_pcb")
+        easyeda.import_pcb(self.project, source)
+        spec_file = self.project / "inputs" / "pcb_spec.json"
+        if not spec_file.is_file():
+            spec_file = self.project / "pcb_spec.json"
+        spec = json.loads(spec_file.read_text())
+        spec["source"]["board"] = board
+        spec_file.write_text(json.dumps(spec))
+        kicad = self.project / "pcb_mfg" / "kicad"
+        shutil.rmtree(kicad, ignore_errors=True)
+        kicad.mkdir(parents=True)
+        source.rename(kicad / source.name)
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 44" width="640" height="440"><rect width="64" height="44" fill="#0a4"/></svg>'
+        for name in ("pcb_layout.svg", "schematic.svg"):
+            (self.project / name).write_text(svg)
+        for name in ("jlcpcb_order_pack.zip", "gerbers.zip", "bom_jlcpcb.csv", "cpl_jlcpcb.csv"):
+            (self.project / "pcb_mfg" / name).write_bytes(b"x")
+        (self.project / "pcb_mfg" / "circuit.json").write_text(json.dumps([{"type": "pcb_trace"}] * 7 + [{"type": "pcb_via"}] * 3))
+        patch = mock.patch.object(studio_tools.pcb_gen, "_read_preflight", lambda *_: (not issues, list(issues)))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def generate(self, project, template=None, **_):
+        self.made.append(template)
+        self.carrier(f"t3_{template}")
+        return {"ok": True, "packReady": True, "board": f"t3_{template}", "components": 11, "routedTraces": 5, "vias": 2}
+
+    def top(self, selector):
+        return self.page.js(f"document.querySelector({json.dumps(selector)}).getBoundingClientRect().top")
+
+    def test_board_comes_before_the_template_form(self):
+        page = self.page
+        self.carrier(issues=["one", "two", "three", "<b>four</b>"])
+        for width, height in ((390, 844), (1280, 800)):
+            with self.subTest(width):
+                page("size", width=width, height=height)
+                self.addCleanup(page, "size", width=1100, height=720)
+                self.open("pcb")
+                page.wait("document.querySelector('#pcb-svg-shot img')?.naturalWidth > 0")
+                text = page.js("document.getElementById('pcb-card').innerText")
+                for words in ("t3_imu_servo_controller", "60.0 × 40.0 mm", "7 traces", "3 vias", "Review DRC/BOM", "one", "three", "+1 more", "Tap diagram"):
+                    self.assertIn(words, text)
+                self.assertEqual(page.js("document.querySelectorAll('#pcb-issues li b').length"), 0)
+                self.assertFalse(page.js("document.getElementById('pcb-regen').open"))
+                self.assertFalse(page.js("document.getElementById('pcb-gen-btn').checkVisibility()"))
+                order = [self.top(s) for s in ("#pcb-card h3", "#pcb-issues", "#pcb-svg-shot", "#pcb-mfg-links a", "#pcb-regen")]
+                self.assertEqual(order, sorted(order))
+                self.assertEqual(page.js("document.querySelector('#pcb-mfg-links a').download"), "jlcpcb_order_pack.zip")
+        self.assertTrue(page.js("document.getElementById('pcb-svg-shot').href.includes('pcb_layout.svg')"))
+
+    def test_order_pack_needs_no_scrolling_on_a_phone(self):
+        self.carrier()
+        self.page("size", width=390, height=844)
+        self.addCleanup(self.page, "size", width=1100, height=720)
+        self.open("pcb")
+        self.page.wait("document.querySelector('#pcb-svg-shot img')?.naturalWidth > 0")
+        time.sleep(0.4)  # the sheet slides in
+        self.assertTrue(self.page.js("""(() => { const box = document.querySelector('#drawer .drawer-scroll').getBoundingClientRect();
+          return ['#pcb-card h3', '#pcb-svg-shot img', '#pcb-mfg-links a'].every(s => { const r = document.querySelector(s).getBoundingClientRect(); return r.top >= box.top && r.bottom <= box.bottom; }); })()"""))
+
+    def test_other_board_is_replaced_only_after_a_second_click(self):
+        page = self.page
+        self.carrier()
+        self.open("pcb")
+        page.wait("document.querySelector('#pcb-tpl [value=from_the_engine]')")
+        self.assertEqual(page.js("document.getElementById('pcb-tpl').value"), "imu_servo_controller")
+        page("click", sel="#pcb-regen summary")
+        page.js("document.getElementById('pcb-gen-enc').click()")
+        pick = "(() => { const s = document.getElementById('pcb-tpl'); s.value = %s; s.dispatchEvent(new Event('change')); })()"
+        label = "document.getElementById('pcb-gen-btn').textContent"
+        page.js(pick % "'pwm_motor_controller'")
+        page("click", sel="#pcb-gen-btn")
+        self.assertEqual(page.js(label), "Overwrite current PCB?")
+        self.assertIn("t3_imu_servo_controller", page.js("document.getElementById('pcb-gen-note').textContent"))
+        # The second half of a double click, and another choice, are no confirmation.
+        page.js("document.getElementById('pcb-gen-btn').dispatchEvent(new MouseEvent('click', { detail: 2, bubbles: true }))")
+        page.js(pick % "'from_the_engine'")
+        self.assertIn("Generate", page.js(label))
+        page("click", sel="#pcb-gen-btn")
+        page.wait(f"{label}.startsWith('Generate')", 8000)  # it is taken back by itself
+        self.assertEqual(self.made, [])
+        page.js(pick % "'pwm_motor_controller'")
+        page("click", sel="#pcb-gen-btn")
+        page("click", sel="#pcb-gen-btn")
+        page.wait("!tools.job && tools.say")
+        self.assertEqual(self.made, ["pwm_motor_controller"])
+        self.assertIn("t3_pwm_motor_controller", page.js("document.getElementById('pcb-card').innerText"))
+        # The same template again replaces nothing of somebody else.
+        page("click", sel="#pcb-gen-btn")
+        page.wait("!tools.job && tools.say")
+        self.assertEqual(self.made, ["pwm_motor_controller"] * 2)
+
+    def test_board_of_another_origin_preselects_no_template(self):
+        page = self.page
+        self.carrier("my_own_board")
+        self.open("pcb")
+        page("click", sel="#pcb-regen summary")
+        self.assertEqual(page.js("[document.getElementById('pcb-tpl').value, document.getElementById('pcb-tpl').selectedOptions[0].textContent]"), ["", "Choose a template…"])
+        page("click", sel="#pcb-gen-btn")
+        self.assertIn("Choose a template first", page.js("document.getElementById('pcb-gen-note').textContent"))
+        self.assertFalse(page.js("Boolean(tools.job)"))
+        self.assertEqual(self.made, [])
+
+    def test_form_is_open_without_a_board(self):
+        page = self.page
+        self.open("pcb")
+        self.assertTrue(page.js("PCB_TEMPLATES.some(t => t.id === 'imu_servo_controller')"))
+        page.wait("document.querySelector('#pcb-tpl [value=from_the_engine]')")
+        self.assertIsNone(page.js("document.getElementById('pcb-card')"))
+        self.assertTrue(page.js("document.getElementById('pcb-gen-btn').checkVisibility()"))
+        self.assertEqual(page.js("document.getElementById('pcb-tpl').value"), "pwm_motor_controller")
+
+    def test_offline_page_shows_the_board_and_offers_the_kit_first(self):
+        page = self.page
+        self.carrier()
+        target = Path(export_preview(self.project)["html"])
+        # A build puts its kit into the page like this.
+        mark = '<script id="scene-data"'
+        kit = '<script id="archive" type="application/octet-stream">a2l0</script>'
+        target.write_text(target.read_text("utf-8").replace(mark, f"{kit}\n{mark}", 1), "utf-8")
+        page("goto", url=target.as_uri() + "?tab=pcb")
+        page.wait("document.querySelector('#pcb-svg-shot img')?.naturalWidth > 0")
+        self.assertTrue(page.js("document.getElementById('pcb-svg-shot').href.startsWith('blob:')"))
+        self.assertLess(self.top("#pcb-svg-shot"), self.top("#pcb-regen"))
+        page("click", sel="[data-tab=build]")
+        page("click", sel="#btn-dl-menu")
+        self.assertEqual(page.js("document.querySelector('#dl-menu > *').id"), "dl-offline-kit")
+        self.assertGreater(page.js("document.querySelectorAll('#dl-menu .disabled').length"), 0)
+
+    def test_circuit_shows_only_what_the_board_has(self):
+        self.open("circuit")
+        show = """(() => { const d = document.createElement('div'); d.innerHTML = circuitMetricsHtml({ kind: 'pcb_power', verdict: 'pass', params: {},
+          detected: { ldo: %s, usb: false }, assumptions: %s, checks: [],
+          metrics: { vBusAvgV: 5, v3v3AvgV: %s, v3v3MinV: %s, avgCurrentMa: 388.5, peakCurrentMa: 400, ldoLossMw: %s } }); return d.textContent; })()"""
+        bare = self.page.js(show % ("false", '["U9 <b>is not modelled</b>"]', "'—'", "'—'", "0"))
+        for words in ("— V", "3.3V", "LDO", "USB"):
+            self.assertNotIn(words, bare)
+        self.assertIn("388.5 / 400 mA", bare)
+        self.assertIn("U9 <b>is not modelled</b>", bare)
+        full = self.page.js(show % ("true", "[]", "3.3", "3.2", "120"))
+        self.assertIn("3.3 V (min 3.2 V)", full)
+        self.assertIn("120 mW", full)
+        self.assertNotIn("Assumed", full)
+
+
+class PhoneTest(BrowserCase):
+    def setUp(self):
+        super().setUp()
+        self.page("size", width=390, height=844)
+        self.addCleanup(self.page, "size", width=1100, height=720)
+
+    def test_long_tab_names_are_cut_short(self):
+        self.open("editor")
+        self.page.js("(() => { DATA.studies[0].label = '50 N pressed on the rim of the lower half'; document.getElementById('tabstrip').replaceChildren(); buildTabs(); })()")
+        width, title, text = self.page.js("(() => { const b = document.querySelector('[data-tab=study-1]'); return [b.querySelector('.nt-label').offsetWidth, b.title, b.textContent]; })()")
+        self.assertLessEqual(width, 160)
+        self.assertEqual((title, text), ("50 N pressed on the rim of the lower half",) * 2)
+
+    def test_note_leaves_the_tapped_point_free(self):
+        self.open("editor")
+        for x, y in ((165, 330), (20, 60), (380, 700), (200, 20)):
+            with self.subTest((x, y)):
+                box = self.page.js(f"""(() => {{ const r = canvas.getBoundingClientRect(); openNotePop({{ clientX: r.left + {x}, clientY: r.top + {y} }}, null);
+                  const p = document.getElementById('note-pop').getBoundingClientRect(); return [p.left - r.left, p.top - r.top, p.right - r.left, p.bottom - r.top, r.width, r.height]; }})()""")
+                self.assertTrue(box[3] <= y - 12 or box[1] >= y + 12, box)
+                self.assertTrue(box[0] >= 0 and box[1] >= 0 and box[2] <= box[4] and box[3] <= box[5], box)
+
+    def test_step_strip_opens_the_steps(self):
+        page = self.page
+        self.open("build")
+        page.js("(() => { DATA.steps[2].text = 'とても長い手順です。'.repeat(20); buildMode = 'assembly'; setBuildStep(2); })()")
+        page("click", sel="#ms-next")
+        page("click", sel="#ms-prev")
+        self.assertFalse(page.js("drawerOpen"))
+        page("click", sel="#mob-step-strip .ms-v")
+        self.assertTrue(page.js("drawerOpen && !document.getElementById('drawer').classList.contains('hidden')"))
+        gap = page.js("document.querySelector('.step-card.active').getBoundingClientRect().top - document.querySelector('#drawer .drawer-scroll').getBoundingClientRect().top")
+        self.assertTrue(0 <= gap < 20, gap)
+
+    def test_pin_banner_is_hidden_on_the_print_bed(self):
+        page = self.page
+        self.open("editor")
+        page.js("setPins([{ n: 1, id: null, part: 'case', label: 'Case', point: [0, 0, 4], text: 'a' }])")
+        hidden = "document.getElementById('pin-pill').hidden"
+        self.assertFalse(page.js(hidden))
+        page("click", sel="[data-tab=build]")
+        self.assertTrue(page.js(hidden))
+        page("click", sel="[data-build=assembly]")
+        self.assertFalse(page.js(hidden))
+
+    def test_advice_fits_the_step(self):
+        self.open("build")
+        advice = self.page.js("""[{ text: 'Print the five parts', parts: ['case', 'crank'] }, { text: '5 つの部品を印刷する', parts: ['crank'] },
+          { text: 'Drop the pad into the cup', parts: ['case'] }, { text: 'Print the crank and slide it onto the axle', parts: ['crank'] }].map(stepAdvice)""")
+        self.assertEqual(["rotation" in a for a in advice], [False, False, False, True])
+
+
 class FakeFirmware:
     """The simulated chip without a compiler. A step takes a moment, as with the electrical check."""
 

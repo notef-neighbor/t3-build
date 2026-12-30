@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -609,6 +610,54 @@ def _finish_csv(files: dict, board_spec) -> None:
             writer.writerows(rows)
 
 
+def _check_fab_limits(records, issues):
+    """Recheck drilled features and NPTH clearances from the exported geometry."""
+    board = next(r for r in records if r["type"] == "pcb_board")
+    clearance = max(0.25, board.get("clearanceMm", 0.2))
+    holes = [r for r in records if r["type"] == "pcb_hole"]
+    for item in records:
+        kind = item["type"]
+        if kind == "pcb_port":
+            name, drill = item["pcb_port_id"], item["drill"]
+            w, h = item["size"]
+        elif kind == "pcb_via":
+            name, drill = f"via ({item['x']}, {item['y']})", item["hole_diameter"]
+            w = h = item["outer_diameter"]
+        elif kind == "pcb_hole":
+            name, drill = item["name"], item["hole_diameter"]
+        elif kind == "pcb_trace":
+            name = " -> ".join(item["connectsTo"])
+            for a, b in zip(item["route"], item["route"][1:]):
+                if a["layer"] != b["layer"]:
+                    continue
+                for hole in holes:
+                    # All exported trace segments are orthogonal with round caps.
+                    dx, dy = (max(min(a[k], b[k]) - hole[k], hole[k] - max(a[k], b[k]), 0) for k in ("x", "y"))
+                    if math.hypot(dx, dy) < (hole["hole_diameter"] + a["width"]) / 2 + clearance - 2e-6:
+                        issues.append(f"NPTH track clearance < {clearance:g} mm: {hole['name']} and {name}")
+            continue
+        else:
+            continue
+        if kind != "pcb_port" or drill != 0:
+            if not math.isfinite(drill) or drill < 0.30:
+                issues.append(f"{name}: minimum drill diameter is 0.30 mm")
+            if kind != "pcb_hole" and (min(w, h) - drill) / 2 < 0.15 - 1e-9:
+                issues.append(f"{name}: minimum annular ring is 0.15 mm")
+        if kind == "pcb_hole":
+            continue
+        for hole in holes:
+            dx, dy = hole["x"] - item["x"], hole["y"] - item["y"]
+            if drill > 0 and w == h:
+                distance = math.hypot(dx, dy) - w / 2
+            else:
+                angle = math.radians(item.get("rotation", 0))
+                c, s = math.cos(angle), math.sin(angle)
+                distance = math.hypot(max(0, abs(dx*c + dy*s) - w/2), max(0, abs(dy*c - dx*s) - h/2))
+            # Positions in circuit.json are rounded to six decimal places.
+            if distance < hole["hole_diameter"] / 2 + clearance - 2e-6:
+                issues.append(f"NPTH copper clearance < {clearance:g} mm: {hole['name']} and {name}")
+
+
 def preflight(project: Path) -> dict:
     """Validate the actual manufacturing files, including the copies inside the order pack."""
     mfg = Path(project) / "pcb_mfg"
@@ -617,6 +666,7 @@ def preflight(project: Path) -> dict:
     parts = {}
     bom_rows = []
     unverified = []
+    dnp = []
     try:
         with (mfg / "bom_jlcpcb.csv").open(encoding="utf-8-sig", newline="") as f:
             bom_rows = list(csv.DictReader(f, strict=True))
@@ -629,8 +679,6 @@ def preflight(project: Path) -> dict:
                     if ref in parts:
                         issues.append(f"Duplicate BOM designator: {ref}")
                     parts[ref] = code
-        if not parts:
-            issues.append("Empty BOM")
     except (OSError, ValueError, csv.Error) as exc:
         issues.append(f"Invalid BOM: {exc}")
 
@@ -648,10 +696,15 @@ def preflight(project: Path) -> dict:
         if not isinstance(records, list) or not all(isinstance(x, dict) for x in records):
             raise ValueError("expected an array of circuit elements")
         _check_placements(placements, records, issues)
+        _check_fab_limits(records, issues)
         _check_rails(records, issues)
         unverified = _check_supplier_parts(bom_rows, records, issues)
         pins = {**_HEADER_PINS, **_IC_PINS}
-        if Counter(x["name"] for x in records if x.get("type") == "source_component") != Counter(parts.keys()):
+        components = [x for x in records if x.get("type") == "source_component"]
+        dnp = [x["name"] for x in components if x.get("dnp") is True]
+        if not parts and not dnp:
+            issues.append("Empty BOM")
+        if Counter(x["name"] for x in components if x.get("dnp") is not True) != Counter(parts.keys()):
             issues.append("BOM designators differ from circuit")
         connections = Counter(tuple(sorted(x["connected_source_port_ids"])) for x in records if x.get("type") == "source_trace")
         routed = Counter()
@@ -672,6 +725,10 @@ def preflight(project: Path) -> dict:
             if kind != "source_component":
                 continue
             ref = x["name"]
+            if x.get("dnp") is True:
+                if x.get("pin_count") != actual_pins[ref]:
+                    issues.append(f"{ref}: DNP pinCount differs from PCB pads")
+                continue
             code = parts.get(ref)
             if not code:
                 issues.append(f"{ref}: missing BOM part")
@@ -717,7 +774,7 @@ def preflight(project: Path) -> dict:
     except (OSError, KeyError, zipfile.BadZipFile) as exc:
         issues.append(f"Incomplete manufacturing pack: {exc}")
 
-    report = {"version": 4, "ok": not issues, "packReady": not issues, "issues": issues,
+    report = {"version": 5, "ok": not issues, "packReady": not issues, "issues": issues, "dnpParts": dnp,
               "unverifiedParts": unverified, "sha256": hashes, "mtimeNs": mtimes}
     (mfg / "preflight.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
@@ -732,12 +789,13 @@ def _read_preflight(mfg: Path) -> tuple[bool, list]:
             return False, report["issues"] or ["Preflight failed"]
         if report.get("mtimeNs") != _pack_mtimes(mfg) or report.get("sha256") != _pack_hashes(mfg):
             return False, ["Manufacturing files changed since preflight"]
-        if report.get("version") != 4:
-            # Old reports predate placement, electrical or part catalog checks. Validate matching files without changing them.
+        if report.get("version") != 5:
+            # Revalidate older reports against the current placement, fabrication and electrical rules.
             records = json.loads((mfg / "circuit.json").read_text(encoding="utf-8"))
             issues = []
             with (mfg / "cpl_jlcpcb.csv").open(encoding="utf-8-sig", newline="") as stream:
                 _check_placements(csv.DictReader(stream, strict=True), records, issues)
+            _check_fab_limits(records, issues)
             _check_rails(records, issues)
             with (mfg / "bom_jlcpcb.csv").open(encoding="utf-8-sig", newline="") as stream:
                 _check_supplier_parts(csv.DictReader(stream, strict=True), records, issues)
@@ -780,6 +838,41 @@ def _package_heights(project, board_spec):
     easyeda._write_spec(project, easyeda.validate_spec(spec))
 
 
+def _check_spec_keys(spec):
+    """Guard dimensions and routing rules without restricting extension metadata."""
+    def check(obj, where, keys):
+        if not isinstance(obj, dict):
+            return
+        for key in keys:
+            for alias in (key.lower(), key.removesuffix("Mm"), key.removesuffix("Mm").lower()):
+                if alias != key and alias in obj:
+                    raise ValueError(f"PCB generation failed: {where}.{alias} is not supported, use {key}")
+
+    if not isinstance(spec, dict):
+        raise ValueError("PCB generation failed: expected a JSON object")
+    check(spec, "board", ("widthMm", "heightMm", "gridMm", "traceWidthMm", "powerWidthMm", "clearanceMm"))
+    if isinstance(spec.get("traces"), list):
+        for index, item in enumerate(spec["traces"]):
+            check(item, f"traces[{index}]", ("widthMm",))
+
+
+def _save_spec(staged: Path, dest: Path, board_name: str):
+    """Keep an exact copy when switching designs. Never replace a spec on compiler failure."""
+    if dest.is_file():
+        previous = dest.read_bytes()
+        try:
+            old_name = json.loads(previous).get("name", "board")
+        except (AttributeError, ValueError):
+            old_name = None
+        if old_name != board_name:
+            backup = dest.with_name(f"{dest.name}.bak-{time.time_ns()}")
+            with backup.open("xb") as stream:
+                stream.write(previous)
+        elif previous == staged.read_bytes():
+            return
+    staged.replace(dest)
+
+
 def generate_pcb(
     project: Path,
     *,
@@ -803,35 +896,33 @@ def generate_pcb(
         input_path = Path(board_file).resolve()
         if input_path.suffix.lower() != ".json":
             raise ValueError("Use a JSON board specification with --spec-file")
+        source_text = input_path.read_text(encoding="utf-8")
+        try:
+            board_spec = json.loads(source_text)
+        except ValueError as exc:
+            raise ValueError(f"PCB generation failed: {exc}") from exc
     else:
         board_spec = spec if spec is not None else BOARD_TEMPLATES.get(template)
         if board_spec is None:
             raise ValueError(f"Unknown board template {template!r}. Available: {', '.join(BOARD_TEMPLATES)}")
-        input_path = mfg_dir / "board_spec.json"
-        input_path.write_text(json.dumps(board_spec, indent=2), encoding="utf-8")
+        source_text = json.dumps(board_spec, indent=2)
 
-    proc = subprocess.run(
-        [str(binary), str(input_path), str(mfg_dir)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=90,
-        check=False,
-    )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip().splitlines()[-8:]
-        raise ValueError("PCB generation failed: " + " | ".join(detail))
-    # circuit from-pcb and the BOM read colours and channel types from here.
-    source_text = input_path.read_text(encoding="utf-8")
-    if input_path != mfg_dir / "board_spec.json":
-        (mfg_dir / "board_spec.json").write_text(source_text, encoding="utf-8")
-
-    raw = json.loads(proc.stdout)
-    if raw.get("ok") is not True or raw.get("engine") != ENGINE:
-        raise ValueError("Invalid t3-pcb response")
+    _check_spec_keys(board_spec)
+    with tempfile.TemporaryDirectory(dir=mfg_dir, prefix=".spec-") as tmp:
+        staged = Path(tmp) / "board_spec.json"
+        staged.write_text(source_text, encoding="utf-8")
+        proc = subprocess.run(
+            [str(binary), str(staged), str(mfg_dir)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90, check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip().splitlines()[-8:]
+            raise ValueError("PCB generation failed: " + " | ".join(detail))
+        raw = json.loads(proc.stdout)
+        if raw.get("ok") is not True or raw.get("engine") != ENGINE:
+            raise ValueError("Invalid t3-pcb response")
+        _save_spec(staged, mfg_dir / "board_spec.json", raw["board"])
     files = raw.get("files") or {}
-    board_spec = json.loads(source_text)
     _finish_csv(files, board_spec)
 
     # Package JLCPCB-ready gerbers.zip + complete jlcpcb_order_pack.zip!
@@ -889,6 +980,7 @@ def generate_pcb(
         "ok": True,
         "packReady": report["packReady"],
         "preflightIssues": report["issues"],
+        "dnpParts": report["dnpParts"],
         "unverifiedParts": report["unverifiedParts"],
         "engine": raw["engine"],
         **{key: raw[key] for key in ("version", "gridMm", "clearanceMm", "routingMs", "nets", "traces")},

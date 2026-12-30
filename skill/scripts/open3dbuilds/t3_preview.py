@@ -286,6 +286,15 @@ def _board_images(project: Path) -> dict:
     return found
 
 
+def _board_counts(project: Path) -> dict | None:
+    """Traces and vias of the generated board, as `pcb generate` reports them."""
+    try:
+        text = (project / "pcb_mfg" / "circuit.json").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    return {key: len(re.findall(rf'"type"\s*:\s*"{kind}"', text)) for key, kind in (("traces", "pcb_trace"), ("vias", "pcb_via"))}
+
+
 def _collect_scene_data(
     project: Path,
     live_server: bool = False,
@@ -577,6 +586,7 @@ def _collect_scene_data(
         "studies": studies_data,
         "physics": _last_physics(project / "try_physics.json"),
         "pcbSpec": board_summary(project),
+        "boardCounts": _board_counts(project),
         "boardImages": {} if live_server else _board_images(project),
         "sculta": sculta_source(project),
         "circuit": circuit_summary(project),
@@ -665,7 +675,9 @@ HTML_TEMPLATE = """<!doctype html>
     border-color: rgba(255,255,255,0.12);
   }
   .navtab svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.8; }
-  .navtab .dot { width: 6px; height: 6px; border-radius: 50%; }
+  .navtab .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  /* The full line height keeps the lower part of letters like "g", which the clipping would cut off. */
+  .navtab .nt-label { max-width: 160px; overflow: hidden; text-overflow: ellipsis; line-height: 1.4; }
   .top-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
   .doc-title {
     max-width: min(240px, 22vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1181,7 +1193,8 @@ HTML_TEMPLATE = """<!doctype html>
       background: rgba(22,22,20,0.95); border: 1px solid rgba(217,119,87,0.42);
       backdrop-filter: blur(12px); box-shadow: 0 8px 24px rgba(0,0,0,0.45);
     }
-    .mob-step-strip .ms-mid { flex: 1; min-width: 0; text-align: center; }
+    .mob-step-strip .ms-mid { flex: 1; min-width: 0; text-align: center; cursor: pointer; }
+    .mob-step-strip .ms-k::after { content: " ▴"; }
     .mob-step-strip .ms-k { font: 600 10px/1.1 ui-monospace, monospace; color: var(--c-terra); }
     .mob-step-strip .ms-v { font: 600 12px/1.3 var(--font-sans, sans-serif); color: #fff; margin-top: 2px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; }
     .mob-step-strip button {
@@ -2644,6 +2657,8 @@ function setAnnotateMode(on) {
 document.getElementById('btn-ann-done')?.addEventListener('click', () => { setAnnotateMode(false); renderDock(); });
 // The text that was put on the clipboard last, on a page without a server.
 let copiedNote = null;
+const NARROW_NOTE = 480; // px of stage width up to which the note opens above or below the point
+const NOTE_GAP = 18; // px, leaves the pin of 22 px and the fingertip free
 function openNotePop(e, hit, stroke = null) {
   const rect = canvas.getBoundingClientRect(), pop = document.getElementById('note-pop'), input = document.getElementById('np-input');
   const wasOpen = pop.classList.contains('open'), draft = wasOpen && pendingNote && input.value.trim();
@@ -2666,8 +2681,16 @@ function openNotePop(e, hit, stroke = null) {
   dropCopied();
   showPin(null);
   pop.classList.add('open');
-  pop.style.left = Math.max(8, Math.min(rect.width - pop.offsetWidth - 15, e.clientX - rect.left + 12)) + 'px';
-  pop.style.top = Math.max(12, Math.min(rect.height - pop.offsetHeight - 12, e.clientY - rect.top - 16)) + 'px';
+  const x = e.clientX - rect.left, y = e.clientY - rect.top, w = pop.offsetWidth, h = pop.offsetHeight;
+  if (rect.width <= NARROW_NOTE) {
+    // Beside the point there is no room. Above comes first, because the keyboard of a phone covers the lower half.
+    const above = y - NOTE_GAP - h, below = y + NOTE_GAP, fits = above >= 12 || y > rect.height / 2;
+    pop.style.left = Math.max(8, Math.min(rect.width - w - 8, x - w / 2)) + 'px';
+    pop.style.top = (fits ? Math.max(12, above) : below) + 'px';
+  } else {
+    pop.style.left = Math.max(8, Math.min(rect.width - w - 15, x + 12)) + 'px';
+    pop.style.top = Math.max(12, Math.min(rect.height - h - 12, y - 16)) + 'px';
+  }
   input.focus();
 }
 // What was copied already is finished. Anything else that was written stays a draft.
@@ -2732,9 +2755,12 @@ function pinStateText() {
   if (s?.listening) return T('。AI が待っています', ' · AI listening');
   return T('。チャットで「メモを読んで」と伝えてください', ' — ask your AI to apply notes');
 }
+// On the print bed the parts lie somewhere else, so a pin would point at the printer.
+const onPrintBed = () => activeTab === 'build' && buildMode === 'bed';
+const paintPinPill = () => { document.getElementById('pin-pill').hidden = !pins.list.length || onPrintBed(); };
 function paintPins() {
   const n = pins.list.length, box = document.getElementById('pins');
-  document.getElementById('pin-pill').hidden = !n;
+  paintPinPill();
   setText('pin-text', `${n > 1 ? T(`${n} 件ピン済み`, `${n} pinned`) : T('ピン済み', 'Pinned')}${pinStateText()}`);
   const name = p => T(`ピン ${p.n}`, `Pin ${p.n}`) + (p.reply ? T('、返信あり', ', replied') : '') + (isOldPin(p) ? T(`、${p.from} のメモ`, `, note on ${p.from}`) : '');
   const html = pins.list.map(p => `<button type="button" class="callout pin ${p.reply ? 'replied' : ''} ${isOldPin(p) ? 'old' : ''}" style="display:none" data-pin="${p.n}" title="${esc(p.reply || p.text || '')}" aria-label="${esc(name(p))}">${p.n}${p.reply ? ' ✓' : ''}</button>`).join('');
@@ -2768,10 +2794,10 @@ function takeReplies(replies) {
 // Follows the model in every frame.
 function placePins(vp, st, cssW, cssH) {
   const els = document.getElementById('pins').children, pop = document.getElementById('pin-pop');
-  // On the print bed the parts lie somewhere else, so a pin would point at the printer. A strength tab shows one part only.
-  const onBed = activeTab === 'build' && buildMode === 'bed';
+  const onBed = onPrintBed();
   pins.list.forEach((pin, i) => {
     const p = DATA.parts.find(q => q.id === pin.part), el = els[i];
+    // A strength tab shows one part only.
     const away = onBed || (st ? pin.part && pin.part !== st.partId : p && !partStyle(p));
     const at = away ? null : project2D(vp, p && !st ? matPt(partMatrix(p), pin.point) : pin.point, cssW, cssH);
     el.style.display = at ? '' : 'none';
@@ -3279,7 +3305,8 @@ function hasTabData(id) {
 function makeTab(id) {
   const st = (DATA.studies || []).find(s => s.id === id), b = document.createElement('button');
   b.className = 'navtab'; b.dataset.tab = id;
-  b.innerHTML = st ? `<span class="dot" style="background:${safetyStatus(st).color}"></span>${esc(st.label)}` : `<svg viewBox="0 0 24 24">${TABS[id][1]}</svg>${TABS[id][0]}`;
+  b.title = st ? st.label : TABS[id][0];
+  b.innerHTML = `${st ? `<span class="dot" style="background:${safetyStatus(st).color}"></span>` : `<svg viewBox="0 0 24 24">${TABS[id][1]}</svg>`}<span class="nt-label">${esc(b.title)}</span>`;
   b.addEventListener('click', () => switchTab(id));
   if (st) bindTabTip(b, st);
   return b;
@@ -3377,9 +3404,16 @@ const wrongPromise = (step, text) => NO_SUPPORTS.test(text) ? needSupports.filte
 const isJa = text => JAPANESE || /[ぁ-ヿ]/.test(text);
 const supportStep = (parts, text) => isJa(text) ? `${someNames(parts, true)}はサポートを付けて印刷してください` : `Enable supports for ${someNames(parts)}, then print the parts.`;
 const printLabel = () => `${T('印刷', 'PRINT')} · ${Math.round(bedRun.t * 100)}%${needSupports.length ? T(' · ⚠ サポートが必要', ' · ⚠ SUPPORTS NEEDED') : ''}`;
-const hasRotary = DATA.parts.some(p => p.motion?.degrees || p.motion?.frames?.some(f => f[1]));
-const stepAdvice = () => hasRotary ? T('向きと、なめらかに回ることを確かめてから次へ進みます。', 'Check orientation & smooth rotation before moving on.')
-  : T('はまり具合と位置を確かめてから次へ進みます。', 'Check part fit and alignment before moving on.');
+const turns = p => Boolean(p.motion?.degrees || p.motion?.frames?.some(f => f[1]));
+// A step that prints parts and does not put them anywhere yet.
+const PRINTS = /\\bprint(s|ing)?\\b|印刷|プリント/i;
+const PUTS = /\\b(add|insert|attach|mount|slide|press|push|snap|screw|bolt|glue|fit|drop|place|put|join|assemble|install|thread|clip)\\b|差し|差す|挿|はめ|嵌|取り付|組み|通す|通し|押し|貼|接着|ねじ|ネジ|載せ|乗せ|置|落とし|かぶせ|固定/i;
+function stepAdvice(step) {
+  const text = typeof step === 'string' ? step : (step?.text || step?.instruction || '');
+  if (PRINTS.test(text) && !PUTS.test(text)) return T('反りや欠けがないか確かめてから次へ進みます。', 'Check the prints for warping or gaps before moving on.');
+  return DATA.parts.some(p => step?.parts?.includes(p.id) && turns(p)) ? T('向きと、なめらかに回ることを確かめてから次へ進みます。', 'Check orientation & smooth rotation before moving on.')
+    : T('はまり具合と位置を確かめてから次へ進みます。', 'Check part fit and alignment before moving on.');
+}
 
 function renderMobStepStrip() {
   const strip = document.getElementById('mob-step-strip');
@@ -3398,10 +3432,22 @@ function renderMobStepStrip() {
     : `${T('手順', 'STEP')} ${activeBuildStep + 1} / ${stepList.length}`;
   strip.innerHTML = `
     <button id="ms-prev" aria-label="${T('前の手順', 'Previous step')}" ${activeBuildStep <= 0 ? 'disabled' : ''}>◀</button>
-    <div class="ms-mid"><div class="ms-k">${phaseLabel}</div><div class="ms-v">${esc(wrong.length ? supportStep(wrong, txt) : txt)}</div></div>
+    <div class="ms-mid" id="ms-open" role="button" tabindex="0" title="${T('手順をすべて表示', 'Show the full step')}"><div class="ms-k">${phaseLabel}</div><div class="ms-v">${esc(wrong.length ? supportStep(wrong, txt) : txt)}</div></div>
     <button id="ms-next" aria-label="${T('次の手順', 'Next step')}" ${activeBuildStep >= stepList.length - 1 ? 'disabled' : ''}>▶</button>`;
   document.getElementById('ms-prev')?.addEventListener('click', () => setBuildStep(activeBuildStep - 1));
   document.getElementById('ms-next')?.addEventListener('click', () => setBuildStep(activeBuildStep + 1));
+  const mid = document.getElementById('ms-open');
+  mid.addEventListener('click', openStepSheet);
+  mid.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openStepSheet(); } });
+}
+// The strip cuts a long step off after two lines. The sheet shows all of it.
+function openStepSheet() {
+  drawerOpen = true; sheetCollapsed = false; buildSubTab = 'steps';
+  document.getElementById('btn-drawer')?.classList.add('active');
+  renderDrawer();
+  const box = document.querySelector('#drawer .drawer-scroll'), card = box?.querySelector('.step-card.active');
+  if (card) box.scrollTop += card.getBoundingClientRect().top - box.getBoundingClientRect().top - 6;
+  setTimeout(followPanel, SHEET_MS, true);
 }
 
 function switchTab(id) {
@@ -3575,15 +3621,17 @@ function renderDrawer() {
 
   if (activeTab === 'build') {
     const stepList = buildSteps();
-    const dls = DATA.downloads || [];
     const hasOfflineKit = !DATA.liveServer && Boolean(document.getElementById('archive'));
+    // Offline only the kit can be saved, so it comes before what needs the Studio.
+    const isKit = d => hasOfflineKit && d.path === 'kit.zip', all = DATA.downloads || [];
+    const dls = [...all.filter(isKit), ...all.filter(d => !isKit(d))];
     const dlMenuItems = dls.length
       ? dls.map((d, i) => {
           const href = d.url || `/download/${d.path}`;
           if (DATA.liveServer) {
             return `<a class="dl-item ${i === 0 || d.group === 'pcb' ? 'primary' : ''}" href="${esc(href)}" download><b>${esc(d.label)}</b><span>${esc(d.desc || '')}</span></a>`;
           }
-          if (hasOfflineKit && d.path === 'kit.zip') {
+          if (isKit(d)) {
             return `<button type="button" class="dl-item primary" id="dl-offline-kit"><b>${esc(d.label)}</b><span>${esc(d.desc || '')}</span></button>`;
           }
           return `<div class="dl-item disabled"><b>${esc(d.label)}</b><span>${esc(d.desc || 'Open in Studio to download')}</span></div>`;
@@ -3618,7 +3666,7 @@ function renderDrawer() {
       const ids = s?.parts || [];
       const partNames = ids.length ? DATA.parts.filter(p => ids.includes(p.id)).map(p => p.label) : [];
       const checkTip = activeBuildStep === i && partNames.length
-        ? `<div class="step-tip"><b>${T('使う部品', 'Pick up')} (${partNames.length}):</b> ${esc(partNames.join(T('、', ', ')))}${T('。', '. ')}${esc(stepAdvice())}</div>`
+        ? `<div class="step-tip"><b>${T('使う部品', 'Pick up')} (${partNames.length}):</b> ${esc(partNames.join(T('、', ', ')))}${T('。', '. ')}${esc(stepAdvice(s))}</div>`
         : '';
       const wrong = wrongPromise(s, txt);
       const fixTip = wrong.length ? `<div class="step-tip warn">⚠ ${isJa(txt) ? `${esc(someNames(wrong, true))}はサポートが必要です（この手順の文とは違います）。` : `${esc(someNames(wrong))}: supports are needed, although this step says otherwise.`}</div>` : '';
@@ -3918,6 +3966,7 @@ function updatePrintRow() {
 }
 
 function renderDock() {
+  paintPinPill();
   const wrap = document.getElementById('dock-wrap');
   if (activeTab === 'try') return renderTryDock(wrap);
   if (activeTab === 'build') return renderBuildDock(wrap);

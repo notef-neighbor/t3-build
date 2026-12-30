@@ -7,6 +7,7 @@ mod svg;
 
 use board::*;
 use json::quote as q;
+use json::Json;
 use std::{env, fs, path::Path, time::Instant};
 // Also compiled directly with rustc by the Python first-run installer.
 const VERSION: &str = "0.2.0";
@@ -40,7 +41,12 @@ fn circuit(b: &Board) -> String {
         } else {
             &part.kind
         };
-        records.push(format!(r#"{{"type":"source_component","name":{},"ftype":{},"value":{},"footprint":{},"pin_count":{},"supplier_part_numbers":{{"jlcpcb":[{}]}},"x":{x},"y":{y},"rotation":{}}}"#,q(&part.name),q(ftype),q(&part.value),q(&part.footprint),part.pads.len(),q(&part.lcsc),part.rot));
+        let supplier = if part.lcsc.is_empty() {
+            String::new()
+        } else {
+            q(&part.lcsc)
+        };
+        records.push(format!(r#"{{"type":"source_component","name":{},"ftype":{},"value":{},"footprint":{},"pin_count":{},"dnp":{},"supplier_part_numbers":{{"jlcpcb":[{supplier}]}},"x":{x},"y":{y},"rotation":{}}}"#,q(&part.name),q(ftype),q(&part.value),q(&part.footprint),part.pads.len(),part.dnp,part.rot));
         for p in &b.pads[part.pads.clone()] {
             let id = q(&p.id);
             records.push(format!(
@@ -99,7 +105,7 @@ fn csv(b: &Board, out: &Path) -> Result<()> {
     let mut bom =
         String::from("\"Designator\",\"Comment\",\"Value\",\"Footprint\",\"JLCPCB Part #\"\r\n");
     let mut cpl = String::from("\"Designator\",\"Mid X\",\"Mid Y\",\"Layer\",\"Rotation\"\r\n");
-    for part in b.parts.iter().filter(|p| !p.hole()) {
+    for part in b.parts.iter().filter(|p| !p.hole() && !p.dnp) {
         for (i, v) in [
             &part.name,
             &part.kind,
@@ -130,6 +136,52 @@ fn csv(b: &Board, out: &Path) -> Result<()> {
     fs::write(out.join("cpl_jlcpcb.csv"), cpl)?;
     Ok(())
 }
+// The shared JSON reader represents true, false and null as Json::Other.
+// Recover the two safety-sensitive flags from a numeric view of the same
+// document. Leave strings, keys and all non-flag fields in the original tree.
+fn parse_spec(input: &str) -> json::Result<Json> {
+    let mut spec = json::parse(input)?;
+    let flags = ["allowOverlap", "dnp"];
+    let Json::Object(root) = &mut spec else {
+        return Ok(spec);
+    };
+    let Some(Json::Array(parts)) = root.get_mut("components") else {
+        return Ok(spec);
+    };
+    if !parts
+        .iter()
+        .any(|p| flags.iter().any(|key| p.get(key).is_some()))
+    {
+        return Ok(spec);
+    }
+    let mut view = input.as_bytes().to_vec();
+    let mut quoted = false;
+    let mut i = 0;
+    while i < view.len() {
+        match view[i] {
+            b'\\' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            b't' if !quoted => view[i..i + 4].copy_from_slice(b"1   "),
+            b'f' if !quoted => view[i..i + 5].copy_from_slice(b"0    "),
+            _ => {}
+        }
+        i += 1;
+    }
+    let decoded = json::parse(std::str::from_utf8(&view).unwrap())?;
+    for (part, decoded) in parts.iter_mut().zip(decoded.array("components")?) {
+        let Json::Object(fields) = part else { continue };
+        for key in flags {
+            if let Some(value) = fields.get_mut(key) {
+                match (&*value, decoded.get(key)) {
+                    (Json::Other, Some(Json::Number(n))) => *value = Json::Number(*n),
+                    _ => return Err(format!("{key} must be true or false")),
+                }
+            }
+        }
+    }
+    Ok(spec)
+}
+
 fn run() -> Result<()> {
     let start = Instant::now();
     let args: Vec<_> = env::args_os().collect();
@@ -141,7 +193,7 @@ fn run() -> Result<()> {
         return Err("usage: t3-pcb <board_spec.json> <output_mfg_dir>".into());
     }
     let input = fs::read_to_string(&args[1])?;
-    let mut b = Board::read(json::parse(&input)?)?;
+    let mut b = Board::read(parse_spec(&input)?)?;
     let route_start = Instant::now();
     router::route(&mut b);
     let routing_ms = route_start.elapsed().as_secs_f64() * 1000.;

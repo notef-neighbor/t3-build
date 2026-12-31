@@ -574,6 +574,19 @@ def parse(argv):
     # Older argparse versions validate the empty list itself against choices for nargs="*".
     update.add_argument("components", nargs="*", metavar="{" + ",".join(components) + "}",
                         help="Update only these engines (default: all)")
+    text = "Draft a sanitized GitHub issue about T3 Build. Sends nothing without --submit"
+    c = commands.add_parser("report", help=text, description=text)
+    c.add_argument("project", type=Path, nargs="?", help="Add the last error, physics and board results of this project")
+    c.add_argument("--title", required=True)
+    c.add_argument("--summary", required=True)
+    c.add_argument("--kind", choices=("bug", "feature", "feedback"), default="bug")
+    c.add_argument("--repro", metavar="TEXT", help="Steps that lead to the problem")
+    c.add_argument("--include-design", action="store_true", help="Add design.py, up to 8 KB")
+    c.add_argument("--include-board", action="store_true", help="Add the board spec, up to 8 KB")
+    c.add_argument("--label", action="append", default=[], metavar="L", help="GitHub label (repeatable)")
+    c.add_argument("--repo", metavar="OWNER/REPO", help="Default: the T3 Build repository")
+    c.add_argument("--submit", action="store_true", help="Create the issue with gh. Only after the person approved the draft")
+    c.add_argument("-o", "--output", type=Path, metavar="FILE", help="Default: issue_draft.md in the project")
     c = commands.add_parser("serve")  # internal, started by open
     c.add_argument("project", type=Path)
     c.add_argument("--port", type=int, default=0)
@@ -730,6 +743,25 @@ def main(argv):
             )
         show(res)
         return 0 if res.get("ok") else 1
+    if args.command == "report":
+        from open3dbuilds.report import DEFAULT_REPO, draft_report
+
+        show(
+            draft_report(
+                args.project,
+                title=args.title,
+                summary=args.summary,
+                kind=args.kind,
+                repro=args.repro,
+                include_design=args.include_design,
+                include_board=args.include_board,
+                labels=args.label,
+                repo=args.repo or DEFAULT_REPO,
+                submit=args.submit,
+                output=args.output,
+            )
+        )
+        return 0
     if args.command == "update":
         from open3dbuilds.doctor import update
 

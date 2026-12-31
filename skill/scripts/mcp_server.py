@@ -670,6 +670,31 @@ TOOLS = [
             "required": ["project"],
         },
     },
+    {
+        "name": "t3build_report",
+        "description": (
+            "Prepare a sanitized GitHub issue draft (default submit=false) for bugs, missing features, or physics/PCB "
+            "limitations in T3 Build. ALWAYS call with submit=false first, show the draft to the user, and ONLY pass "
+            "submit=true after explicit user confirmation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Optional project folder. Adds its last error, physics scope and board state."},
+                "title": {"type": "string", "description": "Issue title, up to 200 characters."},
+                "summary": {"type": "string", "description": "What happened or is missing, and what was expected."},
+                "kind": {"type": "string", "enum": ["bug", "feature", "feedback"], "default": "bug"},
+                "repro": {"type": "string", "description": "Steps that lead to the problem."},
+                "include_design": {"type": "boolean", "description": "Add design.py (up to 8 KB). Ask the user first."},
+                "include_board": {"type": "boolean", "description": "Add the board spec (up to 8 KB). Ask the user first."},
+                "labels": {"type": "array", "items": {"type": "string"}, "description": "GitHub labels."},
+                "repo": {"type": "string", "description": "OWNER/REPO (default: the T3 Build repository)."},
+                "submit": {"type": "boolean", "default": False, "description": "Create the issue with gh. Only after the user approved the draft."},
+                "output": {"type": "string", "description": "Draft file (default: issue_draft.md in the project)."},
+            },
+            "required": ["title", "summary"],
+        },
+    },
 ]
 REQUIRED = {t["name"]: t["inputSchema"].get("required", []) for t in TOOLS}
 PROPERTIES = {t["name"]: t["inputSchema"]["properties"] for t in TOOLS}
@@ -917,6 +942,17 @@ def _dispatch(name, args):
                 return {"isError": True, "content": [{"type": "text", "text": "Invalid touch: coordinates must be numbers"}]}
             cmd += ["--touch", str(tx), str(ty)]
         return _run_cli(cmd)
+    if name == "t3build_report":
+        flags = ("include_design", "include_board", "submit")
+        # The text "false" would count as true and publish the issue.
+        wrong = [key for key in flags if not isinstance(a.get(key) or False, bool)]
+        if wrong:
+            return _refuse(f"Invalid {wrong[0]}: expected true or false")
+        labels = a.get("labels") or []
+        if not isinstance(labels, list) or not all(isinstance(label, str) for label in labels):
+            return _refuse("Invalid labels: expected a list of strings")
+        cmd = ["report", *([proj] if proj else []), *_options(a, ("title", "summary", "kind", "repro", "repo", "output"), flags)]
+        return _run_cli(cmd + [f"--label={label}" for label in labels])
     return {"isError": True, "content": [{"type": "text", "text": f"Unknown tool: {name}"}]}
 
 

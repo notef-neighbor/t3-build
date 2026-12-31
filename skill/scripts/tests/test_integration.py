@@ -174,10 +174,29 @@ class Tools(unittest.TestCase):
             engine.main(["trajectory", "/nowhere/demo", "--file", "run.json"])
             module.import_trajectory.assert_called_with(project, Path("run.json"), source=None, notes=None)
 
+    def test_report_is_a_draft_unless_submit_is_true(self):
+        args = cli.parse(self.argv("t3build_report"))
+        self.assertEqual((args.project, args.title, args.summary, args.repro), (Path("/nowhere/demo"), "-x y", "-x y", "-x y"))
+        self.assertEqual((args.kind, args.label, args.output), ("feedback", ["-x y", "lid"], Path("-x y")))
+        self.assertTrue(args.submit and args.include_design and args.include_board)
+        given = {"title": "T", "summary": "S"}
+        with mock.patch.object(mcp_server, "_run_cli") as run:
+            for name, more in (("t3build_report", {}), ("open3dbuilds_report", {"submit": False}), ("t3build_report", {"submit": None})):
+                mcp_server._dispatch(name, {**given, **more})
+                self.assertEqual(run.call_args.args[0], ["report", "--title=T", "--summary=S"])
+                self.assertFalse(cli.parse(run.call_args.args[0]).submit)
+            run.reset_mock()
+            for wrong in ({"submit": "false"}, {"submit": 1}, {"include_design": "no"}, {"labels": "bug"}):
+                answer = mcp_server._dispatch("t3build_report", {**given, **wrong})
+                self.assertTrue(answer["isError"])
+                self.assertIn(next(iter(wrong)), answer["content"][0]["text"])
+            run.assert_not_called()
+
     def test_unknown_argument_is_an_answer(self):
         for name, wrong, right in (
             ("t3build_section", "offset", "offset_mm"), ("open3dbuilds_section", "svg", "svg_output"),
             ("t3build_physics", "zone", "target_zone_mm"), ("t3build_trajectory", "path", "file"), ("t3build_status", "dir", "project"),
+            ("t3build_report", "label", "labels"), ("open3dbuilds_report", "body", "summary"),
         ):  # fmt: skip
             with self.subTest(name), mock.patch.object(mcp_server, "_run_cli") as run:
                 answer = mcp_server._dispatch(name, {"project": "x", "file": "f", wrong: 4} if right == "file" else {"project": "x", wrong: 4})
@@ -232,8 +251,8 @@ class Tools(unittest.TestCase):
         self.assertEqual(answers[4]["result"], answers[3]["result"])
         names = {t["name"] for t in answers[1]["result"]["tools"]}
         self.assertEqual(len(names), len(mcp_server.TOOLS))
-        self.assertEqual(len(names), 35)
-        self.assertLessEqual({"t3build_section", "t3build_trajectory"}, names)
+        self.assertEqual(len(names), 36)
+        self.assertLessEqual({"t3build_section", "t3build_trajectory", "t3build_report"}, names)
         self.assertEqual(answers[0]["result"]["serverInfo"]["version"], mcp_server.SERVER_INFO["version"])
         for group, keys in NEW.items():
             self.assertLessEqual({f"t3build_{group}_{key}" for key in keys}, names)
@@ -247,6 +266,7 @@ class Tools(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(mcp_server.SERVER_INFO["version"], __version__)
         self.assertEqual(m.group(1), __version__)
+        self.assertEqual(__version__, "0.5.2")
 
     def test_skill_quickstart_builds_and_verifies(self):
         import re

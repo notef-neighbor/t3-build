@@ -5,6 +5,24 @@ Versioning follows `MAJOR.MINOR.PATCH` and stays in lockstep across `VERSION`, `
 
 ---
 
+## [0.5.2] - 2026-12-31
+
+Semi-automatic, privacy-first GitHub Issue reporting for AI agents and users (`t3build report` / `t3build_report`) with strict local-path & secret redaction, offline diagnostics, and explicit human confirmation before submission.
+
+### Added
+- **Semi-Automatic GitHub Issue Reporting (`scripts/open3dbuilds/report.py`, `t3build report`, MCP `t3build_report` — 36 MCP tools)**:
+  - Drafts structured GitHub Issue markdown (`--kind bug|feature`, `--title`, `--summary`, `--repro`, `--expected`, `--actual`, `--project`, `--log-tail`, `--json`) automatically populated with sanitized environment details (`t3build` version, OS, Python, installed optional engines).
+  - **Strict Privacy Redaction**: Automatically strips local home directories, usernames, project absolute paths, API keys/tokens, email addresses, and private URLs before creating drafts or pre-filled GitHub Issue URLs.
+  - **Human-in-the-Loop Safety Gate**: Defaults to draft-only mode (returns redacted markdown, saved draft file path, and pre-filled `https://github.com/notef-neighbor/t3-build/issues/new?...` URL). Only submits via `gh issue create` when `--submit` (or MCP `submit: true`, strictly boolean-validated) is explicitly requested after user approval.
+  - **Zero-Network Drafts (`doctor(offline=True)`)**: Added `offline=True` mode to `scripts/open3dbuilds/doctor.py` so issue draft generation makes zero network requests and never triggers background installs.
+  - Documented the semi-automatic reporting workflow in `AGENTS.md`, `CLAUDE.md`, `skill/SKILL.md`, and `skill/docs/API-REFERENCE.md`.
+
+### Verification
+- `scripts/tests/test_report.py`: **17/17 PASS** (Python 3.9.6 & 3.12, covering redaction, offline doctor, URL bounds, strict bool MCP validation, and mock `gh` submit).
+- `test_integration.py` (**19/19**), `test_circuit.py` (**39/39**), `test_pcb_gen.py` (**48/48**), `py_compile -W error::SyntaxWarning`, live CLI & stdio MCP draft verification, and `t3build doctor` (`0.5.2`).
+
+---
+
 ## [0.5.1] - 2026-12-31
 
 Publication-grade engineering schematics in `t3-pcb v0.2.2` — standard IEEE/IEC electronic symbols, real orthogonal wiring & junctions, 4-sided functional ICs, and automatic functional grouping rendered from a single canonical Rust schematic engine to both KiCad 7 (`.kicad_sch`) and Studio (`schematic.svg`).

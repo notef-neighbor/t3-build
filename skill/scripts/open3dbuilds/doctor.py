@@ -71,9 +71,9 @@ def check_update(*, force: bool = False) -> dict:
         return base
 
 
-def _engine_python() -> Path | None:
+def _engine_python(install: bool = True) -> Path | None:
     try:
-        py = Path(environment.wait(None, False))
+        py = Path(environment.wait(None, False) if install else environment.ready() or "")
         return py if py.is_file() else None
     except Exception:
         return None
@@ -118,11 +118,14 @@ def _find_rustc() -> str | None:
     return None
 
 
-def doctor() -> dict:
-    """Return a complete health report of T3 Build and all companion engines."""
+def doctor(*, offline: bool = False) -> dict:
+    """Return a complete health report of T3 Build and all companion engines.
+
+    offline: neither install a missing CAD engine nor look for updates.
+    """
     from concurrent.futures import ThreadPoolExecutor
 
-    py = _engine_python()
+    py = _engine_python(install=not offline)
     # Let the engine interpreter start while loading the independent CLI probes.
     with ThreadPoolExecutor(max_workers=4) as pool:
         packages = pool.submit(_probe_engine_packages, py)
@@ -183,7 +186,7 @@ def doctor() -> dict:
         "coreMissing": core_missing,
         "optionalMissing": optional_missing,
         "checks": checks,
-        "update": check_update(),
+        "update": None if offline else check_update(),
         "installHint": " ".join(hint_parts) if hint_parts else "All engines ready!",
     }
 

@@ -4,7 +4,7 @@ description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it
 license: Apache-2.0
 compatibility: "Python 3.9+ CLI and WebGL 2 browser (isolated Python 3.12 engine via uv for CadQuery, Manifold3D, gmsh + scikit-fem, MuJoCo 4.2; optional Sculta, ngspice, Rust t3-pcb, clang/rustc, and EasyEDA Pro bridge)."
 metadata:
-  version: "0.5.1"
+  version: "0.5.2"
 ---
 
 # T3 Build — Design it · Try it · Build it
@@ -324,6 +324,12 @@ Starting values for a 0.4 mm nozzle. Read [printing](references/printing.md) bef
 - what was checked (collisions, clearances, bed size) and what only a test print can show. Checks, simulations and stress studies are estimates. They prove neither strength nor a good fit.
 
 Do not start a slicer, a printer, an upload or a purchase unless the person asks for exactly that in the chat. Do not promise that a part is strong enough where a failure could hurt someone.
+
+## Report a problem with T3 Build
+
+When T3 Build itself has a bug, lacks something or hits a physics or PCB limit, offer to report it: `t3build report [DIR] --title "..." --summary "..."` (MCP `t3build_report`).
+This only writes a sanitized `issue_draft.md` and a pre-filled `githubUrl`. Show the person the `body`; add `--include-design` or `--include-board` only if they agree to publish those files.
+Run it again with `--submit` (`submit=true`) **only after they explicitly approved the draft**. Without `gh` they can open `githubUrl` instead.
 
 ## More
 

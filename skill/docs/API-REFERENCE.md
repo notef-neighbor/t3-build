@@ -2,7 +2,7 @@
 
 Every command prints JSON. `ok: false` or an error exits with 1. MCP tools run the same command and return the same JSON; they set `isError` when it fails. The types of the MCP arguments are in `tools/list`.
 
-Everything runs on this computer. No command needs an account or key. `design.py` is executed, so run only projects you trust.
+Everything runs on this computer. No command needs an account or key, except `report --submit`. `design.py` is executed, so run only projects you trust.
 
 ## CLI and MCP tools
 
@@ -14,6 +14,24 @@ CLI: `t3build COMMAND PROJECT [options]`. MCP: `t3build_COMMAND` with `-` writte
 | --- | --- | --- |
 | `doctor` | Report core and optional engine availability, versions and installation hints | CLI only |
 | `update [COMPONENT ...]` | Install or update any subset of `mujoco`, `ngspice`, `easyeda`, `pcb`. Omit the list to update all four. | CLI only |
+| `report [PROJECT]` | Draft a sanitized GitHub issue, see [below](#report) | `t3build_report` |
+
+#### Report
+
+`t3build report [PROJECT] --title TEXT --summary TEXT [--kind bug|feature|feedback] [--repro TEXT] [--include-design] [--include-board] [--label L ...] [--repo OWNER/REPO] [--submit] [-o FILE]`
+
+MCP `t3build_report`: `title` and `summary` are required, `labels` is a list, the other names are the same with `_`. `submit` must be a real boolean. Neither needs the CAD engine.
+
+- Without `--submit`, nothing is sent: no network request, no `gh`. It writes `issue_draft.md` into the project, or into `~/.cache/open3dbuilds/` without one, and replaces an earlier draft there.
+- With `--submit`, `gh issue create` publishes the report. Authentication is that of `gh auth login`. Labels that the repository does not know are left out and listed in `labelsDropped`. The report is made anew from the options and the current project, so do not change the project between the approved draft and `--submit`. Edits in `issue_draft.md` are not sent; use `githubUrl` for those.
+- Contents: versions, `doctor` summary, the end of the setup log if the CAD engine is missing. With a project also the last failed run, `mode`, `revision`, `stable`, `warnings` and `scope` of the last physics run, and the order and power state of the board. `design.py` and its lines, and the board spec, only with `--include-design` and `--include-board`, each up to 8 KB.
+- Removed: the project path (`<project>`), home folders (`~`), and tokens, keys and passwords (`<REDACTED>`). Names and other private facts in your own text stay, so read the draft.
+- Answer: `{"ok","submitted","repo","kind","title","labels","draftPath","githubUrl","body","redactions","nextAction"}`, `issueUrl` if submitted, `reason` if `--submit` could not send it (`ok` stays true), `warning` if the project folder does not exist. The body in `githubUrl` is cut at about 5500 encoded bytes. Invalid options exit with 1.
+
+```sh
+t3build report builds/gears --title "Gears slip at 600 rpm" --summary "The driven gear stands still" --label physics
+# {"ok":true,"submitted":false,"draftPath":"…/builds/gears/issue_draft.md","githubUrl":"https://github.com/…/issues/new?title=…",…}
+```
 
 ### Design
 
@@ -260,6 +278,11 @@ The routes behind the tabs `PCB` and `Sculta`. Bodies are JSON objects; `*` is r
 curl -X POST -d '{"heights":{"U1":3.2},"rebuild":true}' http://127.0.0.1:PORT/easyeda/update-heights
 # {"ok":true,"updated":["U1"],"summary":{…},"built":"v002","printWarnings":[]}
 ```
+
+## Changes in 0.5.2 (2026-12-31)
+
+- New: `report` and `t3build_report`.
+- Nothing was removed.
 
 ## Changes in 0.5.0 (2026-12-31)
 

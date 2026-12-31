@@ -34,3 +34,6 @@ t3build studio <project> --no-browser
 
 ## 4. Keep Workspace Clean
 Put user designs in their own project directory (e.g. `./my-robot/`), never inside this repository's `skill/` folder.
+
+## 5. Report T3 Build Bugs or Missing Features
+If you hit a genuine T3 Build bug or missing capability during a build, run `t3build report --kind bug|feature --title "..." --summary "..." --project <project>` (draft only; all local paths, usernames, and secrets are automatically redacted), show the user the redacted draft, and **never** pass `--submit` without the user's explicit confirmation.

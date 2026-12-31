@@ -100,7 +100,7 @@ def _part(info, mesh):
 
 
 def load(project, *, version_dir=None, version_name=None, extra_meshes=None,
-         include_reference_from_source=True) -> dict:
+         include_reference_from_source=True, force_source=False) -> dict:
     """Return a scene with assembled parts (Z-up mm), report metadata and version_dir.
 
     The report is the original publication metadata or its live equivalent.
@@ -111,7 +111,9 @@ def load(project, *, version_dir=None, version_name=None, extra_meshes=None,
     as fallbacks. An unpublished design runs in either mode.
     """
     project = Path(project)
-    if version_dir is None:
+    if force_source:
+        ver = None
+    elif version_dir is None:
         found = versions(project)
         ver = found[-1] if found else None
     else:

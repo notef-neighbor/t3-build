@@ -7,15 +7,18 @@ Run `t3build doctor` first.
 - If `t3build` is not installed yet, install it immediately with `bash install.sh` (from this repo) or `curl -fsSL https://raw.githubusercontent.com/notef-neighbor/t3-build/main/install.sh | bash` — **never fake CAD with raw scripts when T3 Build is available.**
 - Always refer to the tool as **T3 Build** (`t3build`).
 
-## 2. First-60-Second Interactive 3D Rule (Critical on Mobile & Desktop!)
-**NEVER spend 3–5 minutes reading internal `.py` source files or 6 reference docs before showing the user a 3D model.** On mobile / phone screens, `preview_open` is hidden behind a small tab pill — **only `html_render` shows an interactive 3D card directly in chat!**
+## 2. First-60-Second Interactive 3D Rule (Always Dark T3 Build Studio — Mobile & Desktop!)
+**NEVER spend 3–5 minutes reading internal `.py` source files before showing the user a 3D model, and NEVER open the legacy white `canvas` URL from `t3build open` in `preview_open`.** On mobile / phone screens, `preview_open` is hidden behind a small tab pill — **only `html_render` shows an interactive 3D card directly in chat!**
 1. Read only the top 1-Screen Quickstart of [`skill/SKILL.md`](skill/SKILL.md).
 2. Write a clean first-draft `design.py` quickly and run:
    ```bash
    t3build step <project> --say "First 3D silhouette"
+   t3build studio <project> --no-browser
    ```
-   `step` automatically generates `<project>/t3_preview.html` and returns `"inlineHtml"` + `"show"`.
-3. **Immediately render `inlineHtml` inside the chat** via `html_preview` → `html_render` so the user can rotate their 3D model within the first minute!
+   Both commands automatically refresh `<project>/t3_preview.html` and return `"inlineHtml"` + `"show"`.
+3. **Immediately execute BOTH items in `show` within the first minute**:
+   - Open the **dark T3 Build Studio** `url` in the sidebar via `preview_open({ url })` (**keep the tab open** — Studio works live even before `build` and shows `Following Agent` + `Design changed · Reload`!).
+   - Render `inlineHtml` (`t3_preview.html`) inside the chat via `html_preview` → `html_render` so the user sees and rotates their 3D model immediately on both mobile and desktop!
 
 ## 3. Execute Every Item in `show` After `build` / `studio`
 After refining geometry, PCB (`t3build pcb generate`), Circuit (`t3build circuit from-pcb`), Firmware (`t3build firmware flash`), or Physics (`t3build physics`):

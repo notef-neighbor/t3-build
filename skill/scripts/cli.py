@@ -198,6 +198,11 @@ def open_canvas(args, live):
         "session": "new" if created else "continued",
         "browser": "already open" if watching else "opened" if opened else "open the address by hand",
         "engine": environment.describe(installing),
+        "uiHint": (
+            "Do NOT open this legacy white canvas URL in preview_open. "
+            "After your first design.py + `t3build step`, run `t3build studio <project> --no-browser` "
+            "and open the dark T3 Build Studio `url` in preview_open (plus `inlineHtml` in html_render)."
+        ),
     }
 
 

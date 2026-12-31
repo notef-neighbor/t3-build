@@ -16,9 +16,10 @@ TOOLS = [
     {
         "name": "t3build_open",
         "description": (
-            "Open the live 3D CAD canvas server for a project folder. "
-            "Returns the local canvas URL (including its session token) and port — pass the returned `canvas` URL "
-            "to T3 Code's preview_open to show the live 3D canvas side-by-side inside T3 Code."
+            "Initialize a live T3 Build project session (.live/ log for Following Agent status & Pin-to-Edit notes). "
+            "Do NOT pass the legacy white `canvas` URL to T3 Code's preview_open — instead, as soon as your first-draft "
+            "design.py is written, run t3build_step and t3build_studio and open the dark T3 Build Studio `url` in "
+            "preview_open (leave open) plus `inlineHtml` via html_preview + html_render."
         ),
         "inputSchema": {
             "type": "object",
@@ -60,7 +61,11 @@ TOOLS = [
     },
     {
         "name": "t3build_step",
-        "description": "Run design.py, animate changed CAD operations on the live canvas, and return checks/overlaps/notes.",
+        "description": (
+            "Evaluate live design.py, check overlaps/notes, and immediately refresh t3_preview.html from the live design. "
+            "Returns `inlineHtml` and `show` — render `inlineHtml` inline in chat via html_preview + html_render, "
+            "and start t3build_studio to open the dark T3 Build Studio in preview_open from Step 1."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {

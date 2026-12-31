@@ -288,6 +288,7 @@ def _collect_scene_data(
     version_dir: Path | None = None,
     version_name: str | None = None,
     extra_meshes: dict | None = None,
+    force_source: bool = False,
 ):
     from .exports import shopping_list
     from .pipeline import revision
@@ -305,6 +306,7 @@ def _collect_scene_data(
         version_name=version_name,
         extra_meshes=extra_meshes,
         include_reference_from_source=False,
+        force_source=force_source,
     )
     ver = loaded["version_dir"]
     report = loaded["report"]
@@ -637,6 +639,7 @@ def render_html(
     version_name: str | None = None,
     extra_meshes: dict | None = None,
     extra_scripts: str = "",
+    force_source: bool = False,
 ):
     project = Path(project).resolve()
     data = _collect_scene_data(
@@ -645,6 +648,7 @@ def render_html(
         version_dir=version_dir,
         version_name=version_name,
         extra_meshes=extra_meshes,
+        force_source=force_source,
     )
     raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
     page = (
@@ -663,9 +667,9 @@ def render_html(
     return page, data
 
 
-def export_preview(project: Path, output: Path | None = None):
+def export_preview(project: Path, output: Path | None = None, *, force_source: bool = False):
     project = Path(project).resolve()
-    page, data = render_html(project, full_viewport=False, live_server=False)
+    page, data = render_html(project, full_viewport=False, live_server=False, force_source=force_source)
     target = Path(output).resolve() if output else (project / "t3_preview.html")
     target.write_text(page, encoding="utf-8")
     return {

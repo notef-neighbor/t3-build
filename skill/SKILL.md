@@ -4,7 +4,7 @@ description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it
 license: Apache-2.0
 compatibility: "Python 3.9+ CLI and WebGL 2 browser (isolated Python 3.12 engine via uv for CadQuery, Manifold3D, gmsh + scikit-fem, MuJoCo 4.2; optional Sculta, ngspice, Rust t3-pcb, clang/rustc, and EasyEDA Pro bridge)."
 metadata:
-  version: "0.3.4"
+  version: "0.3.5"
 ---
 
 # T3 Build — Design it · Try it · Build it
@@ -16,12 +16,14 @@ You write a parametric CAD model in `design.py`. The person watches it grow in 3
 **NEVER make the user stare at text logs for 3–5 minutes, and NEVER finish with plain text or file paths alone.** On mobile / phone screens the sidebar (`preview_open`) is collapsed behind a tiny tab pill — **only `html_render` shows 3D directly inside the chat!**
 
 1. **Skip reading internal source files**: Do NOT read `scripts/open3dbuilds/*.py` or 5 reference docs before modeling. Use the 1-Screen Quickstart right below and start writing `design.py` immediately.
-2. **Show a live 3D model within the first ~60 seconds**:
-   - Write a clean first-draft `design.py` (main silhouette & key moving parts) → run `t3build step DIR --say "..."` (automatically generates `t3_preview.html` and returns `inlineHtml` + `show`!).
-   - **Immediately render `inlineHtml` inside the chat** via `html_preview` → `html_render` so the user sees and rotates their 3D design right away (even on a phone!).
-3. **After `build` (or PCB / Firmware / Physics updates) — execute every item in `show`**:
-   - **Sidebar Live Studio (Required in T3 Code)**: Run `t3build studio DIR --no-browser` (or `t3build_studio`) — it starts the live Studio AND refreshes `t3_preview.html`. Open the returned `url` via `preview_open({ url })` and **keep the Studio tab open** for the user.
-   - **Inline Chat Card (Required in T3 Code)**: Pass the returned `inlineHtml` (`t3_preview.html`) to `html_preview` → `html_render` so the updated interactive 3D Studio card appears directly inside the chat.
+2. **Always use the dark T3 Build Studio — NEVER open the legacy white `canvas` URL in `preview_open`**:
+   - (Optional) Run `t3build open DIR --title "..." --lang ja|en --no-browser` only to initialize `.live/` (`Following Agent` status & `notes`). Do **not** open its legacy white `canvas` URL in `preview_open`.
+   - Write a clean first-draft `design.py` quickly → run `t3build step DIR --say "..."` (automatically refreshes `t3_preview.html` from live `design.py`!) → run **`t3build studio DIR --no-browser`** right away!
+   - **Immediately execute BOTH items in `show` within the first ~60 seconds**:
+     - `preview_open({ url })` — opens the **dark T3 Build Studio** in the sidebar right from Step 1 (leave tab open! It shows `Following Agent`, `Design changed · Reload`, `Pin-to-Edit`, `Try it`, `Build it`, `PCB`, `Circuit`, `Firmware`, `Sculta`).
+     - `html_preview` → `html_render` on `inlineHtml` (`t3_preview.html`) — renders the matching **dark T3 Build 3D card** directly inside the chat (essential on mobile!).
+3. **After `build` (or PCB / Firmware / Physics updates) — refresh both**:
+   - Run `t3build build DIR`, `t3build verify DIR`, and `t3build studio DIR --no-browser` (reuses the open Studio tab and refreshes `t3_preview.html`), then render the updated `inlineHtml` via `html_preview` → `html_render`.
    - **Outside T3 Code** (Codex / Claude Code / Gemini CLI standalone): Run `t3build studio DIR` (without `--no-browser`) and share both the live `http://127.0.0.1:<port>/` URL and `versions/vNNN/index.html`.
 
 ## 1-Screen Quickstart Cheat Sheet (Everything you need to start immediately)
@@ -81,7 +83,7 @@ After every `build` (**always run `verify` + open BOTH the sidebar Studio AND in
 - **Mandatory GUI presentation**: Whenever a user asks to build or edit a 3D model, PCB, or enclosure, **always open BOTH**:
   1. `studio DIR --no-browser` → `preview_open({ url })` in the sidebar Preview pane (**leave open for the user**, do NOT close it before replying), AND
   2. `preview-html DIR` → `html_preview` → `html_render` inline in the chat.
-- **While you design**: `open DIR --title "…" --no-browser`, then `preview_open` with the returned `canvas` URL (including its session token path).
+- **While you design**: Do NOT open the legacy white `canvas` URL from `open` in `preview_open`. Start **`studio DIR --no-browser`** right after your first `step` and open its dark T3 Build Studio `url` in `preview_open` — it already works on unbuilt `design.py`, shows `Following Agent`, offers `Design changed · Reload` on every edit, and receives `Pin-to-Edit` notes!
 - **When it is built**: `studio` is the full page with `Editor`, `Try it`, a strength result if the design has one, `Build it`, `PCB`, `Circuit`, `Firmware` and `Sculta`. In `Try it` the switch `MuJoCo 4.2 Live` / `Offline JS` shows which engine runs. While you work, the page shows `Following Agent` with your last `doing` or `--say` text. Notes from `Change` arrive like those of the canvas.
 - **EasyEDA and Sculta are embedded in the studio**, so the person can work there without you. Tab `PCB`: connect and pull, import a board file, correct component heights, generate the enclosure, export the outline. Tab `Sculta`: edit and run a script, 4-view PNG, blueprint SVG, convert to other formats. `Build it` has buttons for the pictures and the outline too. These builds make new versions and may replace a generated `design.py`, so read `status DIR` and the files again before you continue.
 - **In the chat**: `t3_preview.html` works without a server and makes no network request. `physics` renews it as well.

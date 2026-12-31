@@ -305,9 +305,12 @@ def main(argv):
                 try:
                     from open3dbuilds.t3_preview import export_preview
 
-                    inline_html = export_preview(project)["html"]
+                    inline_html = export_preview(project, force_source=True)["html"]
                     out["inlineHtml"] = inline_html
-                    out["show"] = [{"tool": "html_render", "file": inline_html}]
+                    out["show"] = [
+                        {"tool": "preview_open", "via": f"t3build studio {project} --no-browser", "keepOpen": True},
+                        {"tool": "html_render", "file": inline_html},
+                    ]
                 except Exception:
                     pass
             return out

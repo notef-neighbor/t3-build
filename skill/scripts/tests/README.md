@@ -3,7 +3,7 @@
 Created 2026-12-30. Each file runs alone with the Python of the CAD environment and writes only to temporary folders.
 
 ```sh
-cd ~/.agents/skills/open3dbuilds/scripts
+cd ~/.agents/skills/t3-build/scripts
 for t in tests/test_*.py; do ~/.cache/open3dbuilds/engine-635e46dfb32c/bin/python "$t" || break; done
 open3dbuilds selftest
 ```

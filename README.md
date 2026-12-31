@@ -27,7 +27,9 @@
 
 ---
 
-## Quick Start (3 Steps)
+## Quick Start (Zero-Setup or 1-Command Install)
+
+- **Zero-setup option (just paste this repo URL!)**: Paste `https://github.com/notef-neighbor/t3-build` into **T3 Code**, **Claude Code**, or **Codex** and say *"Use this to build a ..."*. Built-in [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md) guide the agent to install `t3build` if needed and render an interactive 3D preview right inside your chat within the first minute!
 
 1. **Install in 1 command (macOS Apple Silicon & Linux)**
    ```bash
@@ -112,9 +114,9 @@ Use `t3build pcb generate` for ZIP packaging, preflight safety checks (normalize
 
 ## Connect to T3 Code (Optional MCP)
 
-The installed skill (`~/.agents/skills/open3dbuilds`) works automatically via CLI (`t3build`) in T3 Code, Claude Code, Codex, and Gemini CLI. If you also want native MCP tool calls, paste this once in any T3 Code thread (or add via T3 Code's MCP settings):
+The installed skill (`~/.agents/skills/t3-build`) works automatically via CLI (`t3build`) in T3 Code, Claude Code, Codex, and Gemini CLI. If you also want native MCP tool calls (`t3build_*`), paste this once in any T3 Code thread (or add via T3 Code's MCP settings):
 
-> Add MCP server `open3dbuilds` running `python3 ~/.agents/skills/open3dbuilds/scripts/mcp_server.py` and `sculta` running `~/.local/bin/sculta-mcp`.
+> Add MCP server `t3-build` running `python3 ~/.agents/skills/t3-build/scripts/mcp_server.py` and `sculta` running `~/.local/bin/sculta-mcp`.
 
 ---
 

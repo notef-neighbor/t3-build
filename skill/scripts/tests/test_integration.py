@@ -58,7 +58,7 @@ class Tools(unittest.TestCase):
             "export_outline": "export_outline",
         }
         for key, target in targets.items():
-            argv = self.argv("open3dbuilds_easyeda_" + key)
+            argv = self.argv("t3build_easyeda_" + key)
             with self.subTest(key), mock.patch.object(easyeda, target, return_value={"ok": True}) as called:
                 with mock.patch.object(easyeda, "_with_enclosure", side_effect=lambda project, result: result):
                     self.assertEqual(engine.main(argv), {"ok": True})
@@ -73,17 +73,17 @@ class Tools(unittest.TestCase):
 
     def test_sculta_tools_are_understood(self):
         for key in NEW["sculta"]:
-            argv = self.argv("open3dbuilds_sculta_" + key, skip=("script",))
+            argv = self.argv("t3build_sculta_" + key, skip=("script",))
             with self.subTest(key):
                 args = sculta_bridge._parse(argv[1:])
                 self.assertEqual(args.cmd, key)
-        self.assertEqual(sculta_bridge._parse(self.argv("open3dbuilds_sculta_eval", ("script",))[1:]).code, "-x y")
+        self.assertEqual(sculta_bridge._parse(self.argv("t3build_sculta_eval", ("script",))[1:]).code, "-x y")
 
     def test_physics_options(self):
-        args = engine.parse(self.argv("open3dbuilds_physics"))
+        args = engine.parse(self.argv("t3build_physics"))
         self.assertEqual((args.mode, args.torque, args.rpm), ("mechanism", -1e-05, -1e-05))
         self.assertTrue(args.flick and args.free_base)
-        args = cli.parse(self.argv("open3dbuilds_live_physics", skip=("stop",)))
+        args = cli.parse(self.argv("t3build_live_physics", skip=("stop",)))
         self.assertEqual((args.mode, args.free_base), ("free", True))
         self.assertIsNone(engine.parse(["physics", "x"]).duration)
 
@@ -99,9 +99,10 @@ class Tools(unittest.TestCase):
             {"id": 1, "method": "initialize", "params": {}},
             {"method": "notifications/initialized"},
             {"id": 2, "method": "tools/list"},
-            {"id": 3, "method": "tools/call", "params": {"name": "open3dbuilds_status", "arguments": {}}},
-            {"id": 4, "method": "tools/call", "params": {"name": "open3dbuilds_sculta_status"}},
-            {"id": 5, "method": "ping"},
+            {"id": 3, "method": "tools/call", "params": {"name": "t3build_status", "arguments": {}}},
+            {"id": 4, "method": "tools/call", "params": {"name": "t3build_sculta_status"}},
+            {"id": 5, "method": "tools/call", "params": {"name": "open3dbuilds_sculta_status"}},
+            {"id": 6, "method": "ping"},
         ]
         done = subprocess.run(
             [sys.executable, str(SCRIPTS / "mcp_server.py")],
@@ -112,11 +113,13 @@ class Tools(unittest.TestCase):
             check=True,
         )
         answers = [json.loads(line) for line in done.stdout.splitlines()]
-        self.assertEqual([a["id"] for a in answers], [1, 2, 3, 4, 5])
+        self.assertEqual([a["id"] for a in answers], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(answers[0]["result"]["serverInfo"]["name"], "t3-build")
+        self.assertEqual(answers[4]["result"], answers[3]["result"])
         names = {t["name"] for t in answers[1]["result"]["tools"]}
         self.assertEqual(len(names), len(mcp_server.TOOLS))
         for group, keys in NEW.items():
-            self.assertLessEqual({f"open3dbuilds_{group}_{key}" for key in keys}, names)
+            self.assertLessEqual({f"t3build_{group}_{key}" for key in keys}, names)
 
 
 class Language(unittest.TestCase):

@@ -1,33 +1,55 @@
 ---
-name: open3dbuilds
-description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it · Try it · Build it). Design parametric CAD (CadQuery) on a live 3D canvas with Pin-to-Edit notes and sliders; generate Pure-Rust autorouted PCBs (JLCPCB & KiCad) or turn an existing circuit board (EasyEDA Pro, KiCad, STEP) into a fitting enclosure and send the outline back; simulate circuits with ngspice 47 and live C/Rust firmware HIL; model quickly from Sculta scripts; test with FEA stress analysis and MuJoCo 4.2 physics, driving gears, slides and cranks or dropping, tilting and grabbing free parts; ALWAYS present the interactive 3D Studio GUI automatically in T3 Code's sidebar (preview_open, leave tab open) AND inline in chat (preview-html + html_preview + html_render); export 3MF print plates, STL, STEP, blueprints, BOM, assembly steps and 21 other formats. Use whenever the user asks in English or Japanese to design, simulate, stress-test, convert or 3D-print physical objects, brackets, PCB cases, enclosures, hooks, gears, holders, stands, mechanisms or CAD parts."
+name: t3-build
+description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it · Try it · Build it). Design parametric CAD (CadQuery) on a live 3D canvas with Pin-to-Edit notes and sliders; generate Pure-Rust autorouted PCBs (JLCPCB & KiCad) or turn an existing circuit board (EasyEDA Pro, KiCad, STEP) into a fitting enclosure and send the outline back; simulate circuits with ngspice 47 and live C/Rust firmware HIL; model quickly from Sculta scripts; test with FEA stress analysis and MuJoCo 4.2 physics, driving gears, slides and cranks or dropping, tilting and grabbing free parts; ALWAYS present an interactive 3D card early (within the first minute via step/preview-html + html_render, visible on mobile & desktop) AND open the live 3D Studio in T3 Code's sidebar (preview_open, leave tab open); export 3MF print plates, STL, STEP, blueprints, BOM, assembly steps and 21 other formats. Use whenever the user asks in English or Japanese to design, simulate, stress-test, convert or 3D-print physical objects, brackets, robots, PCB cases, enclosures, hooks, gears, holders, stands, mechanisms or CAD parts."
 license: Apache-2.0
 compatibility: "Python 3.9+ CLI and WebGL 2 browser (isolated Python 3.12 engine via uv for CadQuery, Manifold3D, gmsh + scikit-fem, MuJoCo 4.2; optional Sculta, ngspice, Rust t3-pcb, clang/rustc, and EasyEDA Pro bridge)."
 metadata:
-  version: "0.3.2"
+  version: "0.3.3"
 ---
 
 # T3 Build — Design it · Try it · Build it
 
-You write a parametric CAD model in `design.py`. The person watches it grow on a 3D canvas, points at faces to leave notes, tries its motion, physics and strength, and downloads the files to make it.
+You write a parametric CAD model in `design.py`. The person watches it grow in 3D, points at faces to leave notes, tries its motion, physics and strength, and downloads the files to make it.
 
-## Always show the 3D Studio GUI (Required)
+## First-60-Second Interactive 3D Rule (Required — Mobile & Desktop)
 
-**NEVER finish a T3 Build design, build, PCB, or simulation turn with plain text or file paths alone.** Showing the interactive 3D GUI is an essential part of every hardware/3D request — do it **automatically without waiting for the user to ask**.
+**NEVER make the user stare at text logs for 3–5 minutes, and NEVER finish with plain text or file paths alone.** On mobile / phone screens the sidebar (`preview_open`) is collapsed behind a tiny tab pill — **only `html_render` shows 3D directly inside the chat!**
 
-- **In T3 Code** (call `tool_search` first if `preview_open`, `html_preview`, or `html_render` are deferred tools):
-  1. **Sidebar Preview (Live Studio — Required)**: After `build`, start `t3build studio DIR --no-browser` (or `open3dbuilds_studio`) and immediately open the returned `url` in T3 Code's side-by-side Preview pane via `preview_open({ url })`. **Keep the Studio tab open** — do NOT close it before replying, because the user uses it directly to inspect, rotate, run MuJoCo/PCB/Circuit/Firmware, and leave Pin-to-Edit notes.
-  2. **Inline Chat Card (Interactive 3D — Required)**: Also run `t3build preview-html DIR` (or `open3dbuilds_preview_html`, which writes `t3_preview.html`) and call `html_preview` → `html_render` on that file so the interactive 3D viewer appears right inside the chat even when the sidebar is closed.
-  3. **While designing step-by-step**: Open the live canvas first with `t3build open DIR --title "…" --no-browser` → `preview_open({ url: canvas })` so the user watches each `step` live, then switch the Preview pane to `studio` after `build`.
-- **Outside T3 Code** (Codex / Claude Code / Gemini CLI standalone without `preview_open` / `html_render`):
-  - Run `t3build studio DIR` (without `--no-browser`) so the live Studio opens automatically in the desktop browser, and share both the live `http://127.0.0.1:<port>/` URL and the offline `versions/vNNN/index.html` path.
+1. **Skip reading internal source files**: Do NOT read `scripts/open3dbuilds/*.py` or 5 reference docs before modeling. Use the 1-Screen Quickstart right below and start writing `design.py` immediately.
+2. **Show a live 3D model within the first ~60 seconds**:
+   - Write a clean first-draft `design.py` (main silhouette & key moving parts) → run `t3build step DIR --say "..."` (automatically generates `t3_preview.html` and returns `inlineHtml` + `show`!).
+   - **Immediately render `inlineHtml` inside the chat** via `html_preview` → `html_render` so the user sees and rotates their 3D design right away (even on a phone!).
+3. **After `build` (or PCB / Firmware / Physics updates) — execute every item in `show`**:
+   - **Sidebar Live Studio (Required in T3 Code)**: Run `t3build studio DIR --no-browser` (or `t3build_studio`) — it starts the live Studio AND refreshes `t3_preview.html`. Open the returned `url` via `preview_open({ url })` and **keep the Studio tab open** for the user.
+   - **Inline Chat Card (Required in T3 Code)**: Pass the returned `inlineHtml` (`t3_preview.html`) to `html_preview` → `html_render` so the updated interactive 3D Studio card appears directly inside the chat.
+   - **Outside T3 Code** (Codex / Claude Code / Gemini CLI standalone): Run `t3build studio DIR` (without `--no-browser`) and share both the live `http://127.0.0.1:<port>/` URL and `versions/vNNN/index.html`.
 
-The CLI and MCP tools return the same JSON for shared commands.
+## 1-Screen Quickstart Cheat Sheet (Everything you need to start immediately)
 
-- **CLI**: `t3build <command> <project> ...` (also available as `open3dbuilds`). For `easyeda`, `sculta`, `circuit`, `pcb` and `firmware` the project comes after the subcommand.
-- **MCP**: `open3dbuilds_<command>`, for example `open3dbuilds_live_physics`, `open3dbuilds_easyeda_import`, `open3dbuilds_sculta_render`.
+```python
+import cadquery as cq
 
-See [docs/API-REFERENCE.md](docs/API-REFERENCE.md) for CLI options, MCP tools and HTTP routes.
+def build(d):
+    d.title = "Desk Stand"  # or Japanese title; d.lang = "ja"|"en"|"zh" optional
+    d.summary = "Adjustable stand with hinge stop"
+    w = d.param("width", 80, 50, 140, label="Width", unit="mm")
+    base = cq.Workplane("XY").box(w, 60, 8, centered=(True, True, False))
+    arm = cq.Workplane("XY").box(w - 10, 6, 70, centered=(True, True, False)).translate((0, 0, 8))
+    d.part("base", base, label="Base", color="#2d3138", material="PLA")
+    d.part("arm", arm, label="Arm", color="#c95b3c", material="PETG", explode=(0, 0, 35))
+    d.drive("Tilt arm", span=45, unit="°", seconds=3)
+    d.move("arm", axis=(1, 0, 0), pivot=(0, 0, 8), degrees=45)
+    d.supply("M3x12 bolt ×2")
+    d.step("Insert hinge pin into base fork", parts=["base", "arm"])
+```
+
+- **CLI**: `t3build <command> <project> ...` (legacy alias `open3dbuilds` also works).
+  - Core loop: `t3build open DIR --title "..." --no-browser` → write `design.py` → `t3build step DIR --say "..."` (shows 3D card!) → `t3build try DIR --limits` → `t3build build DIR` → `t3build verify DIR` → `t3build studio DIR --no-browser`
+  - Built-in PCB templates: `pwm_motor_controller`, `sensor_breakout`, `smart_pocket_gadget`, `imu_servo_controller` (12-ch PCA9685 + BMI270) — `t3build pcb generate DIR --template <name>`
+  - Circuit & Firmware: `t3build circuit from-pcb DIR` · `t3build firmware flash DIR --lang c|rust` · `t3build firmware step DIR --btn btn_a --ticks 3`
+- **MCP**: `t3build_<command>` (for example `t3build_open`, `t3build_step`, `t3build_build`, `t3build_studio`, `t3build_pcb_generate`, `t3build_live_physics`, `t3build_sculta_render`).
+
+See [docs/API-REFERENCE.md](docs/API-REFERENCE.md) for full CLI options, MCP tools and HTTP routes.
 
 ## Choose the way in
 
@@ -127,7 +149,7 @@ t3build firmware step builds/gadget --btn btn_a --ticks 3 --dt-ms 16.5 --png scr
 
 - `flash --lang rust` uses Rust. With no file, flash uses saved code or a starter. `--file` replaces the corresponding `inputs/firmware.c` or `inputs/firmware.rs`.
 - `step` starts a new process per call. Use `--touch 120 80`, `--encoder 1`, `--reset` or `--brownout` to test inputs. For continuous interaction use the live Studio `Firmware` tab.
-- MCP tools are `open3dbuilds_firmware_status`, `open3dbuilds_firmware_flash` and `open3dbuilds_firmware_step`. Pass `btn` as one ID or a list and `touch` as `[x, y]`. The screen PNG is returned in the response.
+- MCP tools are `t3build_firmware_status`, `t3build_firmware_flash` and `t3build_firmware_step`. Pass `btn` as one ID or a list and `touch` as `[x, y]`. The screen PNG is returned in the response.
 
 ## Sculta
 

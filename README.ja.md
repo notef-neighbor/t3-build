@@ -27,7 +27,9 @@
 
 ---
 
-## 日本語クイックスタート（たった 3 ステップ）
+## 日本語クイックスタート（URL を貼るだけ、または 1 コマンド導入）
+
+- **一番かんたん（リポジトリ URL を貼るだけ！）**: **T3 Code / Claude Code / Codex** のチャットに `https://github.com/notef-neighbor/t3-build` を貼って「これで〇〇を作って」と話しかけるだけで、同梱の [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md) に従って未導入なら自動インストールし、最初の 1 分以内にチャット内へ動く 3D プレビューを表示します。
 
 1. **1 コマンドでインストール（macOS Apple Silicon / Linux）**
    ```bash

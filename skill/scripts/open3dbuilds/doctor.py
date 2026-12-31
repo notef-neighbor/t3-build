@@ -237,13 +237,49 @@ def _update_easyeda_skill() -> dict:
     return {"ok": proc.returncode == 0, "path": str(skill_dir), "action": "cloned"}
 
 
+def _sync_skill_links(target: Path) -> None:
+    """Point Claude/Codex/Gemini skill dirs and CLI shims to ~/.agents/skills/t3-build and clean old T3-Build symlinks."""
+    home = Path.home()
+    for rel in (".claude/skills", ".codex/skills", ".gemini/config/skills"):
+        pdir = home / rel
+        pdir.mkdir(parents=True, exist_ok=True)
+        dest = pdir / "t3-build"
+        if dest.is_symlink() or dest.exists():
+            if dest.is_symlink():
+                dest.unlink()
+            elif (dest / "scripts" / "open3dbuilds" / "t3_preview.py").is_file():
+                shutil.rmtree(dest)
+        try:
+            dest.symlink_to(target)
+        except OSError:
+            pass
+        legacy = pdir / "open3dbuilds"
+        if legacy.is_symlink():
+            legacy.unlink()
+    bin_dir = home / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        py_cmd = "python" if shutil.which("python") else "py -3"
+        for shim in ("t3build", "open3dbuilds"):
+            (bin_dir / f"{shim}.cmd").write_text(
+                f'@echo off\r\n{py_cmd} "%USERPROFILE%\\.agents\\skills\\t3-build\\scripts\\cli.py" %*\r\n',
+                encoding="ascii",
+            )
+    else:
+        script = '#!/usr/bin/env bash\nexec python3 "$HOME/.agents/skills/t3-build/scripts/cli.py" "$@"\n'
+        for shim in ("t3build", "open3dbuilds"):
+            path = bin_dir / shim
+            path.write_text(script, encoding="utf-8")
+            path.chmod(0o755)
+
+
 def _update_t3_skill() -> dict:
     """Fetch latest T3 Build from GitHub, replace installed skill atomically, and rebuild t3-pcb if Rust is present."""
     if not shutil.which("git"):
         return {"ok": False, "hint": "git is required to update T3 Build skill"}
     install_root = Path.home() / ".local" / "share" / "t3-build"
     skill_home = Path.home() / ".agents" / "skills"
-    target = skill_home / "open3dbuilds"
+    target = skill_home / "t3-build"
     install_root.parent.mkdir(parents=True, exist_ok=True)
     skill_home.mkdir(parents=True, exist_ok=True)
 
@@ -263,7 +299,7 @@ def _update_t3_skill() -> dict:
     if not (src_skill / "scripts" / "cli.py").is_file():
         return {"ok": False, "hint": "Downloaded repository does not contain skill/scripts/cli.py"}
 
-    stage = Path(tempfile.mkdtemp(prefix=".open3dbuilds.", dir=str(skill_home)))
+    stage = Path(tempfile.mkdtemp(prefix=".t3-build.", dir=str(skill_home)))
     try:
         shutil.copytree(src_skill, stage / "skill")
         if target.is_symlink():
@@ -273,6 +309,12 @@ def _update_t3_skill() -> dict:
         (stage / "skill").rename(target)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+    legacy_dir = skill_home / "open3dbuilds"
+    if legacy_dir.is_symlink():
+        legacy_dir.unlink()
+    elif legacy_dir.exists() and (legacy_dir / "scripts" / "open3dbuilds" / "t3_preview.py").is_file():
+        shutil.rmtree(legacy_dir, ignore_errors=True)
+    _sync_skill_links(target)
 
     new_ver = (install_root / "VERSION").read_text(encoding="utf-8").strip() if (install_root / "VERSION").is_file() else __version__
     try:

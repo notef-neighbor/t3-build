@@ -3,7 +3,7 @@
 Created 2026-12-30. Makes `assets/studio/hand_mesh.json`, the hand in the `Try it` tab of the studio page. No command runs it on its own. After a change here:
 
 ```sh
-cd ~/.agents/skills/open3dbuilds
+cd ~/.agents/skills/t3-build
 ~/.cache/open3dbuilds/engine-635e46dfb32c/bin/python scripts/hand_sculptor                  # replaces the asset, about 10 s
 ~/.cache/open3dbuilds/engine-635e46dfb32c/bin/python scripts/hand_sculptor /tmp/hand.json   # writes somewhere else
 ~/.cache/open3dbuilds/engine-635e46dfb32c/bin/python scripts/tests/test_hand.py

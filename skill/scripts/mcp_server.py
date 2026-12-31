@@ -9,12 +9,12 @@ from pathlib import Path
 from open3dbuilds import __version__ as _VERSION
 
 CLI = Path(__file__).resolve().parent / "cli.py"
-SERVER_INFO = {"name": "open3dbuilds", "version": _VERSION}
+SERVER_INFO = {"name": "t3-build", "version": _VERSION}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
     {
-        "name": "open3dbuilds_open",
+        "name": "t3build_open",
         "description": (
             "Open the live 3D CAD canvas server for a project folder. "
             "Returns the local canvas URL (including its session token) and port — pass the returned `canvas` URL "
@@ -34,7 +34,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_plan",
+        "name": "t3build_plan",
         "description": "Display the design plan, bounding envelope (mm), and planned parts on the live canvas.",
         "inputSchema": {
             "type": "object",
@@ -59,7 +59,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_step",
+        "name": "t3build_step",
         "description": "Run design.py, animate changed CAD operations on the live canvas, and return checks/overlaps/notes.",
         "inputSchema": {
             "type": "object",
@@ -73,7 +73,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_try",
+        "name": "t3build_try",
         "description": "Dry-run design.py (optionally testing slider --limits) without modifying the canvas.",
         "inputSchema": {
             "type": "object",
@@ -86,12 +86,12 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_build",
+        "name": "t3build_build",
         "description": (
             "Publish a complete version (versions/vNNN/): runs motion & FEA stress checks (d.stress), "
             "arranges print plates, and exports 3MF, STL, STEP, BOM, make.md, and offline Studio index.html. "
-            "REQUIRED after build: always show the 3D GUI automatically — start open3dbuilds_studio and open its "
-            "url in T3 Code's sidebar via preview_open (keep tab open for the user), AND run open3dbuilds_preview_html "
+            "REQUIRED after build: always show the 3D GUI automatically — start t3build_studio and open its "
+            "url in T3 Code's sidebar via preview_open (keep tab open for the user), AND run t3build_preview_html "
             "+ html_preview + html_render to show the interactive 3D card inline in chat."
         ),
         "inputSchema": {
@@ -105,7 +105,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_verify",
+        "name": "t3build_verify",
         "description": "Reopen exported STEP/STL/3MF files and verify integrity against the design.",
         "inputSchema": {
             "type": "object",
@@ -117,7 +117,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_physics",
+        "name": "t3build_physics",
         "description": (
             "Run a real MuJoCo simulation ('Try it'): drop test, tilt/load stability test, push/tug test, or "
             "mode='mechanism', which drives the joints made from d.motion/d.driver (gears, slides, racks) by one of "
@@ -157,7 +157,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_live_physics",
+        "name": "t3build_live_physics",
         "description": (
             "Start or stop a real-time interactive MuJoCo 4.2.0 physics server on a local HTTP port. "
             "Users turn the mechanism or grab, lift, tug, drop and tilt CAD parts with the mouse in real time "
@@ -183,7 +183,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_studio",
+        "name": "t3build_studio",
         "description": (
             "Start or stop the full-viewport T3 Build 3D Studio server (Editor / Try it / "
             "Stress FEA / Build it / PCB / Circuit / Firmware / Sculta tabs, Pin-to-Edit comments, and 1-click 3MF/STEP downloads). "
@@ -201,7 +201,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_preview_html",
+        "name": "t3build_preview_html",
         "description": (
             "Generate a compact, self-contained interactive 3D WebGL 2 HTML file (Design + Stress FEA + MuJoCo Physics) "
             "ready to display inline in T3 Code via html_preview and html_render. ALWAYS call this and render it inline in chat after building."
@@ -216,7 +216,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_look",
+        "name": "t3build_look",
         "description": "Capture a screenshot from the open live canvas for visual inspection.",
         "inputSchema": {
             "type": "object",
@@ -231,7 +231,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_notes",
+        "name": "t3build_notes",
         "description": "Read unread Pin-to-Edit notes and slider changes left by the user on the 3D canvas.",
         "inputSchema": {
             "type": "object",
@@ -244,7 +244,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_reply",
+        "name": "t3build_reply",
         "description": "Mark a canvas Pin-to-Edit note as done and post a reply.",
         "inputSchema": {
             "type": "object",
@@ -257,7 +257,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_status",
+        "name": "t3build_status",
         "description": "Check live canvas URL, engine status, last run result, and unread notes.",
         "inputSchema": {
             "type": "object",
@@ -266,7 +266,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_close",
+        "name": "t3build_close",
         "description": "Stop the live canvas server for a project.",
         "inputSchema": {
             "type": "object",
@@ -275,12 +275,12 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_easyeda_status",
+        "name": "t3build_easyeda_status",
         "description": "Is EasyEDA Pro connected, and which windows are open? Never starts anything.",
         "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}}},
     },
     {
-        "name": "open3dbuilds_easyeda_pull",
+        "name": "t3build_easyeda_pull",
         "description": (
             "Read the board open in EasyEDA Pro into pcb_spec.json: outline, mounting holes, component heights and "
             "connectors. Without a connection it answers ok:false with the file import to use instead."
@@ -297,7 +297,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_easyeda_import",
+        "name": "t3build_easyeda_import",
         "description": (
             "Read a saved board into pcb_spec.json: EasyEDA Pro .epro/.epro2, EasyEDA Std JSON, KiCad .kicad_pcb "
             "or STEP. Read the warnings, since unknown component heights are assumed."
@@ -315,7 +315,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_easyeda_enclosure",
+        "name": "t3build_easyeda_enclosure",
         "description": "Write design.py from pcb_spec.json: shell_bottom, shell_top, bosses and connector openings.",
         "inputSchema": {
             "type": "object",
@@ -328,7 +328,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_easyeda_export_outline",
+        "name": "t3build_easyeda_export_outline",
         "description": (
             "Write the board outline and holes as DXF, JSON and an EasyEDA script. Set push or replace only when the "
             "person asked in the chat to change the open board. Never saves the EasyEDA document."
@@ -347,15 +347,15 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_sculta_status",
+        "name": "t3build_sculta_status",
         "description": "Is the Sculta modelling engine installed, and which version?",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
-        "name": "open3dbuilds_sculta_eval",
+        "name": "t3build_sculta_eval",
         "description": (
             "Evaluate a Sculta script (give script or code) into the project: watertight meshes in inputs/, a "
-            "4-view sculta_preview.png and a design.py that loads them, ready for open3dbuilds_build. "
+            "4-view sculta_preview.png and a design.py that loads them, ready for t3build_build. "
             'Start scripts with units("mm").'
         ),
         "inputSchema": {
@@ -372,7 +372,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_sculta_render",
+        "name": "t3build_sculta_render",
         "description": "Render the latest built version to a PNG without a browser or an open canvas.",
         "inputSchema": {
             "type": "object",
@@ -390,7 +390,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_sculta_draw",
+        "name": "t3build_sculta_draw",
         "description": "Draw a dimensioned 2D SVG blueprint of the latest built version, in mm.",
         "inputSchema": {
             "type": "object",
@@ -403,7 +403,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_sculta_convert",
+        "name": "t3build_sculta_convert",
         "description": (
             "Export the latest built version to glb gltf obj stl 3mf ply off usda usdz dae amf x3d wrl vox dxf step "
             "stp svg png blend fbx. STEP is the exact CAD file of the build."
@@ -420,7 +420,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_circuit_status",
+        "name": "t3build_circuit_status",
         "description": "Check ngspice SPICE simulator availability, motor presets, and last circuit simulation result.",
         "inputSchema": {
             "type": "object",
@@ -428,7 +428,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_circuit_simulate",
+        "name": "t3build_circuit_simulate",
         "description": (
             "Run a real ngspice SPICE transient simulation of a PWM MOSFET DC motor driver circuit "
             "(supply voltage, PWM duty, real motor preset, mechanical load torque, flyback diode). "
@@ -451,7 +451,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_circuit_from_pcb",
+        "name": "t3build_circuit_from_pcb",
         "description": (
             "Auto-synthesize and simulate a real ngspice SPICE power-tree netlist from the project's "
             "imported EasyEDA/KiCad board (pcb_spec.json): verifies the supply and 3.3V rails, inrush, and thermal loss. "
@@ -471,7 +471,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_pcb_status",
+        "name": "t3build_pcb_status",
         "description": "Check Pure-Rust Code-to-PCB generator (t3-pcb) availability, board templates, and generated JLCPCB/KiCad files.",
         "inputSchema": {
             "type": "object",
@@ -479,7 +479,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_pcb_generate",
+        "name": "t3build_pcb_generate",
         "description": (
             "1-prompt Pure-Rust Code-to-PCB manufacturing pipeline (t3-pcb, zero Node.js): compiles a template or JSON "
             "board spec into autorouted JLCPCB Gerbers (gerbers.zip), BOM CSV (with LCSC parts), Pick-and-Place CPL CSV, "
@@ -500,12 +500,12 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_firmware_status",
+        "name": "t3build_firmware_status",
         "description": "Check C/Arduino (clang/gcc) and Rust (rustc) firmware HIL compiler availability and current flashed firmware status.",
         "inputSchema": {"type": "object", "properties": {"project": {"type": "string"}}},
     },
     {
-        "name": "open3dbuilds_firmware_flash",
+        "name": "t3build_firmware_flash",
         "description": "Compile real C/Arduino (clang) or zero-dependency Rust (rustc) firmware and flash it onto the virtual 3D gadget MCU (touchscreen + buttons + LEDs + PWM).",
         "inputSchema": {
             "type": "object",
@@ -518,7 +518,7 @@ TOOLS = [
         },
     },
     {
-        "name": "open3dbuilds_firmware_step",
+        "name": "t3build_firmware_step",
         "description": "Step the flashed 3D gadget firmware with optional button press, touchscreen (x,y) tap, encoder delta, reset, or brownout voltage and return live screen + GPIO state.",
         "inputSchema": {
             "type": "object",
@@ -571,6 +571,8 @@ def _options(args, values=(), flags=()):
 
 
 def _dispatch(name, args):
+    if isinstance(name, str) and name.startswith("open3dbuilds_"):
+        name = "t3build_" + name[len("open3dbuilds_"):]
     if args is not None and not isinstance(args, dict):
         return {"isError": True, "content": [{"type": "text", "text": "Invalid arguments: expected a JSON object"}]}
     a = args or {}
@@ -579,13 +581,13 @@ def _dispatch(name, args):
         text = f"Missing argument: {', '.join(missing)}"
         return {"isError": True, "content": [{"type": "text", "text": text}]}
     proj = a.get("project")
-    if name == "open3dbuilds_open":
+    if name == "t3build_open":
         cmd = ["open", proj, *_options(a, ("title", "lang", "port"), ("fresh",))]
         if a.get("no_browser", True):
             cmd.append("--no-browser")
         return _run_cli(cmd)
-    if name in ("open3dbuilds_plan", "open3dbuilds_step", "open3dbuilds_try", "open3dbuilds_build"):
-        action = name.removeprefix("open3dbuilds_")
+    if name in ("t3build_plan", "t3build_step", "t3build_try", "t3build_build"):
+        action = name.removeprefix("t3build_")
         key = "parts" if action == "plan" else "set"
         items = a.get(key, [])
         if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
@@ -606,9 +608,9 @@ def _dispatch(name, args):
                 cmd += _options(a, ("printer",))
             cmd += [f"--set={item}" for item in items]
         return _run_cli(cmd)
-    if name == "open3dbuilds_verify":
+    if name == "t3build_verify":
         return _run_cli(["verify", proj, *_options(a, ("version",))])
-    if name == "open3dbuilds_physics":
+    if name == "t3build_physics":
         values = ("mode", "height", "tilt", "part", "duration", "friction", "torque", "rpm")
         cmd = ["physics", proj, *_options(a, values, ("assembled", "flick", "free_base"))]
         if a.get("force") is not None:
@@ -621,7 +623,7 @@ def _dispatch(name, args):
                 return {"isError": True, "content": [{"type": "text", "text": "Invalid force: elements must be numbers"}]}
             cmd += ["--force", *[f"{x:.9f}" for x in nums]]  # argparse takes -1e-05 for an option
         return _run_cli(cmd)
-    if name == "open3dbuilds_live_physics":
+    if name == "t3build_live_physics":
         cmd = ["live-physics", proj]
         if a.get("stop"):
             cmd.append("--stop")
@@ -634,7 +636,7 @@ def _dispatch(name, args):
             if a.get("no_browser", True):
                 cmd.append("--no-browser")
         return _run_cli(cmd)
-    if name == "open3dbuilds_studio":
+    if name == "t3build_studio":
         cmd = ["studio", proj]
         if a.get("stop"):
             cmd.append("--stop")
@@ -644,12 +646,12 @@ def _dispatch(name, args):
             if a.get("no_browser", True):
                 cmd.append("--no-browser")
         return _run_cli(cmd)
-    if name == "open3dbuilds_preview_html":
+    if name == "t3build_preview_html":
         cmd = ["preview-html", proj]
         if a.get("output"):
             cmd += ["-o", a["output"]]
         return _run_cli(cmd)
-    if name == "open3dbuilds_look":
+    if name == "t3build_look":
         cmd = ["look", proj]
         if a.get("view"):
             cmd += ["--view", a["view"]]
@@ -660,57 +662,57 @@ def _dispatch(name, args):
         if a.get("all"):
             cmd.append("--all")
         return _run_cli(cmd)
-    if name == "open3dbuilds_notes":
+    if name == "t3build_notes":
         cmd = ["notes", proj]
         if a.get("all"):
             cmd.append("--all")
         if a.get("wait") is not None:
             cmd += ["--wait", str(a["wait"])]
         return _run_cli(cmd)
-    if name == "open3dbuilds_reply":
+    if name == "t3build_reply":
         return _run_cli(["reply", "--", proj, a["note"], a["text"]])
-    if name == "open3dbuilds_status":
+    if name == "t3build_status":
         return _run_cli(["status", proj])
-    if name == "open3dbuilds_close":
+    if name == "t3build_close":
         return _run_cli(["close", proj])
-    if name == "open3dbuilds_easyeda_status":
+    if name == "t3build_easyeda_status":
         return _run_cli(["easyeda", "status", *([proj] if proj else [])])
-    if name == "open3dbuilds_easyeda_pull":
+    if name == "t3build_easyeda_pull":
         return _run_cli(["easyeda", "pull", proj, *_options(a, ("window",), ("start_bridge", "enclosure"))])
-    if name == "open3dbuilds_easyeda_import":
+    if name == "t3build_easyeda_import":
         return _run_cli(["easyeda", "import", proj, *_options(a, ("file", "board", "thickness"), ("enclosure",))])
-    if name == "open3dbuilds_easyeda_enclosure":
+    if name == "t3build_easyeda_enclosure":
         return _run_cli(["easyeda", "enclosure", proj, *_options(a, ("lid",), ("force",))])
-    if name == "open3dbuilds_easyeda_export_outline":
+    if name == "t3build_easyeda_export_outline":
         options = _options(a, ("part", "out", "window"), ("push", "replace"))
         return _run_cli(["easyeda", "export-outline", proj, *options])
-    if name == "open3dbuilds_sculta_status":
+    if name == "t3build_sculta_status":
         return _run_cli(["sculta", "status"])
-    if name == "open3dbuilds_sculta_eval":
+    if name == "t3build_sculta_eval":
         return _run_cli(["sculta", "eval", proj, *_options(a, ("script", "code", "title", "scale"), ("force",))])
-    if name == "open3dbuilds_sculta_render":
+    if name == "t3build_sculta_render":
         return _run_cli(["sculta", "render", proj, *_options(a, ("out", "size", "view"))])
-    if name == "open3dbuilds_sculta_draw":
+    if name == "t3build_sculta_draw":
         return _run_cli(["sculta", "draw", proj, *_options(a, ("out", "part"))])
-    if name == "open3dbuilds_sculta_convert":
+    if name == "t3build_sculta_convert":
         return _run_cli(["sculta", "convert", proj, *_options(a, ("to", "part", "out"))])
-    if name == "open3dbuilds_circuit_status":
+    if name == "t3build_circuit_status":
         return _run_cli(["circuit", "status", *([proj] if proj else [])])
-    if name == "open3dbuilds_circuit_simulate":
+    if name == "t3build_circuit_simulate":
         opts = _options(a, ("preset", "supply_v", "pwm_duty", "pwm_freq", "load_torque", "current_limit", "duration_ms"), ("no_diode",))
         return _run_cli(["circuit", "simulate", proj, *opts])
-    if name == "open3dbuilds_circuit_from_pcb":
+    if name == "t3build_circuit_from_pcb":
         return _run_cli(["circuit", "from-pcb", proj, *_options(a, ("supply_v", "load_duty"))])
-    if name == "open3dbuilds_pcb_status":
+    if name == "t3build_pcb_status":
         return _run_cli(["pcb", "status", *([proj] if proj else [])])
-    if name == "open3dbuilds_pcb_generate":
+    if name == "t3build_pcb_generate":
         opts = _options(a, ("template", "spec_file"), ("no_enclosure", "no_simulate", "force"))
         return _run_cli(["pcb", "generate", proj, *opts])
-    if name == "open3dbuilds_firmware_status":
+    if name == "t3build_firmware_status":
         return _run_cli(["firmware", "status", *([proj] if proj else [])])
-    if name == "open3dbuilds_firmware_flash":
+    if name == "t3build_firmware_flash":
         return _run_cli(["firmware", "flash", proj, *_options(a, ("file", "lang"))])
-    if name == "open3dbuilds_firmware_step":
+    if name == "t3build_firmware_step":
         cmd = ["firmware", "step", proj, *_options(a, ("encoder", "ticks", "dt_ms", "v3v3", "total_ma"), ("reset", "brownout"))]
         btns = a.get("btn", [])
         if isinstance(btns, str):

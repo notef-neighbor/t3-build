@@ -30,7 +30,7 @@ if ($ScriptDir -and (Test-Path (Join-Path $ScriptDir "skill\scripts"))) {
     $SrcDir = $InstallRoot
 }
 
-$TargetSkill = Join-Path $SkillHome "open3dbuilds"
+$TargetSkill = Join-Path $SkillHome "t3-build"
 if (Test-Path $TargetSkill) {
     if (Test-Path (Join-Path $TargetSkill "scripts\open3dbuilds\t3_preview.py")) {
         Remove-Item -Recurse -Force $TargetSkill
@@ -42,10 +42,15 @@ if (Test-Path $TargetSkill) {
 }
 Copy-Item -Recurse -Force (Join-Path $SrcDir "skill") $TargetSkill
 
+$LegacySkill = Join-Path $SkillHome "open3dbuilds"
+if ((Test-Path $LegacySkill) -and (Test-Path (Join-Path $LegacySkill "scripts\open3dbuilds\t3_preview.py"))) {
+    Remove-Item -Recurse -Force $LegacySkill
+}
+
 foreach ($provider in @(".claude\skills", ".codex\skills", ".gemini\config\skills")) {
     $pDir = Join-Path $HOME $provider
     New-Item -ItemType Directory -Force -Path $pDir | Out-Null
-    $dest = Join-Path $pDir "open3dbuilds"
+    $dest = Join-Path $pDir "t3-build"
     if (Test-Path $dest) {
         if ((Get-Item $dest).Attributes -band [IO.FileAttributes]::ReparsePoint) {
             Remove-Item -Force $dest
@@ -61,6 +66,10 @@ foreach ($provider in @(".claude\skills", ".codex\skills", ".gemini\config\skill
     } catch {
         Copy-Item -Recurse -Force $TargetSkill $dest
     }
+    $legacyLink = Join-Path $pDir "open3dbuilds"
+    if ((Test-Path $legacyLink) -and ((Get-Item $legacyLink).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -Force $legacyLink
+    }
 }
 
 if (Get-Command python -ErrorAction SilentlyContinue) {
@@ -73,7 +82,7 @@ if (Get-Command python -ErrorAction SilentlyContinue) {
 }
 foreach ($shim in @("t3build", "open3dbuilds")) {
     $cmdPath = Join-Path $BinDir "$shim.cmd"
-    "@echo off`r`n$PyCmd `"%USERPROFILE%\.agents\skills\open3dbuilds\scripts\cli.py`" %*`r`n" | Set-Content -Encoding ASCII $cmdPath
+    "@echo off`r`n$PyCmd `"%USERPROFILE%\.agents\skills\t3-build\scripts\cli.py`" %*`r`n" | Set-Content -Encoding ASCII $cmdPath
 }
 
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {

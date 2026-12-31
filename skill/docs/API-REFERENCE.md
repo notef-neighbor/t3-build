@@ -6,7 +6,7 @@ Everything runs on this computer. No command needs an account or key. `design.py
 
 ## CLI and MCP tools
 
-CLI: `t3build COMMAND PROJECT [options]`. MCP: `open3dbuilds_COMMAND` with `-` written as `_`, `project` required unless noted.
+CLI: `t3build COMMAND PROJECT [options]`. MCP: `t3build_COMMAND` with `-` written as `_`, `project` required unless noted.
 
 ### Installation and checks
 
@@ -58,11 +58,11 @@ t3build physics builds/gears --mode mechanism --rpm 60 --duration 2
 
 | Command | Options | MCP tool |
 | --- | --- | --- |
-| `easyeda status [PROJECT]` | | `open3dbuilds_easyeda_status`, `project` optional |
-| `easyeda pull PROJECT` | `--window ID` `--start-bridge` `--enclosure` | `open3dbuilds_easyeda_pull` |
-| `easyeda import PROJECT` | `--file FILE` (required) `--board NAME` `--thickness MM` `--enclosure` | `open3dbuilds_easyeda_import` |
-| `easyeda enclosure PROJECT` | `--lid auto\|screw\|snap` `--force` | `open3dbuilds_easyeda_enclosure` |
-| `easyeda export-outline PROJECT` | `--part ID` `--out DIR` `--push` `--replace` `--window ID` | `open3dbuilds_easyeda_export_outline` |
+| `easyeda status [PROJECT]` | | `t3build_easyeda_status`, `project` optional |
+| `easyeda pull PROJECT` | `--window ID` `--start-bridge` `--enclosure` | `t3build_easyeda_pull` |
+| `easyeda import PROJECT` | `--file FILE` (required) `--board NAME` `--thickness MM` `--enclosure` | `t3build_easyeda_import` |
+| `easyeda enclosure PROJECT` | `--lid auto\|screw\|snap` `--force` | `t3build_easyeda_enclosure` |
+| `easyeda export-outline PROJECT` | `--part ID` `--out DIR` `--push` `--replace` `--window ID` | `t3build_easyeda_export_outline` |
 
 `pull` and `import` answer:
 
@@ -75,11 +75,11 @@ t3build physics builds/gears --mode mechanism --rpm 60 --duration 2
 
 | Command | Options | MCP tool |
 | --- | --- | --- |
-| `pcb status [PROJECT]` | List board templates and check the native router | `open3dbuilds_pcb_status` |
-| `pcb generate PROJECT` | `--template pwm_motor_controller\|sensor_breakout\|smart_pocket_gadget\|imu_servo_controller` or `--spec-file JSON`, `--no-enclosure` `--no-simulate` `--force` | `open3dbuilds_pcb_generate` |
-| `circuit status [PROJECT]` | Check ngspice and the latest simulation | `open3dbuilds_circuit_status` |
-| `circuit simulate PROJECT` | `--preset n20_6v\|dc130_5v\|ga370_12v` `--supply-v` `--pwm-duty` `--pwm-freq` `--load-torque` `--current-limit` `--duration-ms` `--no-diode` | `open3dbuilds_circuit_simulate` |
-| `circuit from-pcb PROJECT` | `--supply-v` `--load-duty` | `open3dbuilds_circuit_from_pcb` |
+| `pcb status [PROJECT]` | List board templates and check the native router | `t3build_pcb_status` |
+| `pcb generate PROJECT` | `--template pwm_motor_controller\|sensor_breakout\|smart_pocket_gadget\|imu_servo_controller` or `--spec-file JSON`, `--no-enclosure` `--no-simulate` `--force` | `t3build_pcb_generate` |
+| `circuit status [PROJECT]` | Check ngspice and the latest simulation | `t3build_circuit_status` |
+| `circuit simulate PROJECT` | `--preset n20_6v\|dc130_5v\|ga370_12v` `--supply-v` `--pwm-duty` `--pwm-freq` `--load-torque` `--current-limit` `--duration-ms` `--no-diode` | `t3build_circuit_simulate` |
+| `circuit from-pcb PROJECT` | `--supply-v` `--load-duty` | `t3build_circuit_from_pcb` |
 | `circuit netlist PROJECT` | `--file FILE` (required), repeatable `--probe NAME` | CLI only |
 
 Use underscores in MCP option names, for example `spec_file` and `supply_v`. The CLI also accepts `--board-file` for the JSON spec. Generation writes `pcb_mfg/`. Use `--force` only to replace an existing enclosure design. Run `circuit from-pcb` after generating or importing a board in the same project.
@@ -94,9 +94,9 @@ Set `"dnp": true` to keep a hand-fitted part on the board while omitting it from
 
 | Command | Options | MCP tool |
 | --- | --- | --- |
-| `firmware status [PROJECT]` | Check compilers, saved code and flash status | `open3dbuilds_firmware_status` |
-| `firmware flash PROJECT` | `--file FILE` `--lang auto\|c\|rust` | `open3dbuilds_firmware_flash` |
-| `firmware step PROJECT` | `--btn ID` (repeatable) `--touch X Y` `--encoder` `--ticks` `--dt-ms` `--v3v3` `--total-ma` `--reset` `--brownout` `--png FILE` (CLI only) | `open3dbuilds_firmware_step` |
+| `firmware status [PROJECT]` | Check compilers, saved code and flash status | `t3build_firmware_status` |
+| `firmware flash PROJECT` | `--file FILE` `--lang auto\|c\|rust` | `t3build_firmware_flash` |
+| `firmware step PROJECT` | `--btn ID` (repeatable) `--touch X Y` `--encoder` `--ticks` `--dt-ms` `--v3v3` `--total-ma` `--reset` `--brownout` `--png FILE` (CLI only) | `t3build_firmware_step` |
 
 `flash` runs native code on your computer. Only use trusted sources. With no file it compiles the saved code or the bundled starter. Each CLI or MCP step starts a fresh process. Use multiple ticks in one call or keep Studio open for a continuous session. MCP accepts a button ID (`btn_a`, `btn_b`, `btn_action`) or a list in `btn`, a pixel pair in `touch`, and fractional milliseconds in `dt_ms`.
 
@@ -106,11 +106,11 @@ Needs only the `sculta` program (`~/.local/bin/sculta` or `PATH`), not the CAD e
 
 | Command | Options | MCP tool |
 | --- | --- | --- |
-| `sculta status` | | `open3dbuilds_sculta_status`, no arguments |
-| `sculta eval PROJECT` | `--script FILE` or `--code TEXT` `--title` `--scale` `--force` | `open3dbuilds_sculta_eval` |
-| `sculta render PROJECT` | `--out FILE` `--size 64…4096` `--view quad\|front\|back\|right\|left\|top\|iso` | `open3dbuilds_sculta_render` |
-| `sculta draw PROJECT` | `--out FILE` `--part ID` | `open3dbuilds_sculta_draw` |
-| `sculta convert PROJECT` | `--to FORMAT[,FORMAT]` (required) `--part ID` `--out DIR` | `open3dbuilds_sculta_convert`, `to` required |
+| `sculta status` | | `t3build_sculta_status`, no arguments |
+| `sculta eval PROJECT` | `--script FILE` or `--code TEXT` `--title` `--scale` `--force` | `t3build_sculta_eval` |
+| `sculta render PROJECT` | `--out FILE` `--size 64…4096` `--view quad\|front\|back\|right\|left\|top\|iso` | `t3build_sculta_render` |
+| `sculta draw PROJECT` | `--out FILE` `--part ID` | `t3build_sculta_draw` |
+| `sculta convert PROJECT` | `--to FORMAT[,FORMAT]` (required) `--part ID` `--out DIR` | `t3build_sculta_convert`, `to` required |
 
 - `render`, `draw` and `convert` read the latest built version and answer with its `version` and the written paths.
 - Formats: `glb gltf obj stl 3mf ply off usda usdz dae amf x3d wrl vox dxf step stp svg png blend fbx`. Workshop formats are in mm, scene formats in meters; each entry of `files` names its `unit`. If one format fails, `ok` is false, the others are still written and `failed` holds the reason.

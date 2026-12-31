@@ -321,12 +321,12 @@ class CircuitTest(unittest.TestCase):
                     [sys.executable, str(SCRIPTS / "cli.py"), "circuit", "from-pcb", str(self.project)], text=True))
                 code, http = Tools(self.project, Live(self.project)).run("/circuit/from-pcb", {})
                 self.assertEqual(code, 200)
-                answer = mcp_server._dispatch("open3dbuilds_circuit_from_pcb", {"project": str(self.project)})
+                answer = mcp_server._dispatch("t3build_circuit_from_pcb", {"project": str(self.project)})
                 mcp = json.loads(answer["content"][0]["text"])
                 for name, res in (("cli", cli), ("http", http), ("mcp", mcp)):
                     with self.subTest(name):
                         self.assertEqual((res["params"], res["verdict"], res["order"]), expected)
-        schema = next(t for t in mcp_server.TOOLS if t["name"] == "open3dbuilds_circuit_from_pcb")["inputSchema"]
+        schema = next(t for t in mcp_server.TOOLS if t["name"] == "t3build_circuit_from_pcb")["inputSchema"]
         self.assertNotIn("default", schema["properties"]["supply_v"])
 
     def test_board_and_circuit_routes_carry_the_order(self):

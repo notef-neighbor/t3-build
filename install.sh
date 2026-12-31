@@ -106,7 +106,7 @@ fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
   ok "Dry-run mode — no files will be modified."
-  printf "  Skill target: %s/open3dbuilds\n" "$SKILL_HOME"
+  printf "  Skill target: %s/t3-build\n" "$SKILL_HOME"
   printf "  CLI shims:    %s/{t3build,open3dbuilds}\n" "$BIN_DIR"
   printf "  Skip native:  %s\n" "$SKIP_NATIVE"
   exit 0
@@ -136,8 +136,8 @@ fi
 
 # 2. Install T3 Build skill + symlinks across all T3 Code agent providers
 step "Installing T3 Build skill & CLI shims"
-TARGET_SKILL="$SKILL_HOME/open3dbuilds"
-STAGE="$(mktemp -d "$SKILL_HOME/.open3dbuilds.XXXXXX")"
+TARGET_SKILL="$SKILL_HOME/t3-build"
+STAGE="$(mktemp -d "$SKILL_HOME/.t3-build.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 cp -R "$SRC_DIR/skill" "$STAGE/skill"
 if [[ -L "$TARGET_SKILL" ]]; then
@@ -159,18 +159,29 @@ mv "$STAGE/skill" "$TARGET_SKILL"
 rmdir "$STAGE"
 trap - EXIT
 
+# Migrate any previous T3 Build install from ~/.agents/skills/open3dbuilds cleanly
+LEGACY_SKILL="$SKILL_HOME/open3dbuilds"
+if [[ -L "$LEGACY_SKILL" ]]; then
+  unlink "$LEGACY_SKILL"
+elif [[ -d "$LEGACY_SKILL" && -f "$LEGACY_SKILL/scripts/open3dbuilds/t3_preview.py" ]]; then
+  rm -rf "$LEGACY_SKILL"
+fi
+
 for provider_dir in \
   "${HOME}/.claude/skills" \
   "${HOME}/.codex/skills" \
   "${HOME}/.gemini/config/skills"; do
-  safe_link "$TARGET_SKILL" "$provider_dir/open3dbuilds"
+  safe_link "$TARGET_SKILL" "$provider_dir/t3-build"
+  if [[ -L "$provider_dir/open3dbuilds" ]]; then
+    unlink "$provider_dir/open3dbuilds"
+  fi
 done
-ok "Linked skill to ~/.agents, ~/.claude, ~/.codex, and ~/.gemini"
+ok "Linked skill to ~/.agents, ~/.claude, ~/.codex, and ~/.gemini (t3-build)"
 
 for shim in t3build open3dbuilds; do
   cat > "$BIN_DIR/$shim" <<'EOF'
 #!/usr/bin/env bash
-exec python3 "$HOME/.agents/skills/open3dbuilds/scripts/cli.py" "$@"
+exec python3 "$HOME/.agents/skills/t3-build/scripts/cli.py" "$@"
 EOF
   chmod +x "$BIN_DIR/$shim"
 done
@@ -336,7 +347,7 @@ cat <<'EOF'
 T3 Build CLI is installed. See diagnostics above for engine availability.
 
 Optional — Register the MCP server in T3 Code (paste into any T3 Code chat):
-  "Add MCP server `open3dbuilds` running `python3 ~/.agents/skills/open3dbuilds/scripts/mcp_server.py`
+  "Add MCP server `t3-build` running `python3 ~/.agents/skills/t3-build/scripts/mcp_server.py`
    and `sculta` running `~/.local/bin/sculta-mcp`."
 
 Quick start:

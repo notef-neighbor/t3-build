@@ -342,16 +342,26 @@ def open_studio(args, live):
             opened = webbrowser.open(info["url"])
         except webbrowser.Error:
             opened = False
+    inline_html = info.get("inlineHtml")
+    if not inline_html:
+        candidate = live.project / "t3_preview.html"
+        if candidate.is_file():
+            inline_html = str(candidate)
+    show = [{"tool": "preview_open", "url": info["url"], "keepOpen": True}]
+    if inline_html:
+        show.append({"tool": "html_render", "file": inline_html})
     return {
         "ok": True,
         "url": info["url"],
         "port": info["port"],
         "pid": info["pid"],
         "project": str(live.project),
+        "inlineHtml": inline_html,
+        "show": show,
         "browser": "opened" if opened else "open in T3 Preview with preview_open(url)",
         "nextAction": (
-            "Show the 3D Studio GUI now: call T3 Code preview_open with this url (leave the tab open for the user), "
-            "and also run `t3build preview-html` + html_preview + html_render to show the interactive 3D card in chat."
+            "Execute every item in `show` now: open `url` in T3 Code sidebar via preview_open (leave tab open), "
+            "AND render `inlineHtml` inline in chat via html_preview + html_render (visible on mobile & desktop)."
         ),
     }
 

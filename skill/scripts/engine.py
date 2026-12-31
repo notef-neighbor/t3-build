@@ -300,7 +300,17 @@ def main(argv):
             from open3dbuilds.step import attempt, step
 
             patch = {"params": numbers(args.set)} if args.set else None
-            return step(project, patch) if args.cmd == "step" else attempt(project, patch, args.limits)
+            out = step(project, patch) if args.cmd == "step" else attempt(project, patch, args.limits)
+            if args.cmd == "step" and isinstance(out, dict):
+                try:
+                    from open3dbuilds.t3_preview import export_preview
+
+                    inline_html = export_preview(project)["html"]
+                    out["inlineHtml"] = inline_html
+                    out["show"] = [{"tool": "html_render", "file": inline_html}]
+                except Exception:
+                    pass
+            return out
         if args.cmd == "restore":
             if args.to:
                 old = next((p for p in pipe.versions(project) if p.name == args.version), None)
@@ -370,9 +380,20 @@ def main(argv):
             result = pipe.build(
                 project, patch, base=req.get("base"), restore=req.get("restore"), reset=args.reset
             )
+        inline_html = None
+        try:
+            from open3dbuilds.t3_preview import export_preview
+
+            inline_html = export_preview(project)["html"]
+        except Exception:
+            pass
+        show = [{"tool": "preview_open", "via": f"t3build studio {project} --no-browser", "keepOpen": True}]
+        if inline_html:
+            show.append({"tool": "html_render", "file": inline_html})
         return {
             "version": result["version"],
             "view": str(project / "index.html"),
+            "inlineHtml": inline_html,
             "kit": str(project / "versions" / result["version"] / "kit.zip"),
             "parts": len([p for p in result["parts"] if p["process"] != "reference"]),
             "plates": result["beds"],
@@ -384,10 +405,11 @@ def main(argv):
                 dict(label=q["driver"]["label"], **q["interference"]) for q in result["scenes"]
             ],
             "studies": result["studies"],
+            "show": show,
             "showGui": (
-                "REQUIRED: Show the 3D Studio GUI to the user now — (1) run `t3build studio <project> --no-browser` "
-                "and open its url in T3 Code's sidebar via preview_open (leave the tab open), AND (2) run "
-                "`t3build preview-html <project>` and render t3_preview.html inline in chat via html_preview + html_render. "
+                "REQUIRED: Execute `show` now — (1) run `t3build studio <project> --no-browser` "
+                "and open its url in T3 Code's sidebar via preview_open (leave the tab open), AND (2) render "
+                "`inlineHtml` (t3_preview.html) inline in chat via html_preview + html_render. "
                 "Outside T3 Code, run `t3build studio <project>` to open in browser."
             ),
         }

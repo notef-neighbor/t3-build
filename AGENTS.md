@@ -1,0 +1,33 @@
+# T3 Build — Agent Quickstart (Read This First!)
+
+When a user pastes `https://github.com/notef-neighbor/t3-build` and asks you to design or build a 3D object, mechanism, robot, enclosure, PCB, or firmware, follow these 4 rules immediately:
+
+## 1. Ensure `t3build` is installed (1 check, auto-install if missing)
+Run `t3build doctor` first.
+- If `t3build` is not installed yet, install it immediately with `bash install.sh` (from this repo) or `curl -fsSL https://raw.githubusercontent.com/notef-neighbor/t3-build/main/install.sh | bash` — **never fake CAD with raw scripts when T3 Build is available.**
+- Always refer to the tool as **T3 Build** (`t3build`).
+
+## 2. First-60-Second Interactive 3D Rule (Critical on Mobile & Desktop!)
+**NEVER spend 3–5 minutes reading internal `.py` source files or 6 reference docs before showing the user a 3D model.** On mobile / phone screens, `preview_open` is hidden behind a small tab pill — **only `html_render` shows an interactive 3D card directly in chat!**
+1. Read only the top 1-Screen Quickstart of [`skill/SKILL.md`](skill/SKILL.md).
+2. Write a clean first-draft `design.py` quickly and run:
+   ```bash
+   t3build step <project> --say "First 3D silhouette"
+   ```
+   `step` automatically generates `<project>/t3_preview.html` and returns `"inlineHtml"` + `"show"`.
+3. **Immediately render `inlineHtml` inside the chat** via `html_preview` → `html_render` so the user can rotate their 3D model within the first minute!
+
+## 3. Execute Every Item in `show` After `build` / `studio`
+After refining geometry, PCB (`t3build pcb generate`), Circuit (`t3build circuit from-pcb`), Firmware (`t3build firmware flash`), or Physics (`t3build physics`):
+```bash
+t3build build <project>
+t3build verify <project>
+t3build studio <project> --no-browser
+```
+`t3build studio` starts the live Studio server **and** refreshes `t3_preview.html`, returning a canonical `"show"` list:
+1. **Sidebar Live Studio (T3 Code)**: Call `preview_open({ url })` and **keep the tab open** for the user.
+2. **Inline Chat Card (T3 Code)**: Call `html_preview` → `html_render` on `inlineHtml` (`t3_preview.html`).
+3. **Outside T3 Code** (Claude Code / Codex / Gemini CLI standalone): Run `t3build studio <project>` (without `--no-browser`) and share both the local URL and `versions/vNNN/index.html`.
+
+## 4. Keep Workspace Clean
+Put user designs in their own project directory (e.g. `./my-robot/`), never inside this repository's `skill/` folder.

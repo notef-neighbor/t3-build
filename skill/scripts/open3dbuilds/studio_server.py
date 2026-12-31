@@ -564,6 +564,15 @@ def serve_studio(project: Path, port: int = 0):
 
     pages = Pages(project)
     pages.page()
+    inline_html = None
+    try:
+        from .t3_preview import export_preview
+
+        inline_html = export_preview(project)["html"]
+    except Exception:
+        existing = project / "t3_preview.html"
+        if existing.is_file():
+            inline_html = str(existing)
     physics = Physics(project)
     status = Status(live)
     tools = Tools(project, live, built=physics.refresh)
@@ -573,7 +582,7 @@ def serve_studio(project: Path, port: int = 0):
     url = f"http://127.0.0.1:{actual_port}/"
     write_private(
         info_path,
-        {"pid": os.getpid(), "port": actual_port, "url": url, "title": pages.title},
+        {"pid": os.getpid(), "port": actual_port, "url": url, "title": pages.title, "inlineHtml": inline_html},
     )
 
     def watch():

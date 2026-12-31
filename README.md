@@ -77,8 +77,8 @@ No 3D printer yet? Export `.3mf`, `.stl`, or `.step` in 1 click and upload direc
 | --- | --- |
 | **Multi-Model & Multi-CLI Freedom** | Works natively in **T3 Code** across **Claude**, **GPT / Codex**, and **Gemini** — and runs standalone in **Codex**, **Claude Code**, and **Gemini CLI** |
 | **Parametric B-Rep CAD (`Editor`)** | Exact CadQuery + OpenCASCADE solids, crisp CAD crease edges, exploded views, 2-point measure, **Pin-to-Edit** (`Change`), live **`Following Agent`** banner |
-| **Real 500 Hz Physics (`Try it`)** | Real **MuJoCo 4.2** coupled gears, slides, cams, cranks & 6-DOF drop/tilt/grab on a sunlit oak desk with an interactive 3D studio hand + Ø22.6 mm scale coin |
-| **Real 3D Tetrahedral FEA** | Quadratic tetrahedral stress analysis via **gmsh + scikit-fem** — outward-oriented von Mises heatmap, conservative peak Safety Factor + MPa color scale, `Find weak point`, `×6` exaggerated deflection |
+| **Real 500 Hz Physics & Universal Robotics (`Try it`)** | Real **MuJoCo 4.2** coupled gears, slides, cams, cranks, 4-bar closed linkages, 6-DOF drop/tilt/grab, and **multi-DOF articulated robots & humanoids** (`d.base` / `d.joint` / `d.fix` / `d.couple` / `d.pose` / `d.sensor` → canonical **`robot.xml` (MJCF) + `robot.urdf` + `contract.json`** via `t3build robot export`, Studio hierarchical Joint Tree with symmetric `*_l`/`*_r` grouping, `Hold pose / Limp / Manual`, operational-space `(J M⁻¹ Jᵀ)⁻¹` grab, concave SDF collision, and an upgraded **4-grip realistic 3D studio hand** powered by a **Pure-Rust WASM+Native 3D kernel** `t3_kernel.wasm`) |
+| **Direct-Manipulation 0.13 ms 3D FEA** | Exact 3-axis quadratic tetrahedral stress analysis via **gmsh + scikit-fem + `t3_kernel.wasm`** — drag the 3D force arrow for magnitude & 3D direction in **0.13 ms** (works offline!), auto-discover the **weakest load direction**, move the load site live (`30–120 ms`), interactive cross-section cutaway, dashed fixed-face outlines, and honest yield-onset load estimates |
 | **Code → PCB → JLCPCB (`PCB`)** | **1-prompt autorouted PCB** (`t3-pcb`, native Rust, zero Node.js) with power-rail short & LCSC consistency guards, exporting **JLCPCB Order Pack ZIP** (`gerbers.zip`, LCSC `bom_jlcpcb.csv`, Pick & Place `cpl_jlcpcb.csv`), **real KiCad `.kicad_pcb`/`.kicad_sch`**, live copper/schematic SVGs, plus live **EasyEDA Pro** bridge & `.epro` / `.kicad_pcb` / STEP import → auto-fitted enclosure |
 | **Electronic Circuit Co-Sim (`Circuit`)** | Real **ngspice 47** SPICE transient simulation (MOSFET PWM motor drivers, flyback kickback & overcurrent checks, power-conserving PCB power trees with replayable `.cir`) **directly driving the 3D MuJoCo 4.2 mechanism** |
 | **Live C & Rust Firmware HIL (`Firmware`)** | Real **`clang` (C / Arduino)** and zero-dependency **`rustc` (Rust `.rs`)** firmware compiled natively and projected live onto the **3D WebGL 2 touchscreen** with depressing physical 3D buttons, emissive RGB LED, and closed-loop **`ngspice 47` 3.3V brownout reboot** |
@@ -137,10 +137,11 @@ t3build init ./my-gearbox --example gears
 t3build build ./my-gearbox
 t3build verify ./my-gearbox
 
-# Simulate the mechanism and optionally open the live physics server
+# Simulate the mechanism, export a robot bundle, or open live Studio
 t3build physics ./my-gearbox --mode mechanism --rpm 60
-# t3build live-physics ./my-gearbox --no-browser
-# t3build live-physics ./my-gearbox --stop
+t3build robot export ./my-robot --target warp
+# Draft a privacy-redacted GitHub bug/feature report (never submits without --submit):
+t3build report --kind bug --title "Short title" --summary "What happened" --project ./my-gearbox
 
 # Simulate a motor driver with ngspice
 t3build circuit simulate ./my-gearbox --preset n20_6v --supply-v 6.0 --pwm-duty 75

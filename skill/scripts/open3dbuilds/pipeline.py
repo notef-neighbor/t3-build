@@ -82,27 +82,41 @@ def source_files(project):
                 yield item
 
 
-def fingerprint(project):
+_NON_CAD_INPUTS = frozenset({"circuit.cir", "firmware.c", "firmware.rs"})
+
+
+def _revision_files(project):
+    """Files that affect CAD geometry/parameters before the first build (excludes SPICE/firmware drafts)."""
+    drafts = {project / "inputs" / name for name in _NON_CAD_INPUTS}
+    files = [path for path in source_files(project) if path not in drafts]
+    settings = project / "settings.json"
+    if settings.is_file():
+        files.append(settings)
+    return files
+
+
+def fingerprint(project, files=None):
     h = hashlib.sha256()
-    for path in source_files(project):
+    for path in (source_files(project) if files is None else files):
         h.update(path.relative_to(project).as_posix().encode() + b"\0")
         h.update(hashlib.sha256(path.read_bytes()).digest())
     return h.hexdigest()
 
 
-_live_revisions = {}  # project -> (stamps of its sources, revision)
+_live_revisions = {}  # project -> (stamps of its CAD sources, revision)
 
 
 def revision(project: Path) -> str:
-    """What the page and the physics engine show: the newest version, or before the first build the state of the sources."""
+    """What the page and the physics engine show: the newest version, or before the first build the state of the CAD sources."""
     built = versions(project)
     if built:
         return built[-1].name
     try:
-        stamps = [(str(f), s.st_mtime_ns, s.st_size) for f in source_files(project) for s in [f.stat()]]
+        files = _revision_files(project)
+        stamps = [(str(f), s.st_mtime_ns, s.st_size) for f in files for s in [f.stat()]]
         known_stamps, found = _live_revisions.get(project, (None, None))
         if stamps != known_stamps:
-            found = f"{UNBUILT}-{fingerprint(project)[:12]}"
+            found = f"{UNBUILT}-{fingerprint(project, files)[:12]}"
             _live_revisions[project] = stamps, found
         return found
     except (OSError, ValueError):

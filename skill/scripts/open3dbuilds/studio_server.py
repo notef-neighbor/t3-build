@@ -513,8 +513,12 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
             mime = INLINE_TYPES.get(target.suffix.lower())
             if not mime:
                 filename = None
-                if name.lstrip("/").startswith("pcb_mfg/"):
-                    # The file system may ignore case, so other spellings reach the same file.
+                try:
+                    rel = target.resolve().relative_to(pages.project.resolve())
+                except ValueError:
+                    rel = None
+                if rel is not None and rel.parts and rel.parts[0] == "pcb_mfg":
+                    # Check the resolved target path so percent-encoded URLs (%2F, %70, ...) can never bypass order gating.
                     key = {file: key for key, file in ORDER_FILES.items()}.get(target.name.lower())
                     filename = key and pcb_gen.order_state(pages.project)["download"][key]
                 return self.attach(target, filename)

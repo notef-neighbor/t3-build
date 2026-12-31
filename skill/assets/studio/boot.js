@@ -39,7 +39,13 @@ function offerReload(revision) {
   const reload = document.getElementById('btn-reload'), newer = isOtherRevision(revision);
   reload.hidden = !newer;
   document.getElementById('stage').classList.toggle('has-reload', newer);
-  if (newer) reload.textContent = /^v\d+$/.test(revision) ? `${revision} ready · Reload` : T('デザインが変わりました · 再読み込み', 'Design changed · Reload');
+  if (newer) {
+    reload.textContent = /^v\d+$/.test(revision) ? `${revision} ready · Reload` : T('デザインが変わりました · 再読み込み', 'Design changed · Reload');
+  } else if (revision && isOtherRevision(mj.info?.revision)) {
+    mj.info = null;
+    renderEngineToggle();
+    if (activeTab === 'try' && mj.want && !mj.on && !mj.connecting) startPhysics();
+  }
 }
 async function pollStatus() {
   clearTimeout(follow.timer);

@@ -527,6 +527,16 @@ class RevisionTest(unittest.TestCase):
             (project / "inputs").mkdir()
             (project / "inputs" / "size.txt").write_text("4")
             self.assertEqual(len({first, second, pipeline.revision(project)}), 3)
+            # Non-CAD drafts (SPICE netlist / firmware source) must NOT invalidate the CAD revision (R18 #43 P2-1).
+            with_input = pipeline.revision(project)
+            for draft in ("circuit.cir", "firmware.c", "firmware.rs"):
+                (project / "inputs" / draft).write_text("// draft\n")
+            self.assertEqual(pipeline.revision(project), with_input)
+            # Parameter changes in settings.json MUST advance the CAD revision (R18 #43 P1-1).
+            (project / "settings.json").write_text('{"params":{"tilt":52}}')
+            with_settings = pipeline.revision(project)
+            self.assertNotEqual(with_settings, with_input)
+            (project / "settings.json").unlink()
             (project / "inputs" / "size.txt").unlink()
             (project / "design.py").write_text("ANGLE = 28")
             self.assertEqual(pipeline.revision(project), first)
@@ -1531,6 +1541,56 @@ class OrderPolicyTest(unittest.TestCase):
                 self.assertNotRegex(code, r"""verdict\s*[!=]==?\s*['"`]fail""")
                 self.assertNotRegex(code, r"circuitFailed|circuitShorted|orderWarning|ORDER_FILE|_WARNING\b|packReady")
         self.assertFalse(hasattr(t3_preview, "_order_download"))
+
+    def test_percent_encoded_pcb_artifact_cannot_bypass_order_gate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder).resolve()
+            publish(project, "v001")
+            mfg = project / "pcb_mfg"
+            mfg.mkdir()
+            (mfg / "jlcpcb_order_pack.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            blocked = {
+                "state": "circuit_failed",
+                "blocked": True,
+                "shorted": True,
+                "reasons": ["Power rail short"],
+                "download": {
+                    "jlcpcbOrderPack": "INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip",
+                    "gerbersZip": "INSPECT_ONLY_DO_NOT_ORDER_gerbers.zip",
+                    "bomCsv": "INSPECT_ONLY_DO_NOT_ORDER_bom_jlcpcb.csv",
+                    "cplCsv": "INSPECT_ONLY_DO_NOT_ORDER_cpl_jlcpcb.csv",
+                },
+            }
+            with mock.patch.object(studio_server.pcb_gen, "order_state", return_value=blocked):
+                live = Live(project)
+                pages = studio_server.Pages(project)
+                physics = studio_server.Physics(project)
+                status = studio_server.Status(live)
+                tools = studio_server.Tools(project, live, built=physics.refresh)
+                srv = studio_server.ThreadingHTTPServer(
+                    ("127.0.0.1", 0), studio_server.make_handler(live, pages, physics, status, tools)
+                )
+                port = srv.server_address[1]
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    for req_path in (
+                        "/artifact/pcb_mfg/jlcpcb_order_pack.zip",
+                        "/artifact/pcb_mfg%2Fjlcpcb_order_pack.zip",
+                        "/artifact/%70cb_mfg/jlcpcb_order_pack.zip",
+                    ):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        conn.request("GET", req_path)
+                        resp = conn.getresponse()
+                        resp.read()
+                        cd = resp.getheader("Content-Disposition") or ""
+                        conn.close()
+                        self.assertEqual(resp.status, 200, req_path)
+                        self.assertIn("INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip", cd, (req_path, cd))
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    physics.close()
 
 
 class CarrierTest(BrowserCase):

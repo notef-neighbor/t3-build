@@ -154,7 +154,7 @@ The routes behind the tabs `PCB` and `Sculta`. Bodies are JSON objects; `*` is r
 | `POST /sculta/render` | `size` 64…4096, `view` | `url` of `/artifact/sculta_quad.png`, `version` |
 | `POST /sculta/draw` | `part` | `url` of `/artifact/blueprint.svg`, `version` |
 | `POST /sculta/convert` | `formats*` `["usdz","obj"]`, `part` | `files` with `url`, `links`, `failed` |
-| `GET /artifact/PATH` | | Only `sculta_quad.png`, `blueprint.svg`, `sculta_preview.png`, `exports/*`, `easyeda/*`; else 404 |
+| `GET /artifact/PATH` | | Only `sculta_quad.png`, `blueprint.svg`, `sculta_preview.png`, `exports/*`, `easyeda/*`, `pcb_mfg/*`; else 404 |
 
 - `enclosure`, `build`, `rebuild`, `force`, `push` and `replace` are false unless noted. `push` changes the board that is open in EasyEDA Pro, so send it only when the person asked for that.
 - `built` is the new version, such as `v002`.

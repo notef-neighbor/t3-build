@@ -152,7 +152,8 @@ function drawFrame(now) {
   }
 
   // Advance mechanism or 6-DOF live physics
-  if (activeTab === 'try' && mj.on) updateLiveHud();
+  if (activeTab === 'try' && extReplay.on) { stepReplay(dt); updateReplayRow(); }
+  else if (activeTab === 'try' && mj.on) updateLiveHud();
   else if (activeTab === 'try' && hasMech) {
     const drv = DATA.driver, span = driveSpan;
     if (!mech.grab) {
@@ -373,6 +374,7 @@ function drawFrame(now) {
     gl.depthMask(true);
     gl.disable(gl.CULL_FACE);
     gl.uniform1f(U.clip, 1e9);
+    if (activeTab === 'try' && extReplay.on) drawMarkers(vp, extMarkers());
     // Render live 3D touchscreen framebuffer directly onto the gadget's display face!
     if (screenPart && screenQuad && screenTexReady && activeTab !== 'build' && shadeMode !== 'wire') {
       const sModel = partMatrix(screenPart);

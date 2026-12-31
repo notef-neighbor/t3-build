@@ -10,8 +10,9 @@ import tempfile
 import threading
 import xml.etree.ElementTree as ET
 from bisect import bisect_right
+from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -106,6 +107,7 @@ class MechanismModel:
     base: bool = False  # the assembly hangs on the body "base" instead of the world
     travel: tuple | None = None  # qpos address, dof and speed in m/s of the kinematic base
     probes: dict | None = None  # geom ids, qpos addresses and dofs, one row per probe
+    shapes: dict = field(default_factory=dict)  # part id -> "sdf" or "hull"
 
 
 def _links(scene):
@@ -226,6 +228,15 @@ MAX_SWEEP_PHASES = 48
 PROBE_DENSITY = 1.1  # g/cm³, a typical plastic
 MIN_PROBE_G = .005  # keeps the default probe of a millimetre well above the smallest mass MuJoCo takes
 MIN_PROBE_INERTIA = 1e-14  # kg·m². MuJoCo refuses anything below 1e-15
+MAX_SCATTER = 64
+SCATTER_TRIES = 31  # the first draw and 30 more
+# A ball at rest on an SDF surface buzzes at up to 10 mm/s without going anywhere. Over 50 ms that
+# averages out, while a probe that is still under way keeps its speed.
+SPEED_WINDOW_S = .05
+
+COLLISION_MODES = ("auto", "sdf", "hull")
+CONVEX_FILL = .96  # share of its convex hull that a part fills. Below it, the hull hides a real cavity
+SDF_OPTIONS = dict(sdf_iterations="12", sdf_initpoints="40")
 
 
 @dataclass
@@ -244,6 +255,8 @@ class _ContactTrial:
     speed: float
     direction: np.ndarray
     settle: float
+    zone_part: str | None = None  # the zone moves with this part instead of standing in the world
+    scatter: dict | None = None  # count, region (lower and upper corner) and seed
 
     @property
     def height(self):
@@ -254,6 +267,11 @@ class _ContactTrial:
     def smallest(self):
         return 2 * min(self.half) if self.shape == "box" else 2 * self.half[0]
 
+    @property
+    def radius(self):
+        """Of the sphere around the probe."""
+        return float(np.linalg.norm(self.half)) if self.shape == "box" else sum(self.half)
+
 
 def _numbers(value, count, field):
     values = np.asarray(value, float)
@@ -262,7 +280,25 @@ def _numbers(value, count, field):
     return values
 
 
-def _contact_trial(shape, size, positions, mass_g, friction, zone, phases, speed, direction, settle):
+def _integer(value, low, high, name):
+    if isinstance(value, bool) or not math.isfinite(value) or value != int(value) or not low <= value <= high:
+        raise ValueError(f"{name} must be an integer from {low} to {high}")
+    return int(value)
+
+
+def _scatter_spec(count, region, seed, positions):
+    if count is not None:
+        count = _integer(count, 1, MAX_SCATTER, "probe_count")
+    if region is None:
+        if count is not None and count > 1 and positions is None:
+            raise ValueError("probe_count > 1 requires probe_region_mm or explicit probe_positions_mm")
+        return None
+    region = np.sort(_numbers(region, 6, "probe_region_mm").reshape(2, 3), axis=0)
+    return dict(count=count or 8, region=region, seed=_integer(seed, 0, 2**63 - 1, "probe_seed"))
+
+
+def _contact_trial(shape, size, positions, mass_g, friction, zone, phases, speed, direction, settle,
+                   zone_part=None, count=None, region=None, seed=0):
     size = np.atleast_1d(np.asarray(size, float))
     if not np.isfinite(size).all() or (size <= 0).any():
         raise ValueError("probe_size_mm must be finite and positive")
@@ -302,38 +338,93 @@ def _contact_trial(shape, size, positions, mass_g, friction, zone, phases, speed
     length = float(np.linalg.norm(direction))
     if not length:
         raise ValueError("travel_dir must not be zero")
-    if isinstance(phases, bool) or phases != int(phases) or not 1 <= phases <= MAX_SWEEP_PHASES:
-        raise ValueError(f"sweep_phases must be an integer from 1 to {MAX_SWEEP_PHASES}")
+    phases = _integer(phases, 1, MAX_SWEEP_PHASES, "sweep_phases")
     if positions is not None:
         positions = [_numbers(p, 3, "Each probe position") for p in positions]
         if not positions:
             raise ValueError("probe_positions_mm must hold at least one position")
     if zone is not None:
         zone = np.sort(_numbers(zone, 6, "target_zone_mm").reshape(2, 3), axis=0)
+    elif zone_part is not None:
+        raise ValueError("target_zone_part requires target_zone_mm")
+    scatter = _scatter_spec(count, region, seed, positions)
+    if scatter:
+        # Parked in a row far above, until the finished model tells which places are free.
+        positions = [*(positions or []),
+                     *(np.array([4 * sum(half) * i, 0, 1e4]) for i in range(scatter["count"]))]
     return _ContactTrial(shape, size, half, float(mass_g),
                          [max(v * mass_g * 1e-9, MIN_PROBE_INERTIA) for v in inertia], float(friction),
-                         positions, zone, int(phases), float(speed), direction / length, float(settle))
+                         positions, zone, phases, float(speed), direction / length, float(settle), zone_part, scatter)
 
 
-def _concave_parts(parts):
-    """Parts whose collision hull is clearly larger than their real shape."""
+def _is_concave(mesh):
+    """Whether the convex hull is clearly larger than the real shape."""
     from scipy.spatial import QhullError
 
-    found = []
+    try:
+        return abs(float(mesh.volume)) / max(abs(float(mesh.convex_hull.volume)), 1e-12) < CONVEX_FILL
+    except QhullError:
+        return False
+
+
+def _part_collision_type(mesh, collision_mode) -> str:
+    """The MuJoCo geom type: "sdf" follows the real surface, "mesh" its convex hull."""
+    if collision_mode == "hull" or not mesh.is_volume:
+        return "mesh"
+    return "sdf" if collision_mode == "sdf" or _is_concave(mesh) else "mesh"
+
+
+def _collision_types(parts, collision_mode, warnings, *, meet=False):
+    """Geom type per part id. `meet` tells that these parts can touch each other."""
+    types = {p["id"]: _part_collision_type(p["mesh"], collision_mode) for p in parts}
+    if meet and "sdf" in types.values():
+        # Against an SDF, MuJoCo tests only the vertices of a mesh: a plain box sinks through a flat floor.
+        types = {p["id"]: _part_collision_type(p["mesh"], "sdf") for p in parts}
+    if collision_mode != "hull":
+        warnings += [f"{p['id']} is not a watertight solid, so it collides as its convex hull, which fills holes and "
+                     "pockets. Repair its mesh for exact SDF collision." for p in parts if not p["mesh"].is_volume]
+    return types
+
+
+def _inside_mesh(mesh, points):
+    """Whether each point lies inside, by winding number. Works without a ray engine and for either orientation."""
+    turns = []
+    for point in points:
+        a, b, c = np.moveaxis(mesh.triangles - point, 1, 0)
+        la, lb, lc = (np.linalg.norm(v, axis=1) for v in (a, b, c))
+        volume = np.einsum("ij,ij->i", a, np.cross(b, c))
+        below = (la * lb * lc + np.einsum("ij,ij->i", a, b) * lc + np.einsum("ij,ij->i", b, c) * la +
+                 np.einsum("ij,ij->i", c, a) * lb)
+        turns.append(2 * np.arctan2(volume, below).sum() / (4 * math.pi))
+    return np.abs(turns) > .5
+
+
+def _blocked_zone_warnings(trial, parts, shapes):
+    """Say so when a convex hull closes the cavity in which the target zone lies."""
+    if trial.zone is None:
+        return []
+    low, high = trial.zone
+    shares = np.array([(.5, .5, .5), *np.ndindex(2, 2, 2)], float)
+    shares[1:] = .1 + .8 * shares[1:]  # corners, moved inward by a tenth
+    points = low + shares * (high - low)
+    blocked = {True: [], False: []}
     for p in parts:
-        try:
-            if p["mesh"].convex_hull.volume > 1.05 * abs(p["mesh"].volume):
-                found.append(p["id"])
-        except QhullError:
-            pass
-    return found
+        if shapes[p["id"]] == "hull" and _is_concave(p["mesh"]):
+            hollow = _inside_mesh(p["mesh"].convex_hull, points) & ~_inside_mesh(p["mesh"], points)
+            if hollow[0] or hollow.mean() >= .5:
+                blocked[bool(p["mesh"].is_volume)].append(p["id"])
+    start = "Target zone lies inside the convex hull cavity of {}; probes cannot enter under hull collision. "
+    return [start.format(", ".join(blocked[solid])) + advice for solid, advice in (
+        (True, "Re-run with --collision auto or --collision sdf."),
+        (False, "Repair the mesh so that it is watertight and re-run with --collision auto.")) if blocked[solid]]
 
 
 def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, assembled=False,
-                     trial: _ContactTrial | None = None, probe_count=0) -> dict:
+                     trial: _ContactTrial | None = None, probe_count=0, shapes: dict | None = None) -> dict:
     """What a run evaluates and what it leaves out. The only place that states this.
 
-    `source` is the input as kind, value, unit and summary.
+    `source` is the input as kind, value, unit and summary. `shapes` tells per part id whether it
+    collides as "sdf" or "hull". Parts that are not named collide as their hull.
     """
     import mujoco
 
@@ -382,7 +473,9 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
         exclude("CAD parts <-> floor", "The assembly is held at its height in the design.")
         skipped["partToPartContact"] = "Only probes collide. CAD parts pass through each other."
         skipped.update(dict.fromkeys(tilt, "The assembly is held upright and cannot tip."))
-        metrics = (joints if driver else []) + motion + ["max_contact_force_N", "maxContactForceN", "trajectoryMm"]
+        metrics = (joints if driver else []) + motion + [
+            "max_contact_force_N", "maxContactForceN", "maxPartContactForceN", "maxFloorContactForceN", "touchedByPart",
+            "touchedProbes", "finalSpeedMmS", "trajectoryMm"]
         capture = ["capturedProbes", "captureRate"]
         if trial and trial.zone is not None:
             metrics += capture
@@ -394,7 +487,14 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
                           "see finalRpm. Give a torque to model a motor.")
         limits.append("Probes are rigid stand-ins with a small rolling resistance. No soft or foam compression, no "
                       "adhesion and no elastic deformation of several bodies.")
-        if trial and trial.speed and trial.zone is not None:
+        limits.append("Contact forces are the largest at a single contact point. A flat face shares its load over "
+                      "several. max_contact_force_N and maxContactForceN include the floor and other probes, "
+                      "maxPartContactForceN only counts CAD parts.")
+        limits.append(f"Final speeds are the mean over the last {SPEED_WINDOW_S * 1000:g} ms.")
+        if trial and trial.zone_part:
+            metrics += ["zoneRelativeEndMm", "zoneRelativeSpeedMmS"]
+            limits.append(f"The target zone moves with {trial.zone_part}, and a probe settles relative to that part.")
+        elif trial and trial.speed and trial.zone is not None:
             limits.append("The target zone stays in place while the assembly travels.")
     else:
         moving, fixed = [p["id"] for p in dynamic], []
@@ -420,15 +520,27 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
         metrics += [key for key, name in live.items() if name in metrics]
         skipped.update({key: skipped[name] for key, name in live.items() if name in skipped})
     skipped["elasticDeformation"] = "The solver is rigid-body only. Use d.stress() for the load on a single part."
+    used = dict(sdf=[], hull=[])
     if contacts:
-        limits.append("MuJoCo collides the convex hull of each part. Holes, pockets and gaps are filled.")
-        concave = _concave_parts(dynamic)
-        if concave:
-            limits.append("The hull is clearly larger than the real shape of: " + ", ".join(concave) + ".")
+        shapes = shapes or {}
+        for p in dynamic:
+            used[shapes.get(p["id"], "hull")].append(p["id"])
+        concave = dict(sdf=[], hull=[])
+        for p in scene["parts"]:
+            if (p["process"] != "reference" or p["id"] in shapes) and _is_concave(p["mesh"]):
+                concave[shapes.get(p["id"], "hull")].append(p["id"])
+        if used["hull"]:
+            limits.append("Convex parts collide as their convex hull, which is their real shape.")
+        if concave["sdf"]:
+            limits.append("Exact rigid-body SDF collision keeps the holes, pockets and gaps open in: "
+                          + ", ".join(concave["sdf"]) + ".")
+        if concave["hull"]:
+            limits.append("Convex hull collision fills the holes, pockets and gaps of: "
+                          + ", ".join(concave["hull"]) + ".")
     return dict(
         mode=mode, solver=f"MuJoCo {mujoco.__version__}", bodyModel="rigid", input=source,
         parts=dict(moving=moving, fixed=fixed, reference=reference),
-        contacts=dict(evaluated=contacts, pairs=pairs, excluded=excluded),
+        contacts=dict(evaluated=contacts, pairs=pairs, excluded=excluded, collisionShapes=used),
         evaluatedMetrics=metrics, notEvaluated=skipped, limitations=limits,
     )
 
@@ -455,6 +567,8 @@ def _run_input(mode, drive, driver, *, height_mm, tilt_deg, force, target_part, 
         notes.append(f"{probe_count} {trial.shape} probe{'s' * (probe_count > 1)}")
         if trial.phases > 1:
             notes.append(f"{trial.phases} start phases")
+        if trial.zone_part:
+            notes.append(f"target zone moves with {trial.zone_part}")
         text = notes.pop(0)
     elif mode == "drop":
         kind, value, unit, text = "drop", height_mm, "mm", f"Dropped from {height_mm:g} mm"
@@ -467,7 +581,8 @@ def _run_input(mode, drive, driver, *, height_mm, tilt_deg, force, target_part, 
         notes.append(f"gravity tilted by {tilt_deg:g}°")
     if any(force) and mode != "push":
         notes.append(f"pushed with {', '.join(f'{v:g}' for v in force)} N")
-    return dict(kind=kind, value=value, unit=unit, summary=", ".join([text, *notes]))
+    follows = dict(targetZonePart=trial.zone_part) if trial and trial.zone_part else {}
+    return dict(kind=kind, value=value, unit=unit, summary=", ".join([text, *notes]), **follows)
 
 
 def _vec(v):
@@ -493,21 +608,42 @@ def _compile_model(xml, parts):
         raise
 
 
-def _compile_mechanism(xml, parts, warnings):
+def _compile_scene(xml, parts, warnings):
+    """Compile, and give up the exact inertia or SDF of a part that MuJoCo refuses, never silently.
+
+    Returns the model and the collision shape per part id.
+    """
+    geoms = {geom.get("mesh"): geom for geom in xml.iter("geom") if geom.get("mesh")}
     while True:
-        try:
-            return _compile_model(xml, parts)
-        except ValueError as exc:
-            # Only retry the named mesh. Never silently downgrade unrelated assets.
-            message = str(exc)
-            for mesh in xml.findall("./asset/mesh[@inertia]"):
-                name = mesh.get("name")
-                if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", message):
-                    del mesh.attrib["inertia"]
-                    warnings.append(f"{name}: exact inertia rejected, using default ({message.splitlines()[0]})")
-                    break
+        sdf = [geom for geom in geoms.values() if geom.get("type") == "sdf"]
+        for key, value in SDF_OPTIONS.items():
+            if sdf:
+                xml.find("option").set(key, value)
             else:
+                xml.find("option").attrib.pop(key, None)
+        try:
+            model = _compile_model(xml, parts)
+        except ValueError as exc:
+            message = str(exc)
+            reason = message.splitlines()[0]
+            named = [name for name, geom in geoms.items() if any(
+                re.search(rf"(?<!\w){re.escape(key)}(?!\w)", message) for key in (name, geom.get("name")))]
+            exact = [mesh for mesh in xml.findall("./asset/mesh[@inertia]") if mesh.get("name") in named]
+            refused = [geom for geom in sdf if geom.get("mesh") in named]
+            if exact and (not refused or re.search("inertia|volume|orient", message)):
+                del exact[0].attrib["inertia"]
+                warnings.append(f"{exact[0].get('name')}: exact inertia rejected, using default ({reason})")
+                continue
+            if named and not refused or not sdf:
                 raise
+            # An error without a name can come from any SDF. If it does not, the next round raises it.
+            for geom in refused[:1] or sdf:
+                geom.set("type", "mesh")
+                warnings.append(f"{geom.get('mesh').removeprefix('m_')}: SDF collision rejected, using its convex hull, "
+                                f"which fills holes and pockets ({reason})")
+            continue
+        return model, {name.removeprefix("m_"): "sdf" if geom.get("type") == "sdf" else "hull"
+                       for name, geom in geoms.items()}
 
 
 def _add_probes(world, trial, parts, links, z):
@@ -534,7 +670,7 @@ def _add_probes(world, trial, parts, links, z):
 
 
 def build_mechanism(scene: dict, tmp_dir: Path, *, friction=0.6, free_base=False,
-                    trial: _ContactTrial | None = None) -> MechanismModel:
+                    trial: _ContactTrial | None = None, collision="hull") -> MechanismModel:
     """The jointed model. A contact trial adds a floor and probes, and also takes a rigid assembly."""
     import mujoco
 
@@ -593,13 +729,16 @@ def build_mechanism(scene: dict, tmp_dir: Path, *, friction=0.6, free_base=False
         add(body, "inertial", pos="0 0 0", mass="0.001", diaginertia="1e-6 1e-6 1e-6")
         driver["element"] = add(body, "joint", name="j__driver", type="hinge", axis="0 0 1")
 
+    warnings = []
+    # With a fixed base nothing collides, so the shape does not matter.
+    types = _collision_types(parts, collision if floor_affinity else "hull", warnings)
     for i, p in enumerate(parts):
         path = Path(tmp_dir) / f"part_{i}.stl"
         p["mesh"].export(str(path))
         pid = p["id"]
         add(asset, "mesh", name="m_" + pid, file=str(path.resolve()), scale="0.001 0.001 0.001",
             inertia="exact")
-        add(bodies.get(pid, parent), "geom", name="g_" + pid, type="mesh", mesh="m_" + pid,
+        add(bodies.get(pid, parent), "geom", name="g_" + pid, type=types[pid], mesh="m_" + pid,
             pos="0 0 0" if pid in bodies else shift, density=str(p["density"] * 1000),
             contype=part_bits[0], conaffinity=part_bits[1], friction=friction_vec)
     if trial:
@@ -615,10 +754,9 @@ def build_mechanism(scene: dict, tmp_dir: Path, *, friction=0.6, free_base=False
             add(equality, "joint", name="eq_" + j["name"], joint1=j["name"], joint2=driver["name"],
                 polycoef=f'0 {j["ratio"]} 0 0 0', solref="0.004 1", solimp="0.99 0.9999 0.0001")
 
-    warnings = []
-    model = _compile_mechanism(xml, parts, warnings)
+    model, shapes = _compile_scene(xml, parts, warnings)
     data = mujoco.MjData(model)
-    m = MechanismModel(model, data, links, joints, driver, z, warnings, base)
+    m = MechanismModel(model, data, links, joints, driver, z, warnings, base, shapes=shapes)
     if trial:
         found = [model.joint(f"j_probe_{i}") for i in range(len(trial.positions))]
         m.probes = dict(geom=[model.geom(f"probe_{i}").id for i in range(len(found))],
@@ -812,9 +950,10 @@ class _FreeModel:
     bodies: dict
     riders: dict
     warnings: list[str]
+    shapes: dict  # part id -> "sdf" or "hull"
 
 
-def _build_free(scene, tmp_dir, *, friction, assembled, height_mm):
+def _build_free(scene, tmp_dir, *, friction, assembled, height_mm, collision="hull"):
     import mujoco
 
     parts = scene["parts"]
@@ -824,7 +963,13 @@ def _build_free(scene, tmp_dir, *, friction, assembled, height_mm):
     z = height_mm - min(float(p["mesh"].bounds[0, 2]) for p in dynamic)
     xml = ET.Element("mujoco")
     add = ET.SubElement
-    add(xml, "option", timestep="0.002", integrator="implicitfast")
+    warnings = []
+    solid = [p for p in parts if p["process"] != "reference" or not PAYLOAD_REF_RE.match(p["id"])]
+    types = _collision_types(solid, collision, warnings,
+                             meet=len(solid) > len(dynamic) or len(dynamic) > 1 and not assembled)
+    # Two SDF surfaces sink into each other at the coarse step and with the soft contact of hulls.
+    timestep, solref = ("0.0005", "0.004 1") if "sdf" in types.values() else ("0.002", "0.01 0.8")
+    add(xml, "option", timestep=timestep, integrator="implicitfast")
     asset = add(xml, "asset")
     world = add(xml, "worldbody")
     friction_vec = f"{friction:.3f} 0.005 0.0001"
@@ -843,7 +988,7 @@ def _build_free(scene, tmp_dir, *, friction, assembled, height_mm):
         p["mesh"].copy().apply_translation(-com).export(str(path))
         add(asset, "mesh", name="m_" + pid, file=str(path.resolve()), scale="0.001 0.001 0.001")
         if p["process"] == "reference":
-            add(world, "geom", name="ref_" + pid, type="mesh", mesh="m_" + pid,
+            add(world, "geom", name="ref_" + pid, type=types[pid], mesh="m_" + pid,
                 pos=_vec((com + [0, 0, z]) / 1000), friction=friction_vec)
 
     groups = [dynamic] if assembled and len(dynamic) > 1 else [[p] for p in dynamic]
@@ -860,20 +1005,19 @@ def _build_free(scene, tmp_dir, *, friction, assembled, height_mm):
             pid = p["id"]
             origins[pid] = (name, pos * 1000 - [0, 0, z] if len(group) > 1 else center)
             rel = np.round((props[pid][0] - center) / 1000, 6)
-            add(body, "geom", name="g_" + pid, type="mesh", mesh="m_" + pid, pos=_vec(rel),
-                density=f'{p["density"] * 1000:.1f}', friction=friction_vec, solref="0.01 0.8")
-    model = _compile_model(xml, dynamic)
+            add(body, "geom", name="g_" + pid, type=types[pid], mesh="m_" + pid, pos=_vec(rel),
+                density=f'{p["density"] * 1000:.1f}', friction=friction_vec, solref=solref)
+    model, shapes = _compile_scene(xml, dynamic, warnings)
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
     bodies = {pid: (model.body(name).id, center) for pid, (name, center) in origins.items()}
     carrier = dynamic[0]["id"] if assembled else "shell_bottom"
     riders = {pid: carrier for pid in payload if carrier in bodies}
-    warnings = []
     penetration = max((-float(c.dist) * 1000 for c in data.contact), default=0.)
     if penetration > 0.5:
         warnings.append(f"Initial contact penetration is {penetration:.2f} mm. Convex collision "
                         "shapes can eject nested parts. Use --assembled for joined assemblies.")
-    return _FreeModel(model, data, z, bodies, riders, warnings)
+    return _FreeModel(model, data, z, bodies, riders, warnings, shapes)
 
 
 def _free_poses(free, scene):
@@ -889,8 +1033,8 @@ def _free_poses(free, scene):
     return poses
 
 
-def _contact_force(model, data, by_geom=None):
-    """The largest force of a single contact. `by_geom` keeps the peak of each geom over many steps."""
+def _contact_force(model, data, log=None):
+    """The largest force of a single contact. A trial log also keeps the peaks of each probe."""
     import mujoco
 
     peak = 0.
@@ -899,9 +1043,8 @@ def _contact_force(model, data, by_geom=None):
         mujoco.mj_contactForce(model, data, i, force)
         size = float(np.linalg.norm(force[:3]))
         peak = max(peak, size)
-        if by_geom is not None:
-            for geom in data.contact[i].geom:
-                by_geom[geom] = max(by_geom[geom], size)
+        if log is not None:
+            log.touch(*data.contact[i].geom, size)
     return peak
 
 
@@ -976,6 +1119,54 @@ def _swept_below_floor(m, scene):
     return warnings
 
 
+def _scatter_probes(m, trial):
+    """Draw a free place for each scattered probe. The same seed gives the same places."""
+    import mujoco
+
+    spec, first = trial.scatter, len(trial.positions) - trial.scatter["count"]
+    low, high = spec["region"]
+    rng = np.random.default_rng(spec["seed"])
+    floor = trial.height - m.z_shift_mm
+    # A place has to be free wherever the driver starts.
+    starts = [replace(m, data=mujoco.MjData(m.model)) for _ in range(trial.phases if m.driver else 1)]
+    for index, start in enumerate(starts):
+        if m.driver:
+            _set_driver(start, index / trial.phases * m.driver["Q"])
+    cad = [g for g in range(m.model.ngeom) if m.model.geom(g).name.startswith("g_")]
+
+    def free(i, position):
+        if any(np.linalg.norm(position - other) < 2.1 * trial.radius for other in trial.positions[:i]):
+            return False
+        for start in starts:
+            start.data.qpos[m.probes["qadr"][i]] = (position + [0, 0, m.z_shift_mm]) / 1000
+            mujoco.mj_kinematics(m.model, start.data)
+            mujoco.mj_collision(m.model, start.data)
+            if any(c.dist * 1000 < -.1 * trial.smallest and m.probes["geom"][i] in c.geom and
+                   np.isin(c.geom, cad).any() for c in start.data.contact):
+                return False
+        return True
+
+    crowded = []
+    for i in range(first, len(trial.positions)):
+        for _ in range(SCATTER_TRIES):
+            position = rng.uniform(low, high)
+            position[2] = max(position[2], floor)
+            if free(i, position):
+                break
+        else:
+            crowded.append(f"probe_{i}")
+        trial.positions[i] = position
+        m.model.qpos0[m.probes["qadr"][i]] = (position + [0, 0, m.z_shift_mm]) / 1000
+    if m.driver:
+        update_couplings(m)
+    if crowded:
+        m.warnings.append(f"No free place found in probe_region_mm for {', '.join(crowded)}. They may overlap a part or "
+                          "another probe. Enlarge the region or use fewer or smaller probes.")
+
+
+FORCE_KEYS = ("maxPartContactForceN", "maxFloorContactForceN", "maxContactForceN")
+
+
 class _TrialLog:
     """Starts one trial at its driver phase and follows the probes through it."""
 
@@ -988,22 +1179,53 @@ class _TrialLog:
         if m.driver:
             _set_driver(m, self.phase * m.driver["Q"])
         mujoco.mj_forward(m.model, m.data)
-        self.peaks = np.zeros(m.model.ngeom)
+        # Peak force of each probe against CAD parts, the floor and other probes.
+        self.forces = {kind: np.zeros(len(trial.positions)) for kind in ("part", "floor", "probe")}
+        self.touched = np.zeros(len(trial.positions), bool)
+        self.probe_of = {geom: i for i, geom in enumerate(m.probes["geom"])}
+        self.floor = m.model.geom("floor").id
+        self.recent = deque(maxlen=round(SPEED_WINDOW_S / m.model.opt.timestep) + 1)
+        self.zone_body = trial.zone_part and int(m.model.geom("g_" + trial.zone_part).bodyid[0])
         self.samples = set(np.linspace(0, steps, 31).round().astype(int).tolist())
         self.paths = [[] for _ in trial.positions]
         self.depth = 0.
-        names = [[m.model.geom(g).name.removeprefix("g_") for g in c.geom] for c in m.data.contact
-                 if c.dist * 1000 < -.1 * trial.smallest]
-        self.warnings = [f"{b if b.startswith('probe_') else a} starts inside {a if b.startswith('probe_') else b}. "
-                         "It is pushed out, so its forces and path mean nothing. The convex collision shape also "
-                         "fills holes and pockets. Move the probe."
-                         for a, b in names]
+        self.warnings = []
+        for contact in m.data.contact:
+            if contact.dist * 1000 < -.1 * trial.smallest:
+                obstacle, probe = sorted(map(int, contact.geom), key=lambda g: g in self.probe_of)
+                name = m.model.geom(obstacle).name.removeprefix("g_")
+                hull = m.shapes.get(name) == "hull"
+                self.warnings.append(
+                    f"probe_{self.probe_of[probe]} starts inside {name}. It is pushed out, so its forces and path mean "
+                    f"nothing. {'The convex collision shape also fills holes and pockets. ' * hull}Move the probe.")
+
+    def touch(self, geom1, geom2, force):
+        for geom, other in ((geom1, geom2), (geom2, geom1)):
+            i = self.probe_of.get(int(geom))
+            if i is None:
+                continue
+            kind = "probe" if int(other) in self.probe_of else "floor" if other == self.floor else "part"
+            self.forces[kind][i] = max(self.forces[kind][i], force)
+            self.touched[i] |= kind == "part"
+
+    def _in_zone_part(self):
+        """Probe centres in the CAD frame of the part that carries the zone, wherever it is now."""
+        import mujoco
+
+        data, shift = self.m.data, [0, 0, self.m.z_shift_mm]
+        if not self.zone_body:  # a part of the world body
+            return self.positions
+        # mj_step leaves the body poses one step behind qpos.
+        mujoco.mj_kinematics(self.m.model, data)
+        # The frame of a body is the CAD frame of its parts. Row vectors, so this is the inverse rotation.
+        return (self.positions + shift - data.xpos[self.zone_body] * 1000) @ data.xmat[self.zone_body].reshape(3, 3)
 
     def record(self, step, t):
         data, probes = self.m.data, self.m.probes
         self.t = round(t, 4)
         self.positions = data.qpos[probes["qadr"]] * 1000 - [0, 0, self.m.z_shift_mm]
-        self.speeds = np.linalg.norm(data.qvel[probes["dof"]], axis=1) * 1000
+        self.local = self._in_zone_part() if self.trial.zone_part else self.positions
+        self.recent.append((t, self.positions, self.local))
         if data.ncon:
             self.depth = max(self.depth, -float(data.contact.dist.min()) * 1000)
         if step in self.samples:
@@ -1019,18 +1241,27 @@ class _TrialLog:
         if not self.warnings and self.depth > .25 * self.trial.smallest:
             self.warnings = [f"Probes were pressed {self.depth:.2f} mm deep into a surface. They are too small for this "
                              "speed or pinched, so the forces are unreliable."]
-        zone, probes = self.trial.zone, []
+        zone, probes, attached = self.trial.zone, [], self.trial.zone_part is not None
+        (t0, *start), (t1, *end) = self.recent[0], self.recent[-1]
+        # Displacement in the frame of the part, so a rotating part carries its probes at rest too.
+        speeds, local_speeds = (np.linalg.norm(b - a, axis=1) / max(t1 - t0, 1e-9) for a, b in zip(start, end))
         for i, start in enumerate(self.trial.positions):
-            end, speed = self.positions[i], float(self.speeds[i])
-            inside = None if zone is None else bool((zone[0] <= end).all() and (end <= zone[1]).all())
+            end, local = self.positions[i], self.local[i]
+            inside = None if zone is None else bool((zone[0] <= local).all() and (local <= zone[1]).all())
+            relative = dict(zoneRelativeEndMm=_rounded(local, 3),
+                            zoneRelativeSpeedMmS=round(float(local_speeds[i]), 3)) if attached else {}
+            force = {kind: _significant(float(peak[i])) for kind, peak in self.forces.items()}
             probes.append(dict(
                 id=f"probe_{i}", startMm=_rounded(start, 3), endMm=_rounded(end, 3),
-                displacementMm=round(float(np.linalg.norm(end - start)), 3), finalSpeedMmS=round(speed, 3),
-                maxContactForceN=_significant(float(self.peaks[self.m.probes["geom"][i]])), inZone=inside,
-                captured=None if inside is None else inside and speed <= self.trial.settle,
+                displacementMm=round(float(np.linalg.norm(end - start)), 3),
+                finalSpeedMmS=round(float(speeds[i]), 3), **relative, maxContactForceN=max(force.values()),
+                maxPartContactForceN=force["part"], maxFloorContactForceN=force["floor"],
+                touchedByPart=bool(self.touched[i]), inZone=inside,
+                captured=None if inside is None else inside and bool(local_speeds[i] <= self.trial.settle),
                 trajectoryMm=self.paths[i]))
         return dict(index=self.index, startPhase=round(self.phase, 4),
-                    maxContactForceN=max(p["maxContactForceN"] for p in probes),
+                    **{key: max(p[key] for p in probes) for key in FORCE_KEYS},
+                    touchedProbes=sum(p["touchedByPart"] for p in probes),
                     capturedCount=None if zone is None else sum(p["captured"] for p in probes),
                     probeCount=len(probes), probes=probes)
 
@@ -1038,15 +1269,21 @@ class _TrialLog:
 def _trial_report(trial, trials):
     zone, total = trial.zone, trial.phases * len(trial.positions)
     captured = None if zone is None else sum(t["capturedCount"] for t in trials)
+    scatter = trial.scatter and dict(trial.scatter)
+    if scatter:
+        low, high = scatter.pop("region").tolist()
+        scatter = dict(scatter=dict(scatter, regionMm=dict(min=low, max=high)))
     return dict(
         probeSpec=dict(shape=trial.shape, sizeMm=trial.size, massG=trial.mass_g, friction=trial.friction,
-                       count=len(trial.positions)),
+                       count=len(trial.positions), **scatter or {}),
         targetZoneMm=None if zone is None else dict(min=zone[0].tolist(), max=zone[1].tolist()),
+        targetZonePart=trial.zone_part,
         travel=dict(speedMmS=trial.speed, dir=_rounded(trial.direction, 6)) if trial.speed else None,
         sweepPhases=trial.phases, trials=trials,
         summary=dict(totalTrials=trial.phases, totalProbes=total, capturedProbes=captured,
                      captureRate=None if zone is None else round(captured / total, 4),
-                     maxContactForceN=max(t["maxContactForceN"] for t in trials)),
+                     touchedProbes=sum(t["touchedProbes"] for t in trials),
+                     **{key: max(t[key] for t in trials) for key in FORCE_KEYS}),
     )
 
 
@@ -1054,7 +1291,10 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
              target_part=None, duration_s=None, friction=0.6, assembled=False, torque_nm=None,
              flick=False, rpm=None, free_base=False, probe_shape="sphere", probe_size_mm=2.0,
              probe_positions_mm=None, probe_mass_g=None, probe_friction=0.35, target_zone_mm=None,
-             sweep_phases=1, travel_speed_mm_s=0.0, travel_dir=(1.0, 0.0, 0.0), settle_speed_mm_s=5.0) -> dict:
+             sweep_phases=1, travel_speed_mm_s=0.0, travel_dir=(1.0, 0.0, 0.0), settle_speed_mm_s=5.0,
+             collision: str | None = None, target_zone_part: str | None = None, probe_count: int | None = None,
+             probe_region_mm: tuple[float, float, float, float, float, float] | None = None,
+             probe_seed: int = 0) -> dict:
     """Run and record a free-body simulation, a mechanism, or a contact trial.
 
     A contact trial puts loose rigid probes around the assembly and records what its parts do to
@@ -1063,7 +1303,16 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
     [x, y, z]) or a capsule along X (diameter or [diameter, overall length]). target_zone_mm is a box
     (x1, y1, z1, x2, y2, z2) in CAD mm. A probe that ends in it below settle_speed_mm_s is captured.
     travel_speed_mm_s moves the whole assembly along travel_dir.
+
+    target_zone_part attaches the zone to a part: given where the part stands in the model, it then
+    moves with the part, and speeds count relative to it. probe_region_mm is a box in CAD mm in which
+    probe_count probes (8 by default) get free places from probe_seed, after any explicit positions.
+
+    collision "sdf" follows the real surface of the parts, "hull" fills their holes and pockets, and
+    "auto" uses SDF for concave parts only. The default is auto in a contact trial, else hull.
     """
+    from .pipeline import revision as project_revision
+
     try:
         import mujoco
     except ImportError as exc:
@@ -1071,7 +1320,9 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
 
     if mode not in ("drop", "stability", "push", "mechanism", "contact-trial"):
         raise ValueError("Unknown simulation mode")
-    trial = None
+    if collision not in (None, *COLLISION_MODES):
+        raise ValueError(f"collision must be one of {', '.join(COLLISION_MODES)}")
+    trial, notes = None, []
     mechanism = mode in ("mechanism", "contact-trial")
     if sum((torque_nm is not None, rpm is not None, bool(flick))) > 1:
         raise ValueError("Select at most one of torque_nm, rpm and flick")
@@ -1093,9 +1344,31 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         if free_base:
             raise ValueError("A contact trial holds the base. Use travel_speed_mm_s to move the assembly")
         trial = _contact_trial(probe_shape, probe_size_mm, probe_positions_mm, probe_mass_g, probe_friction,
-                               target_zone_mm, sweep_phases, travel_speed_mm_s, travel_dir, settle_speed_mm_s)
+                               target_zone_mm, sweep_phases, travel_speed_mm_s, travel_dir, settle_speed_mm_s,
+                               target_zone_part, probe_count, probe_region_mm, probe_seed)
+        if probe_count is not None and not trial.scatter and trial.positions and probe_count != len(trial.positions):
+            notes.append("probe_count was ignored: without probe_region_mm, probe_positions_mm sets the "
+                         f"{len(trial.positions)} probes.")
         friction = trial.friction  # every contact of a trial has a probe, whose friction has priority
+    else:
+        given = dict(
+            probe_shape=probe_shape != "sphere", probe_size_mm=np.atleast_1d(probe_size_mm).tolist() not in ([2.], [None]),
+            probe_positions_mm=probe_positions_mm is not None, probe_mass_g=probe_mass_g is not None,
+            probe_friction=probe_friction not in (.35, None), probe_count=probe_count is not None,
+            probe_region_mm=probe_region_mm is not None, probe_seed=bool(probe_seed),
+            target_zone_mm=target_zone_mm is not None, target_zone_part=target_zone_part is not None,
+            sweep_phases=sweep_phases not in (1, None), travel_speed_mm_s=bool(travel_speed_mm_s),
+            travel_dir=travel_dir is not None and list(travel_dir) != [1, 0, 0],
+            settle_speed_mm_s=settle_speed_mm_s not in (5, None))
+        ignored = [name for name, value in given.items() if value]
+        if ignored:
+            notes.append(f"{', '.join(ignored)} only apply to mode contact-trial and were ignored in mode {mode}.")
+    if mode == "mechanism" and not free_base and collision in ("auto", "sdf"):
+        notes.append(f"collision {collision} was ignored: with a fixed base the parts of a mechanism touch nothing.")
+    collision = collision or ("auto" if trial else "hull")
     project = Path(project).resolve()
+    # Read before the scene, so that an edit during the run makes the result count as stale.
+    revision = project_revision(project)
     scene = load_scene(project)
     title, parts = scene["title"], scene["parts"]
     dynamic = [p for p in parts if p["process"] != "reference"]
@@ -1103,6 +1376,8 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         raise ValueError("No physical parts found to simulate")
     if target_part is not None and not any(p["id"] == target_part for p in dynamic):
         raise ValueError(f"Unknown part: {target_part}")
+    if trial and trial.zone_part is not None and not any(p["id"] == trial.zone_part for p in dynamic):
+        raise ValueError(f"Unknown target_zone_part: {trial.zone_part}")
     if not any((fx, fy, fz)):
         if mode == "push":
             fx = 2.
@@ -1116,7 +1391,8 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         input_kind = drive[0]
         driver = None
         if mechanism:
-            sim = build_mechanism(scene, Path(tmp), friction=friction, free_base=free_base, trial=trial)
+            sim = build_mechanism(scene, Path(tmp), friction=friction, free_base=free_base, trial=trial,
+                                  collision=collision)
             driver = sim.driver
             if rpm is not None and driver and driver["type"] == "slide":
                 raise ValueError("rpm requires a hinge driver")
@@ -1125,16 +1401,19 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
             body_ids = {p["id"]: sim.model.geom("g_" + p["id"]).bodyid[0] for p in dynamic}
         else:
             sim = _build_free(scene, Path(tmp), friction=friction, assembled=assembled,
-                              height_mm=height_mm if mode == "drop" else 0.5)
+                              height_mm=height_mm if mode == "drop" else 0.5, collision=collision)
             body_ids = {pid: bid for pid, (bid, _) in sim.bodies.items()}
             targets = {body_ids[target_part]} if target_part is not None else set(body_ids.values())
             force_start = 0.25 if mode == "stability" else 0.10
             force_end = 0.65 if mode == "stability" else max(0.5, duration_s * 0.7)
+        sim.warnings += notes
+        if trial and trial.scatter:
+            _scatter_probes(sim, trial)
         probe_count = len(trial.positions) if trial else 0
         source = _run_input(mode, drive, driver, height_mm=height_mm, tilt_deg=tilt_deg, force=(fx, fy, fz),
                             target_part=target_part, trial=trial, probe_count=probe_count)
         scope = simulation_scope(scene, mode, source, free_base=free_base, assembled=assembled, trial=trial,
-                                 probe_count=probe_count)
+                                 probe_count=probe_count, shapes=sim.shapes)
         model, data, z_shift_mm = sim.model, sim.data, sim.z_shift_mm
         _set_gravity(model, tilt_deg)
         mujoco.mj_forward(model, data)
@@ -1156,14 +1435,13 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         if mechanism:
             tilt_bodies = {model.body("base").id if free_base else 0}
         if trial:
-            sim.warnings += _swept_below_floor(sim, scene)
+            sim.warnings += _swept_below_floor(sim, scene) + _blocked_zone_warnings(trial, dynamic, sim.shapes)
 
         for index in range(trial.phases if trial else 1):
             # The replay, the final poses and the summary per part show the last trial.
             frames, part_init_pos, torque = [], {}, 0.
             replay_s = duration_s
             log = _TrialLog(sim, trial, index, steps) if trial else None
-            peaks = log.peaks if log else None
             if driver:
                 # Include the applied input at t=0, even for a 2 ms flick shorter
                 # than the interval between two replay frames.
@@ -1202,7 +1480,7 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
                     max_error = max(max_error, _coupling_error(sim))
                     if driver and driver["type"] == "hinge":
                         peak_rpm = max(peak_rpm, abs(float(data.qvel[driver["dof"]])) * 60 / math.tau)
-                    max_contact_f = max(max_contact_f, _contact_force(model, data, peaks))
+                    max_contact_f = max(max_contact_f, _contact_force(model, data, log))
                 if log:
                     log.record(step, t_now)
 
@@ -1211,7 +1489,7 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
                 if step and step != steps:
                     if mechanism and step != round(len(frames) / (60 * dt)):
                         continue
-                    if not mechanism and step % 8:
+                    if not mechanism and step % round(.016 / dt):
                         continue
                 state = mechanism_state(sim, scene) if mechanism else {}
                 poses = state.pop("poses") if mechanism else _free_poses(sim, scene)
@@ -1235,7 +1513,7 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
                         for key in pose:
                             pose[key] = [round(v, 4 if key == "quat" else 2) for v in pose[key]]
                 tilt = max(_quat_tilt_deg(data.xquat[bid]) for bid in tilt_bodies)
-                contact = _contact_force(model, data, peaks)
+                contact = _contact_force(model, data, log)
                 max_contact_f = max(max_contact_f, contact)
                 max_tilt = max(max_tilt, tilt)
                 if mechanism:
@@ -1287,7 +1565,8 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         )
         settled = bool(not instability and final_speed < 15.0)
         if trial:
-            speeds = [p["finalSpeedMmS"] for t in trials for p in t["probes"]]
+            key = "zoneRelativeSpeedMmS" if trial.zone_part else "finalSpeedMmS"
+            speeds = [p[key] for t in trials for p in t["probes"]]
             settled = not instability and max(speeds) <= trial.settle
         elif mechanism:
             settled = settled and all(abs(data.qvel[j["dof"]]) < (0.05 if j["type"] == "hinge" else 0.015)
@@ -1300,6 +1579,8 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
             "engine": f"MuJoCo {mujoco.__version__}",
             "title": title,
             "mode": mode,
+            "revision": revision,
+            "collision": collision,
             "scope": scope,
             "assembled": assembled,
             "duration_s": round(replay_s, 2),

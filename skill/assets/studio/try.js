@@ -36,6 +36,98 @@ const bedRun = { t: 1, play: false };
 let moveInStart = 0;
 let tryRotateMode = false;
 
+// Result of another solver, imported with `t3build trajectory`. While it plays, no engine of this page moves anything.
+const extTraj = DATA.externalTrajectory && Array.isArray(DATA.externalTrajectory.frames) && DATA.externalTrajectory.frames.length ? DATA.externalTrajectory : null;
+const extReplay = { on: false, play: false, t: 0, speed: 1 }; // t: seconds since the first frame
+const EXT_SPEEDS = [0.25, 0.5, 1, 2];
+const extStart = extTraj ? extTraj.frames[0].t : 0;
+const extSpan = extTraj ? Math.max(0, extTraj.frames[extTraj.frames.length - 1].t - extStart) : 0;
+const EXT_REST = { origin: [0, 0, 0], quat: [1, 0, 0, 0] };
+function slerp(a, b, u) {
+  let dot = a.reduce((sum, x, k) => sum + x * b[k], 0);
+  const near = dot < 0 ? -1 : 1; // q and -q are the same turn, so take the shorter way
+  dot = Math.min(1, Math.abs(dot));
+  if (dot > 0.9995) return Q.norm(a.map((x, k) => x + (near * b[k] - x) * u));
+  const angle = Math.acos(dot), s = Math.sin(angle), wa = Math.sin((1 - u) * angle) / s, wb = near * Math.sin(u * angle) / s;
+  return a.map((x, k) => x * wa + b[k] * wb);
+}
+const mix3 = (a, b, u) => [0, 1, 2].map(k => a[k] + (b[k] - a[k]) * u);
+// The frames before and after the current time, and how far it is between them (0 to 1).
+function extMoment() {
+  const f = extTraj.frames, t = extStart + extReplay.t;
+  let lo = 0, hi = f.length - 1;
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (f[mid].t <= t) lo = mid; else hi = mid; }
+  return { a: f[lo], b: f[hi], u: Math.max(0, Math.min(1, (t - f[lo].t) / Math.max(1e-9, f[hi].t - f[lo].t))) };
+}
+// A part that the solver did not move stays where it was designed.
+function extPose(id) {
+  const { a, b, u } = extMoment(), from = a.parts?.[id] || b.parts?.[id] || EXT_REST, to = b.parts?.[id] || from;
+  return { origin: mix3(from.origin, to.origin, u), quat: slerp(from.quat, to.quat, u) };
+}
+// Markers belong together by their id. Without ids they do by their place in the list, while their number stays the same.
+function extMarkers() {
+  const { a, b, u } = extMoment(), now = a.markers || [], next = b.markers || [];
+  const named = [...now, ...next].every(m => m.id !== undefined);
+  if (!named && now.length !== next.length) return u < 0.5 ? now : next;
+  const later = named ? new Map(next.map(m => [m.id, m])) : null;
+  // One that appears or goes away between two frames does so halfway.
+  const news = named && u >= 0.5 ? next.filter(m => !now.some(n => n.id === m.id)) : [];
+  return [...now.flatMap((m, i) => {
+    const to = named ? later.get(m.id) : next[i];
+    return to ? [{ ...m, pos: mix3(m.pos, to.pos, u), r: m.r + (to.r - m.r) * u }] : u < 0.5 ? [m] : [];
+  }), ...news];
+}
+function stepReplay(dt) {
+  if (!extReplay.play || !extSpan) return;
+  extReplay.t = (extReplay.t + dt * extReplay.speed) % extSpan;
+}
+// What the camera has to show: the parts and markers along the whole path.
+const EXT_VIEWS = 12; // moments of the path that count for the camera (5 to 30 is fine)
+function extBodies() {
+  const kept = extReplay.t, bodies = [];
+  for (let i = 0; i <= EXT_VIEWS; i++) {
+    extReplay.t = extSpan * i / EXT_VIEWS;
+    for (const p of DATA.parts) if (p.layer !== 'cut' && partStyle(p)) bodies.push([p.hull.map((x, k) => x + p.com[k % 3]), extMatrix(p)]);
+    bodies.push([extMarkers().flatMap(m => m.pos), M4.translate(0, 0, deskShift)]);
+  }
+  extReplay.t = kept;
+  return bodies;
+}
+let rotateBeforeReplay = false;
+function setExtReplay(on) {
+  if (!extTraj || on === extReplay.on) return;
+  extReplay.on = on;
+  if (on) {
+    stopPhysics();
+    mech.auto = false; mech.vel = 0; mech.grab = null; sim.grab = null; mech.flickAt = -Infinity;
+    // Nothing can be grabbed in a recording, so every drag turns the view.
+    rotateBeforeReplay = tryRotateMode; tryRotateMode = true;
+    Object.assign(extReplay, { t: 0, play: extSpan > 0 });
+    endHover(); selectJoint(null);
+  } else {
+    extReplay.play = false;
+    tryRotateMode = rotateBeforeReplay;
+  }
+  renderExtState();
+  if (activeTab !== 'try') return;
+  renderDock();
+  if (scopeOpen()) renderDrawer();
+  if (on) frameAroundPanel(extBodies());
+  else if (mj.want) startPhysics();
+}
+function renderExtState() {
+  document.getElementById('stage').classList.toggle('ext-replay', extReplay.on);
+  const badge = document.getElementById('ext-badge'), b = document.getElementById('btn-ext-replay');
+  badge.hidden = !extReplay.on;
+  if (extReplay.on) {
+    badge.textContent = `${T('外部計算', 'External calculation')} · ${extTraj.source || T('名称なし', 'Unnamed solver')}${DATA.externalTrajectoryStale ? T(' · 旧リビジョン', ' · older revision') : ''}`;
+    badge.title = badge.textContent;
+    badge.classList.toggle('stale', Boolean(DATA.externalTrajectoryStale));
+  }
+  b?.classList.toggle('active', extReplay.on);
+  b?.setAttribute('aria-pressed', String(extReplay.on));
+}
+
 const mech = { t: 0, vel: 0, auto: false, dir: 1, grab: null, hoverId: null, hover: null, flickAt: -Infinity };
 
 // 6-DOF Live Grab Physics (for non-mechanism assemblies in Try it)
@@ -182,7 +274,7 @@ function dropGrab() {
   canvas.classList.remove('grabbing-part');
 }
 async function startPhysics(asked = false) {
-  if (!DATA.liveServer || mj.on || mj.connecting) return;
+  if (!DATA.liveServer || mj.on || mj.connecting || extReplay.on) return;
   const gen = ++mj.gen;
   mj.connecting = true; mj.queue = []; mj.sending = false;
   renderEngineToggle();
@@ -272,7 +364,9 @@ function renderEngineToggle() {
 // Joints and what moves with them -------------------------------------------------------------
 let selectedJointName = null;
 let highlightedPartIds = new Set();
-const lastRun = DATA.physics || null; // the last `t3build physics`, which may be older than the design on this page
+// The last `t3build physics`. A run of another revision says nothing about the design on this page.
+const physCurrent = Boolean(DATA.physics && !DATA.physicsStale && (!DATA.physics.revision || !DATA.revision || DATA.physics.revision === DATA.revision));
+const lastRun = physCurrent ? DATA.physics : null;
 const sameParts = (a = [], b = []) => a.length === b.length && a.every(id => b.includes(id));
 const withParts = list => (list || []).filter(j => j.parts?.length);
 // The coupling comes from the running engine or from the design. The last run only adds the inertia of joints that still hold the same parts.
@@ -328,6 +422,8 @@ function offlineScope() {
     },
   };
 }
+// A run of an older design is not shown. The live engine always runs the design of this page.
+const physOutdated = () => Boolean(DATA.physics) && !physCurrent && !mj.on;
 function shownScope() {
   if (mj.on) return { from: 'live', scope: liveScope() };
   return lastRun?.scope ? { from: 'run', scope: lastRun.scope } : { from: 'page', scope: offlineScope() };
@@ -337,8 +433,10 @@ const contactSkipped = () => {
   const said = mj.info.scope?.notEvaluated;
   return said ? Boolean(said.max_contact_force_N) : mj.info.mode === 'mechanism' && !mj.info.freeBase;
 };
-const tryIsMech = () => mj.on ? mj.state.mode === 'mechanism' : hasMech;
+// A recording has no joint that could be driven.
+const tryIsMech = () => extReplay.on ? false : mj.on ? mj.state.mode === 'mechanism' : hasMech;
 function canGrab(p) {
+  if (extReplay.on) return false;
   if (mj.on) return mj.info.movable ? mj.info.movable.includes(p.id) : p.process !== 'reference';
   return hasMech ? Boolean(p.motion && (p.motion.degrees || slideLen(p.motion))) : sim.bodies.some(b => b.parts.includes(p));
 }

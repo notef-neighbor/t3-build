@@ -7,8 +7,8 @@ The full single-file Studio UI (`t3_preview.html` and live `t3build studio`), sp
 | `studio.css` | Core Studio layout, topbar, stage, drawer, dock, overlays, mobile & inline sizing |
 | `panels.css` | Styles for `PCB`, `Circuit`, `Firmware`, and `Sculta` panels |
 | `core.js` | Base64 binary decoding, language helpers, storage, 3D math, kinematics, WebGL 2 shaders |
-| `stage.js` | Scene bounds, meshes, desk & coin, live 3D display quad, PEI bed, FEA cache, audio |
-| `try.js` | Try it state, offline 6-DOF grab physics, live MuJoCo SSE/command bridge |
+| `stage.js` | Scene bounds, meshes, desk & coin, live 3D display quad, external marker sphere, PEI bed, FEA cache, audio |
+| `try.js` | Try it state, offline 6-DOF grab physics, live MuJoCo SSE/command bridge, external trajectory replay & scope/joint helpers |
 | `build_bed.js` | Per-tab visibility, 3MF print bed layout, CoreXY diorama, cutting mat knolling |
 | `hand_draw.js` | Mesh, bones, skin and shadow of the hand |
 | `hand_space.js` | How much air there is around the moving model |

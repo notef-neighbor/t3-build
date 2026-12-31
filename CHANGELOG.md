@@ -5,6 +5,35 @@ Versioning follows `MAJOR.MINOR.PATCH` and stays in lockstep across `VERSION`, `
 
 ---
 
+## [0.5.0] - 2026-12-31
+
+True concave SDF collision in MuJoCo 4.2 (zero new dependencies), body-attached moving target zones, deterministic multi-probe scatter, honest part-vs-floor force breakdown, revision-bound physics freshness, and universal external solver trajectory playback in Studio.
+
+### Added
+- **Native MuJoCo 4.2 Concave SDF Collision (`--collision auto|sdf|hull`)**:
+  - `contact-trial` now defaults to `collision="auto"`, automatically using native MuJoCo exact Signed Distance Field (`type="sdf"`) collision for every watertight concave part (`volume / convex_hull.volume < 0.96`) so probes enter hollow trays, hoppers, chutes, scoops, gripper jaws, grooves, and sockets instead of being blocked by a sealed convex hull.
+  - Optional `--collision auto|sdf|hull` is also supported on `drop`, `stability`, and `push` (upgrading sibling geoms to SDF and tightening timestep to `0.5 ms` when part-to-part SDF contact is active).
+  - `scope.contacts.collisionShapes` reports exact `sdf` vs `hull` part lists; when `--collision hull` leaves a target zone sealed inside a concave part's convex hull cavity, an explicit reachability warning is emitted alongside `warnings`.
+- **Body-Attached Target Zones (`--zone-part <part_id>`) & Seeded Multi-Probe Scatter**:
+  - `--zone-part` evaluates `--zone` in a moving/rotating part's CAD assembly coordinate frame using relative settle velocity (`zoneRelativeEndMm`, `zoneRelativeSpeedMmS`, 50 ms tail-averaged to filter SDF micro-chatter), enabling capture/sorting evaluation on translating vehicles, grippers, and sweeps.
+  - Added deterministic seeded scatter (`--probe-count N --probe-region X1 Y1 Z1 X2 Y2 Z2 --probe-seed S`) for statistically repeatable batch trials (1–64 probes).
+- **Universal External Solver Trajectory Replay (`t3build trajectory` / `t3build_trajectory`)**:
+  - New module `scripts/open3dbuilds/trajectory.py` imports validated `t3build-trajectory-v1` JSON from any external C++/Python/DEM/CFD solver (`parts` poses + `markers`/`probes` 3D particles, `mm` or auto-converted `m` units, strict NaN/Inf rejection, subsampling above 600 frames) into `<project>/external_trajectory.json` and refreshes `t3_preview.html`.
+  - Studio `Try it` adds an **External replay (`外部計算再生`)** mode with an unmistakable persistent **`External calculation · <source>` / `外部計算 · <source>`** badge, Play/Pause, timeline scrubber, speed selector (`0.25×`–`2×`), animated CAD part poses, and 3D WebGL 2 marker spheres (tracked by `id` across frames).
+  - Added `"external_trajectory.json"` to `studio_server.py` `PAGE_SOURCES` so Studio reloads immediately pick up updated trajectories.
+
+### Fixed
+- **Part-vs-Floor Contact Force Breakdown (#50 P2-2)**: `contact-trial` now splits contact forces into `maxPartContactForceN` (probe ↔ CAD parts), `maxFloorContactForceN` (probe ↔ floor), `touchedByPart`, and `touchedProbes`, preventing untouched probes resting on the floor from showing misleading mechanism contact force.
+- **Stale Physics Revision Guard (#50 P2-1)**: `try_physics.json` now stamps `pipeline.revision(project)`. Studio (`t3_preview.py` + `try.js` + `drawer.js`) flags outdated physics runs as stale (`physicsStale`), hides outdated inertia/metrics in both `Editor` and `Try it`, and displays an amber refresh notice.
+- **Japanese Scope Localization & Strict MCP Argument Validation (#50 P3)**: Localized all `physics.simulation_scope()` reasons and limitations in Japanese UI (`SCOPE_JA` / `SCOPE_JA_FORMS` with automated test coverage), added warnings when contact-trial flags are passed to non-contact-trial modes, and rejected unknown arguments cleanly across all **35 MCP tools** (`t3build_*`).
+
+### Verification
+- Full single-process Python test suite: **468 tests** (466 PASS, 2 skipped, 0 fail; +36 new tests)
+- Rust `t3-pcb` suite: **19/19 PASS**
+- `t3build doctor` (`0.5.0`) & `t3build selftest`: **PASS**
+
+---
+
 ## [0.4.0] - 2026-12-31
 
 Universal physics transparency, coupled-joint introspection, rigid-body contact trials, and 2D cross-section geometry export — designed from first principles for all hardware assemblies (robots, gears, grippers, rollers, chutes, cams, latches, and enclosures).

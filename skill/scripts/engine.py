@@ -231,6 +231,22 @@ def parse(argv):
     trial_opts.add_argument(
         "--settle-speed", type=float, default=5.0, metavar="MM/S", help="A probe slower than this inside the zone counts as captured"
     )
+    phys.add_argument(
+        "--collision", choices=("auto", "sdf", "hull"), default=None,
+        help="Collision shape of the parts: sdf keeps holes and pockets, hull fills them, auto takes sdf only for concave "
+             "parts. Default: auto for mode=contact-trial, otherwise hull",
+    )
+    trial_opts.add_argument("--zone-part", metavar="ID", help="Evaluate --zone in this part's moving coordinate frame (mode=contact-trial)")
+    trial_opts.add_argument("--probe-count", type=int, default=None, help="Number of probes to scatter in --probe-region (1..64), default 8")
+    trial_opts.add_argument(
+        "--probe-region", nargs=6, type=float, default=None, metavar=("X1", "Y1", "Z1", "X2", "Y2", "Z2"),
+        help="Box in mm in which --probe-count probes get free places, in addition to --probe-pos",
+    )
+    trial_opts.add_argument("--probe-seed", type=int, default=0, help="Same seed, same scatter. Default 0")
+    path = cmd.add_parser("trajectory", help="Import an external solver trajectory JSON for 3D replay in Studio")
+    path.add_argument("--file", type=Path, required=True, help="Trajectory JSON with poses of parts and optional markers per frame")
+    path.add_argument("--source", metavar="LABEL", help="Name of the solver, shown in Studio during the replay")
+    path.add_argument("--notes", metavar="TEXT", help="Assumptions and limits of the calculation, shown in Scope")
     cut = cmd.add_parser("section", help="Export a 2D cross-section with joint axes and part transforms")
     cut.add_argument("--plane", choices=("XY", "YZ", "XZ"), default="XY")
     cut.add_argument("--offset", type=float, default=0.0, metavar="MM", help="Shift of the plane along its normal")
@@ -335,6 +351,10 @@ def main(argv):
                     travel_speed_mm_s=args.travel_speed,
                     travel_dir=args.travel_dir,
                     settle_speed_mm_s=args.settle_speed,
+                    target_zone_part=args.zone_part,
+                    probe_count=args.probe_count,
+                    probe_region_mm=args.probe_region,
+                    probe_seed=args.probe_seed,
                 )
             answer = simulate(
                 project,
@@ -350,9 +370,14 @@ def main(argv):
                 rpm=args.rpm,
                 flick=args.flick,
                 free_base=args.free_base,
+                collision=args.collision,
                 **trial,
             )
             return brief_trial(answer)
+        if args.cmd == "trajectory":
+            from open3dbuilds.trajectory import import_trajectory
+
+            return import_trajectory(project, args.file, source=args.source, notes=args.notes)
         if args.cmd == "section":
             from open3dbuilds.section import export_section
 

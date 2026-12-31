@@ -35,6 +35,7 @@ import test_easyeda as boards  # noqa: E402
 
 from open3dbuilds import __version__, easyeda, pipeline, sculta_bridge, server, studio_server, studio_tools  # noqa: E402
 from open3dbuilds.live import Live  # noqa: E402
+from open3dbuilds.scene import load as load_scene  # noqa: E402
 from open3dbuilds.t3_preview import export_preview, render_html  # noqa: E402
 
 EXAMPLES = SCRIPTS.parent / "assets" / "examples"
@@ -246,6 +247,23 @@ COUPLED = {
     "joints": [coupled("j_crank_rot", ["crank", "sleeve"], 1.0, True), coupled("j_wheel_rot", ["wheel"], -0.5, False)],
     "fixedParts": ["case"], "referenceParts": [], "inertiaEff": 9.58e-7, "inertiaEffUnit": "kg·m²",
 }  # fmt: skip
+
+
+def trajectory(revision="v001", **more):
+    """A result of another solver. The crank moves and turns, markers go along, everything else stands still."""
+    def frame(t, x, degrees, height):
+        a = math.radians(degrees) / 2
+        return {"t": t, "parts": {"crank": {"origin": [x, 0, 0], "quat": [math.cos(a), 0, 0, math.sin(a)]}},
+                "markers": [{"pos": [-20, y, height], "r": 2, "c": "#22d3ee"} for y in (-10, 0, 10)]}  # fmt: skip
+
+    frames = [frame(0, 0, 0, 40), frame(0.5, 10, 90, 30), frame(2, 40, 180, 0)]
+    return {"format": "t3build-trajectory-v1", "external": True, "source": "Planar C++ contact solver", "notes": "2D <planar> approximation",
+            "units": "mm", "revision": revision, "durationS": 2, "frameCount": 3, "markerCount": 3, "animatedParts": ["crank"],
+            "frames": frames, **more}  # fmt: skip
+
+
+def write_json(project, name, data):
+    (project / name).write_text(json.dumps(data), "utf-8")
 
 
 class ScopeEngine(FakeEngine):
@@ -1155,6 +1173,32 @@ class RenderTest(unittest.TestCase):
                          {"j_crank_rot": ["crank", "sleeve"], "j_wheel_rot": ["wheel"]})  # fmt: skip
         self.assertEqual(links["fixedParts"], ["case"])
 
+    def test_results_of_another_revision_are_marked(self):
+        with tempfile.TemporaryDirectory(prefix="o3d_studio_") as folder:
+            project = Path(folder)
+            publish(project, "v001")
+            _, data = render_html(project)
+            self.assertEqual((data["externalTrajectory"], data["physicsStale"], data["externalTrajectoryStale"]), (None, False, False))
+            # Results of older releases name no revision.
+            for revision, stale in (("v001", False), ("v000", True), (None, False)):
+                with self.subTest(revision):
+                    write_json(project, "try_physics.json", {"mode": "mechanism", **({"revision": revision} if revision else {})})
+                    write_json(project, "external_trajectory.json", trajectory(revision))
+                    _, data = render_html(project)
+                    self.assertEqual((data["physicsStale"], data["externalTrajectoryStale"]), (stale, stale))
+                    self.assertEqual(data["externalTrajectory"]["frames"], trajectory()["frames"])
+
+    def test_edit_after_a_build_makes_its_results_old(self):
+        with tempfile.TemporaryDirectory(prefix="o3d_studio_") as folder:
+            project = Path(folder)
+            (project / "design.py").write_text(BOARD_CASE)
+            build(project)
+            write_json(project, "try_physics.json", {"mode": "drop", "revision": "v001"})
+            self.assertFalse(render_html(project, force_source=True)[1]["physicsStale"])
+            (project / "design.py").write_text(BOARD_CASE + "\n# edited\n")
+            self.assertTrue(render_html(project, force_source=True)[1]["physicsStale"])
+            self.assertFalse(render_html(project)[1]["physicsStale"], "the published version itself did not change")
+
     def test_page_opens_without_a_joint_list(self):
         with tempfile.TemporaryDirectory(prefix="o3d_studio_") as folder:
             project = Path(folder)
@@ -1705,6 +1749,261 @@ class ScopeTest(BrowserCase):
         self.page("goto", url=Path(export_preview(self.project)["html"]).as_uri() + "?tab=try")
         self.page("click", sel="#btn-try-scope")
         self.assertNotIn("9.58e-7", self.page.js(self.TEXT))
+
+
+class StalePhysicsTest(BrowserCase):
+    """Numbers of an older design never appear as those of the design on the page."""
+
+    TEXT = ScopeTest.TEXT
+    engine = staticmethod(make_scoped)
+
+    def prepare(self):
+        publish(self.project, "v001", SLEEVE)
+        publish(self.project, "v002", SLEEVE)
+
+    def show(self, revision, tab, title=None):
+        if title:
+            publish(self.project, "v003", SLEEVE, title=title)
+        force = {"maxContactForceN": 1.5, "maxPartContactForceN": 0.125, "maxFloorContactForceN": 1.5}
+        write_json(self.project, "try_physics.json", {"mode": "contact-trial", "scope": SCOPE, "mechanism": COUPLED, "revision": revision,
+                                                      "contactTrial": {"summary": force, "trials": []}, **force})
+        self.page("goto", url=Path(export_preview(self.project)["html"]).as_uri() + f"?tab={tab}")
+        if tab == "try":
+            self.page("click", sel="#btn-try-scope")
+        return self.page.js(self.TEXT)
+
+    def test_old_run(self):
+        text = self.show("v001", "editor")
+        self.assertIn("sleeve", text)
+        self.assertNotIn("e-7", text)
+        text = self.show("v001", "try")
+        for words in ("Last physics run is from an older revision. Re-run physics", "Offline JS (approx)", "sleeve"):
+            self.assertIn(words, text)
+        for words in ("e-7", "191 rpm", "Last run", "0.125 N"):
+            self.assertNotIn(words, text)
+        text = self.show("v001", "try", "歯車ハンドル")
+        self.assertIn("前回の物理結果は旧リビジョンです。", text)
+
+    def test_current_run(self):
+        self.assertIn("2.50e-7", self.show("v002", "editor"))
+        text = self.show("v002", "try")
+        for words in ("Last run (contact-trial)", "9.58e-7 kg·m²", "Peak force from parts", "0.125 N", "Peak force from floor", "1.5 N"):
+            self.assertIn(words, text)
+        self.assertNotIn("older revision", text)
+
+    def test_live_engine_is_current(self):
+        write_json(self.project, "try_physics.json", {"mode": "mechanism", "scope": SCOPE, "mechanism": {**COUPLED, "inertiaEff": 0.5}, "revision": "v001"})
+        self.open("try")
+        self.page.wait("mj.on")
+        self.page("click", sel="#btn-try-scope")
+        text = self.page.js(self.TEXT)
+        self.assertIn("9.58e-7", text)
+        self.assertNotIn("older revision", text)
+        self.page("click", sel="#try-engine")
+        self.page.wait("!mj.on")
+        text = self.page.js(self.TEXT)
+        self.assertIn("older revision", text)
+        self.assertNotIn("9.58e-7", text)
+
+
+class ScopeLanguageTest(BrowserCase):
+    """A Japanese page says in Japanese what `physics.simulation_scope()` says in English."""
+
+    def prepare(self):
+        publish(self.project, "v001", SLEEVE, title="歯車ハンドル")
+
+    def scopes(self):
+        from open3dbuilds import physics
+
+        def given(mode, driver, **more):
+            args = dict(height_mm=40, tilt_deg=0, force=(0, 0, 0), target_part=None, trial=None, probe_count=0)
+            return physics._run_input(mode, more.pop("drive", ("flick", None)), driver, **{**args, **more})
+
+        scene = load_scene(self.project, include_reference_from_source=False)
+        driver = next(j for j in physics.describe_mechanism_links(scene)["joints"] if j["driver"])
+        loose = {**scene, "driver": None, "parts": [{**p, "motion": {}} for p in scene["parts"]]}
+        single = {**loose, "parts": loose["parts"][:1]}
+        hand = [dict(kind="interactive", value=None, unit=None, summary=f"Grab, flick, {act} and tilt by hand") for act in ("drive", "drop")]
+        for drive in (("flick", None), ("rpm", 60.0), ("torque", 2e-5)):
+            yield physics.simulation_scope(scene, "mechanism", given("mechanism", driver, drive=drive))
+        yield physics.simulation_scope(scene, "mechanism", hand[0], free_base=True)
+        for design in (loose, single):
+            yield physics.simulation_scope(design, "drop", given("drop", None))
+            yield physics.simulation_scope(design, "stability", given("stability", None, tilt_deg=15), assembled=True)
+            yield physics.simulation_scope(design, "push", given("push", None, force=(2, 0, -0.5), tilt_deg=5))
+        yield physics.simulation_scope(scene, "drop", hand[1])
+        numbers = dict(size=(4.0,), positions=[(0, 0, 60), (0, 9, 60)], mass_g=None, friction=0.35, zone=None, phases=8,
+                       speed=5.0, direction=(1, 0, 0), settle=5.0)  # fmt: skip
+        two = trimesh.util.concatenate([box((4, 4, 4), (0, 0, 2)), box((4, 4, 4), (20, 0, 2))])  # hollow between both
+        hollow = {**scene, "parts": [{**p, "mesh": two} if p["id"] in ("case", "wheel") else p for p in scene["parts"]]}
+        for zone, follows in ((None, None), ((-9, -9, 0, 9, 9, 9), None), ((-9, -9, 0, 9, 9, 9), "wheel")):
+            trial = physics._contact_trial("sphere", **{**numbers, "zone": zone, "zone_part": follows})
+            source = given("contact-trial", driver, drive=("rpm", 60.0), trial=trial, probe_count=2, force=(0, 0, -1))
+            yield physics.simulation_scope(hollow, "contact-trial", source, trial=trial, probe_count=2, shapes={"case": "sdf"})
+
+    def test_every_sentence_of_the_engine(self):
+        try:
+            import mujoco  # noqa: F401
+        except ImportError:
+            self.skipTest("MuJoCo is not installed")
+        said, pairs = set(), set()
+        for scope in self.scopes():
+            contacts = scope["contacts"]
+            said |= {scope["input"]["summary"], *scope["notEvaluated"].values(), *scope["limitations"], *(x["reason"] for x in contacts["excluded"])}
+            pairs |= {*contacts["pairs"], *(x["pair"] for x in contacts["excluded"])}
+        self.open("editor")
+        found = self.page.js(f"[{json.dumps(sorted(said))}.map(s => [s, scopeText(s)]), {json.dumps(sorted(pairs))}.map(s => [s, scopePair(pairName(s))])]")
+        for english, japanese in found[0] + found[1]:
+            with self.subTest(english):
+                self.assertRegex(japanese, "[ぁ-んァ-ヶ一-龠]")
+                self.assertNotRegex(japanese, r"\b(the|parts?|and|is|are|of|with|floor|probes?|no)\b", japanese)
+        self.assertEqual(self.page.js("scopeText('Own words of a solver, not known')"), "Own words of a solver, not known")
+
+    def test_scope_drawer_of_a_fixed_base(self):
+        from open3dbuilds import physics
+
+        scene = load_scene(self.project, include_reference_from_source=False)
+        source = {"kind": "rpm", "value": 191, "unit": "rpm", "summary": "Driver held at 191 rpm"}
+        scope = physics.simulation_scope(scene, "mechanism", source)
+        scope["contacts"]["collisionShapes"] = {"sdf": ["case", "crank"], "hull": ["wheel"]}
+        write_json(self.project, "try_physics.json", {"mode": "mechanism", "scope": scope, "mechanism": COUPLED, "revision": "v001"})
+        self.page("goto", url=Path(export_preview(self.project)["html"]).as_uri() + "?tab=try")
+        self.page("click", sel="#btn-try-scope")
+        self.page.js("document.querySelector('#calc-scope details').open = true")
+        text = self.page.js(ScopeTest.TEXT)
+        for words in ("駆動を 191 rpm に保つ", "ベースは空間に固定され、床はありません。", "機構の部品どうしはすり抜けます", "表示される 0 は測定値ではありません",
+                      "剛体だけを計算します。部品は曲がらず", "凹形状 SDF: case, crank", "凸包: wheel"):
+            self.assertIn(words, text)
+        for words in ("Collisions", "Parts of a mechanism", "The base", "Joint ratios", "Rigid", "Driver held", " parts"):
+            self.assertNotIn(words, text)
+
+
+class ExternalReplayTest(BrowserCase):
+    """The motion of another solver, never mistaken for the engine of the page."""
+
+    BADGE = "document.getElementById('ext-badge').checkVisibility() && document.getElementById('ext-badge').textContent"
+    CRANK = "Array.from(partMatrix(DATA.parts.find(p => p.id === 'crank')))"
+    engine = staticmethod(make_scoped)
+
+    def prepare(self):
+        publish(self.project, "v001", SLEEVE)
+        write_json(self.project, "external_trajectory.json", trajectory())
+
+    def scrub(self, value):
+        self.page.js(f"(() => {{ const s = document.getElementById('ext-scrub'); s.value = {value}; s.dispatchEvent(new Event('input')); }})()")
+
+    def offline(self):
+        self.page("goto", url=Path(export_preview(self.project)["html"]).as_uri() + "?tab=try")
+
+    def test_playback(self):
+        page = self.page
+        self.offline()
+        self.assertFalse(page.js(self.BADGE))
+        self.assertEqual(page.js("document.getElementById('btn-ext-replay').textContent"), "External replay")
+        page("click", sel="#btn-ext-replay")
+        self.assertEqual(page.js(self.BADGE), "External calculation · Planar C++ contact solver")
+        self.assertFalse(page.js("['try-offline', 'btn-try-hand', 'btn-try-rot'].some(id => document.getElementById(id).checkVisibility())"))
+        page.wait("extReplay.t > 0.1")
+        self.scrub(125)  # halfway between the first two frames, which are not evenly spaced
+        self.assertEqual(page.js("[document.getElementById('ext-time').textContent, document.getElementById('ext-play').textContent]"), ["0.25 / 2.00 s", "Play"])
+        half = math.sqrt(0.5)
+        np.testing.assert_allclose(page.js(self.CRANK), [half, half, 0, 0, -half, half, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1], atol=1e-5)
+        np.testing.assert_allclose(page.js("Array.from(partMatrix(DATA.parts.find(p => p.id === 'wheel')))"), np.eye(4).ravel(), atol=1e-9)
+        self.assertEqual(page.js("extMarkers().map(m => [m.pos, m.r, m.c])")[0], [[-20, -10, 35], 2, "#22d3ee"])
+        self.scrub(1000)
+        np.testing.assert_allclose(page.js(self.CRANK)[12:15], [40, 0, 0], atol=1e-6)
+        speeds = []
+        for _ in range(4):
+            page("click", sel="#ext-speed")
+            speeds.append(page.js("document.getElementById('ext-speed').textContent"))
+        self.assertEqual(speeds, ["2×", "0.25×", "0.5×", "1×"])
+        page("click", sel="#btn-try-scope")
+        text = page.js(ScopeTest.TEXT)
+        for words in ("External calculation", "Planar C++ contact solver", "2D <planar> approximation", "outside T3 Build", "2.00 s", "Frames"):
+            self.assertIn(words, text)
+        self.assertNotIn("Offline JS", text)
+        self.assertNotIn("older revision", text)
+        page("click", sel="[data-tab=editor]")
+        self.assertFalse(page.js(self.BADGE))
+        self.assertFalse(page.js("extReplay.on"))
+        self.assertEqual(page("logged"), [])
+
+    def test_markers_with_an_id_follow_it(self):
+        frames = [{"t": t, "markers": [{"id": name, "pos": [x, 0, 9]} for name, x in marks]}
+                  for t, marks in ((0, [("a", 0), ("b", 10)]), (1, [("b", 20), ("a", 4), ("c", 50)]), (2, [("a", 6)]))]  # fmt: skip
+        write_json(self.project, "external_trajectory.json", trajectory(frames=frames))
+        self.offline()
+        self.page("click", sel="#btn-ext-replay")
+        for value, places in ((200, {"a": 1.6, "b": 14}), (300, {"a": 2.4, "b": 16, "c": 50}), (1000, {"a": 6})):
+            with self.subTest(value):
+                self.scrub(value)
+                found = self.page.js("Object.fromEntries(extMarkers().map(m => [m.id, m.pos[0]]))")
+                self.assertEqual({k: round(x, 6) for k, x in found.items()}, places)
+
+    def test_markers_are_drawn(self):
+        page = self.page
+        self.offline()
+        page("click", sel="#btn-ext-replay")
+        self.scrub(0)
+        page.js("cam.goal = null")
+        x, y = self.screen([-20, 0, 40])
+        color = page.js(f"""new Promise(done => requestAnimationFrame(() => {{
+          const r = canvas.getBoundingClientRect(), k = canvas.width / r.width, px = new Uint8Array(4);
+          gl.readPixels(({x} - r.left) * k, canvas.height - ({y} - r.top) * k, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); done([...px]); }}))""")
+        self.assertGreater(min(color[1], color[2]), color[0] + 40, color)
+
+    def test_live_engine_stops_and_returns(self):
+        page = self.page
+        self.open("try")
+        page.wait("mj.on")
+        page("click", sel="#btn-ext-replay")
+        self.assertFalse(page.js("mj.on || mj.connecting"))
+        wait_for(lambda: not FakeEngine.made[0].clients, what="stream closed by the replay")
+        page.js("startPhysics(true)")
+        self.assertFalse(page.js("mj.connecting"), "no engine starts during a replay")
+        self.scrub(500)
+        x, y = self.screen([15, 0, 9])
+        page("mouse", do="move", args=[x, y])
+        page("mouse", do="down", args=[])
+        page("mouse", do="move", args=[x + 30, y])
+        page("mouse", do="up", args=[])
+        self.assertEqual(FakeEngine.made[0].commands, [])
+        page("click", sel="#btn-ext-replay")
+        page.wait("mj.on")
+        self.assertFalse(page.js(self.BADGE))
+        self.assertFalse(page.js("tryRotateMode"))
+
+    def test_import_reaches_an_open_studio(self):
+        (self.project / "external_trajectory.json").unlink()
+        self.open("try")
+        self.assertIsNone(self.page.js("document.getElementById('btn-ext-replay')"))
+        write_json(self.project, "external_trajectory.json", trajectory())
+        self.open("try")
+        self.page("click", sel="#btn-ext-replay")
+        self.assertIn("Planar C++", self.page.js(self.BADGE))
+
+    def test_old_result_in_japanese_on_a_phone(self):
+        page = self.page
+        self.addCleanup(page, "size", width=1100, height=720)
+        page("size", width=390, height=844)
+        for name, title, words in (("v002", "Mock crank", ("External calculation · ", " · older revision")), ("v003", "歯車ハンドル", ("外部計算 · ", " · 旧リビジョン"))):
+            with self.subTest(title):
+                publish(self.project, name, SLEEVE, title=title)
+                self.offline()
+                # The model and its markers stay between the badge and the bar at the bottom, along the whole path.
+                page.wait("""(() => { const w = canvas.clientWidth, h = canvas.clientHeight, bar = document.getElementById('live-bar');
+                  const vp = M4.mul(M4.persp(FOV, w / h, 0.5, 9999), M4.lookAt(getEye(), cam.target, [0,0,1]));
+                  return !cam.goal && extBodies().every(([v, m]) => { for (let i = 0; i < v.length; i += 3) {
+                    const [x, y] = project2D(vp, matPt(m, v.slice(i, i + 3)), w, h);
+                    if (x < 0 || x > w || y < bar.offsetTop + bar.offsetHeight || y > document.getElementById('dock-wrap').offsetTop) return false; } return true; }); })()""")
+                fits = """['stage-tr', 'dock-wrap', 'ext-play', 'dock-change', 'live-bar', 'drawer'].every(id => { const r = document.getElementById(id).getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth; })
+                  && document.getElementById('stage-tr').offsetHeight < 45 && document.querySelector('#dock-wrap .try-hud').offsetHeight < 60"""
+                self.assertTrue(page.js("document.getElementById('stage-tr').getBoundingClientRect().left >= 0"))
+                page("click", sel="#btn-ext-replay")
+                self.assertEqual(page.js(self.BADGE), "Planar C++ contact solver".join(words))
+                page("click", sel="#btn-try-scope")
+                self.assertTrue(page.js(fits), page.js("['stage-tr', 'ext-play', 'dock-change', 'live-bar', 'drawer'].map(id => JSON.stringify(document.getElementById(id).getBoundingClientRect()))"))
+                self.assertTrue(page.js("document.querySelector('#calc-external .calc-stale').checkVisibility()"))
 
 
 class OrderPolicyTest(unittest.TestCase):

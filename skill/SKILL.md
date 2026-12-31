@@ -4,7 +4,7 @@ description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it
 license: Apache-2.0
 compatibility: "Python 3.9+ CLI and WebGL 2 browser (isolated Python 3.12 engine via uv for CadQuery, Manifold3D, gmsh + scikit-fem, MuJoCo 4.2; optional Sculta, ngspice, Rust t3-pcb, clang/rustc, and EasyEDA Pro bridge)."
 metadata:
-  version: "0.4.0"
+  version: "0.5.0"
 ---
 
 # T3 Build — Design it · Try it · Build it
@@ -81,6 +81,7 @@ After every `build` (**always run `verify` + open BOTH the sidebar Studio AND in
 | Turn the mechanism, or test a fall | `physics DIR --mode mechanism` / `--mode drop` | Refreshes `t3_preview.html` |
 | Test whether loose objects are moved, held or stuck | `physics DIR --mode contact-trial` | Refreshes `t3_preview.html` |
 | Hand geometry to an external solver | `section DIR --plane XZ --svg cut.svg` | JSON and SVG in mm |
+| Replay the motion that an external solver computed | `trajectory DIR --file run.json --source "NAME"` | Studio: `Try it` → `External replay` |
 | See it yourself without a browser | `sculta render DIR` | Open the PNG |
 | Get a dimensioned drawing | `sculta draw DIR [--part ID]` | SVG in mm |
 | Get another format | `sculta convert DIR --to glb,usdz,blend` | |
@@ -113,16 +114,24 @@ t3build physics DIR --mode mechanism --torque 0.0002  # N·m, or N if the driver
 
 **Scope: read it before you quote a number.** Every physics answer has a `scope` with the input, the body model, the contact pairs and `limitations`. A metric listed in `scope.notEvaluated` was not computed. Its `0` is **no result**: never report `0 N` contact force of a fixed-base mechanism as "no contact" or "passed". Tell the person what was left out. In the studio, `Scope` in `Try it` shows the same, and a click on a joint there or in `Editor` highlights all parts that it moves.
 
-**Contact trial.** Sets loose rigid probes (sphere, box or capsule) against the parts while the drive turns, for grippers, rollers, chutes, cams and latches. Read `contactTrial`: contact force and end position of each probe, and which ones were `captured`, which means at rest inside the zone.
+**Contact trial.** Sets loose rigid probes (sphere, box or capsule) against the parts while the drive turns, for grippers, rollers, chutes, cams and latches. Read `contactTrial`: end position of each probe, which ones were `captured`, which means at rest inside the zone, and two forces: `maxPartContactForceN` comes from the CAD parts, `maxFloorContactForceN` only from the floor. A floor force says nothing about the parts; `touchedByPart` tells whether they met at all.
 
 ```sh
 t3build physics DIR --mode contact-trial --rpm 60 --probe-shape sphere --probe-size 4 --probe-pos 0 20 10 --zone -10 -10 0 10 10 20 --sweep-phases 8
+t3build physics DIR --mode contact-trial --rpm 60 --probe-count 24 --probe-region -30 -30 40 30 30 60 --probe-seed 1 --zone -10 -10 0 10 10 20 --zone-part cup
 ```
 
 - **Pass `--probe-pos` outside the CAD parts** so the probe does not start embedded in a base or housing (without it, one probe is placed on the floor below the moving parts, which triggers a penetration warning if a solid sits there). Repeat `--probe-pos` for several probes. `--zone` is the box that they should reach. `--sweep-phases 8` repeats the trial from 8 start angles, because one lucky angle proves little. `--travel-speed` and `--travel-dir` move the whole assembly.
-- Probes and parts are rigid, and each part collides as its **convex hull**: holes, pockets and gaps are filled. `scope.limitations` names the parts where that matters. If the object must enter a gap, model its two sides as separate parts. Bending, squeezing and wear are not simulated, so a trial compares designs and does not replace a test print.
+- **Many probes**: `--probe-count N` (1 to 64) with `--probe-region` scatters them over free places in a box. The same `--probe-seed` gives the same places, so two designs can be compared.
+- **Moving target**: `--zone-part ID` fixes the zone to a part, for a cup, drawer or drum that moves. Give the box where the part stands in the model.
+- **Collision shape**: `--collision auto`, the default here, follows the real surface of concave parts as an SDF, so probes enter holes, pockets and channels. `sdf` does that for every part, `hull` fills all cavities and is faster. A part that is not watertight falls back to its hull with a warning. `scope.contacts.collisionShapes` lists the parts under `sdf` and `hull`; the other modes use `hull` unless you ask.
+- Probes and parts are rigid. Bending, squeezing and wear are not simulated, so a trial compares designs and does not replace a test print.
 
 **Cross-section.** `section DIR --plane XY|YZ|XZ --offset MM` cuts the assembly and writes closed outlines, joint axes, pivots and part transforms in mm as JSON, with `--svg FILE` also as a drawing. The answer only sums up each part; the outlines are in the file `output`. Use `--normal` and `--origin` for any other plane and `--part ID` for single parts. Give the file to an external solver for what `notEvaluated` lists.
+
+**External trajectory.** `trajectory DIR --file run.json --source "NAME" --notes "ASSUMPTIONS"` imports what your own C++, Python, DEM or multibody solver computed: poses of parts by ID and optional sphere markers per frame ([format](docs/API-REFERENCE.md#external-trajectory)). `Try it` then offers `External replay` with play, scrub and speed, always under the badge `External calculation · NAME`. T3 Build did not compute or verify that motion: say so, and never report it as a MuJoCo result. Put known simplifications into `--notes`; `Scope` shows them.
+
+**Results belong to one revision.** `physics` and `trajectory` store the revision they were made for. After a design change, Studio hides the old inertia and forces, marks an old trajectory, and asks to run them again. Do that before you quote numbers.
 
 **Free parts.** `--mode drop --height 40`, `--mode stability --tilt 15`, `--mode push --force 2 0 0`. Add `--assembled` if the parts are joined. A board inside its case rides along without colliding.
 

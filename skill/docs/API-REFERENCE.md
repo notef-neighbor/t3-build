@@ -42,8 +42,9 @@ CLI: `t3build COMMAND PROJECT [options]`. MCP: `t3build_COMMAND` with `-` writte
 
 | Command | Options | MCP |
 | --- | --- | --- |
-| `physics` | `--mode drop\|stability\|push\|mechanism\|contact-trial` `--height MM` `--tilt DEG` `--force FX FY FZ` `--part ID` `--duration S` `--friction` `--assembled`; for `mechanism`: one of `--flick` `--torque` `--rpm`, and `--free-base`; for `contact-trial`: [below](#contact-trial) | yes, `free_base` |
+| `physics` | `--mode drop\|stability\|push\|mechanism\|contact-trial` `--height MM` `--tilt DEG` `--force FX FY FZ` `--part ID` `--duration S` `--friction` `--assembled`; for `mechanism`: one of `--flick` `--torque` `--rpm`, and `--free-base`; for `contact-trial`: [below](#contact-trial); `--collision auto\|sdf\|hull` | yes, `free_base`, `collision` |
 | `section` | `--plane XY\|YZ\|XZ` `--offset MM` `--normal NX NY NZ` `--origin X Y Z` `--part ID` (repeatable) `--include-reference` `-o FILE.json` `--svg FILE.svg` | `t3build_section`, see [below](#cross-section) |
+| `trajectory` | `--file FILE.json` (required) `--source LABEL` `--notes TEXT` | `t3build_trajectory`, see [below](#external-trajectory) |
 | `live-physics` | `--mode auto\|mechanism\|free` `--free-base` `--assembled` `--port` `--no-browser` `--stop` | yes, `free_base`, `no_browser` defaults to true |
 | `studio` | `--port` `--no-browser` `--stop` | yes, `no_browser` defaults to true |
 
@@ -64,16 +65,18 @@ Every physics answer, `try_physics.json` and `GET /physics/info` carry the same 
 | `mode`, `solver`, `bodyModel` | For example `mechanism`, `MuJoCo 4.2.0`, `rigid` |
 | `input` | `kind`, `value`, `unit` and a readable `summary` of what was asked for |
 | `parts` | IDs under `moving`, `fixed`, `reference` |
-| `contacts` | `evaluated`, `pairs`, and `excluded` as `{"pair","reason"}` |
+| `contacts` | `evaluated`, `pairs`, `excluded` as `{"pair","reason"}`, and `collisionShapes` as `{"sdf":[IDs],"hull":[IDs]}` |
 | `evaluatedMetrics` | Names of the metrics that were computed |
 | `notEvaluated` | Metric → reason. **Its value elsewhere in the answer, such as `max_contact_force_N: 0`, is no result** |
 | `limitations` | Assumptions as sentences |
 
 For a mechanism, `mechanism` and `/physics/info` also have `inertiaEff` with `inertiaEffUnit` (`kg·m²`, or `kg` if the driver slides), `fixedParts` and `referenceParts`. Each entry of `joints` names all parts that move with it in `parts`, with `ratio`, `axis`, `pivotMm`, `massG`, `inertiaUnit` and the share of each part in `partContributions`. `part` is only the first of them.
 
+`try_physics.json` also has the `revision` that it was made for. The page data has `physicsStale` if that is not the revision shown. Studio then leaves its inertia, forces and scope out and asks to run physics again. A running live engine always belongs to the page.
+
 #### Contact trial
 
-`physics PROJECT --mode contact-trial` puts loose rigid probes against the parts. `--flick`, `--torque` and `--rpm` work as for `mechanism`; `--free-base` does not apply. Parts collide as their convex hulls.
+`physics PROJECT --mode contact-trial` puts loose rigid probes against the parts. `--flick`, `--torque` and `--rpm` work as for `mechanism`; `--free-base` does not apply.
 
 | CLI | MCP | Default |
 | --- | --- | --- |
@@ -87,12 +90,20 @@ For a mechanism, `mechanism` and `/physics/info` also have `inertiaEff` with `in
 | `--travel-speed MM/S` | `travel_speed_mm_s` | `0` |
 | `--travel-dir DX DY DZ` | `travel_dir` | `1 0 0` |
 | `--settle-speed MM/S` | `settle_speed_mm_s` | `5` |
+| `--zone-part ID` | `target_zone_part` | none: the zone stands still. Otherwise it moves with this part |
+| `--probe-region X1 Y1 Z1 X2 Y2 Z2` | `probe_region_mm` | none. Box in which scattered probes get free places, in addition to `--probe-pos` |
+| `--probe-count N` | `probe_count` | `8` with a region, `1` to `64` |
+| `--probe-seed N` | `probe_seed` | `0`. The same seed gives the same places |
+| `--collision auto\|sdf\|hull` | `collision` | `auto`, in all other modes `hull` |
+
+`sdf` follows the real surface, so holes, pockets and gaps stay open. `hull` fills them. `auto` takes SDF for concave parts and the hull for the rest. A part that is not watertight collides as its hull and gives a warning.
 
 ```sh
 t3build physics builds/gripper --mode contact-trial --rpm 30 --probe-shape box --probe-size 8 8 8 --probe-pos 0 0 12 --zone -20 -20 0 20 20 30 --sweep-phases 6
+t3build physics builds/hopper --mode contact-trial --rpm 30 --probe-count 32 --probe-region -20 -20 60 20 20 90 --probe-seed 3 --collision auto
 ```
 
-The answer has `contactTrial.trials`, one entry per start angle, with `maxContactForceN`, `endMm`, `inZone` and `captured` for each probe. A probe is captured if it ends inside the zone slower than `--settle-speed`. Positions over time (`trajectoryMm`) are only in `try_physics.json`.
+The answer has `contactTrial.trials`, one entry per start angle, with `endMm`, `inZone`, `captured`, `touchedByPart` and three peak forces for each probe: `maxPartContactForceN` from CAD parts, `maxFloorContactForceN` from the floor, and `maxContactForceN` from anything, other probes included. `summary` has the same forces over all trials and `touchedProbes`. A probe is captured if it ends inside the zone slower than `--settle-speed`, measured relative to the part given as `--zone-part`. Positions over time (`trajectoryMm`) are only in `try_physics.json`.
 
 #### Cross-section
 
@@ -113,6 +124,29 @@ The file has `contours_2d_mm` and `contours_3d_mm` per part. The answer leaves t
 
 ```sh
 t3build section builds/gears --plane XZ --offset 4 -o section.json --svg section.svg
+```
+
+MCP refuses an argument that a tool does not have, for example `offset` instead of `offset_mm`, and lists the accepted ones.
+
+#### External trajectory
+
+`trajectory` checks the result of another solver and stores it as `PROJECT/external_trajectory.json` with the current `revision`. In Studio, `Try it` → `External replay` plays it with a scrubber and 0.25× to 2× speed. The live engine stops meanwhile, and the badge `External calculation · SOURCE` stays visible. T3 Build does not verify the motion.
+
+```json
+{"format": "t3build-trajectory-v1", "units": "mm", "source": "Planar contact solver", "notes": "2D approximation",
+ "frames": [
+   {"t": 0.0, "parts": {"body": {"origin": [0, 0, 0], "quat": [1, 0, 0, 0]}}, "markers": [{"pos": [3, -35, 0.5], "radius": 0.5, "color": "#f59e0b"}]},
+   {"t": 0.1, "parts": {"body": {"origin": [5, 0, 0], "quat": [1, 0, 0, 0]}}, "markers": [{"pos": [4, -35, 0.5], "radius": 0.5, "color": "#f59e0b"}]}
+ ]}
+```
+
+- `units` is `mm` (default) or `m`. `t` is in seconds; without it the frames are `dt_s` apart, default 1/30. Poses between two frames are interpolated, so the frames need not be evenly spaced.
+- `parts` maps part IDs to their motion away from the design position: `quat` (w, x, y, z) turns the part around the origin of the model, `origin` in mm then moves it. Name a moving part in every frame. Parts that a frame leaves out stand where they are designed.
+- `markers` (or `probes`) are spheres for particles, probes or contact points: center `pos`, `radius` (default 1 mm), `color` as `#rrggbb`, or only `[x, y, z]`. With an `id` they may change their order and number between frames.
+- `--source` and `--notes` replace those of the file. At most 25 MB and 2000 frames are read, and 600 are kept for playback. The answer has `warnings`, for example for part IDs that the project does not have.
+
+```sh
+t3build trajectory builds/hopper --file run.json --source "Planar contact solver" --notes "2D approximation, no friction at the walls"
 ```
 
 ### EasyEDA (§2.4)
@@ -226,6 +260,13 @@ The routes behind the tabs `PCB` and `Sculta`. Bodies are JSON objects; `*` is r
 curl -X POST -d '{"heights":{"U1":3.2},"rebuild":true}' http://127.0.0.1:PORT/easyeda/update-heights
 # {"ok":true,"updated":["U1"],"summary":{…},"built":"v002","printWarnings":[]}
 ```
+
+## Changes in 0.5.0 (2026-12-31)
+
+- New: `trajectory` and `t3build_trajectory`, `External replay` in Studio. `physics` has `--collision`, `--zone-part`, `--probe-count`, `--probe-region` and `--probe-seed`, and reports forces from parts and from the floor separately.
+- Changed: `contact-trial` collides concave parts with their real surface. `--collision hull` gives the former behavior. MCP tools refuse unknown arguments instead of ignoring them.
+- Studio: results of another revision are no longer shown as current. The page data has `physicsStale`, `externalTrajectory` and `externalTrajectoryStale`. `Scope` is Japanese on a Japanese page.
+- Nothing was removed.
 
 ## Changes in 0.4.0 (2026-12-31)
 

@@ -201,6 +201,30 @@ TOOLS = [
                     "type": "number",
                     "description": "contact-trial: a probe slower than this inside the zone counts as captured (default 5).",
                 },
+                "collision": {
+                    "type": "string",
+                    "enum": ["auto", "sdf", "hull"],
+                    "description": (
+                        "Collision shape of the parts: sdf keeps holes and pockets, hull fills them, auto takes sdf only for "
+                        "concave parts. Default: auto for contact-trial, hull for the other modes."
+                    ),
+                },
+                "target_zone_part": {
+                    "type": "string",
+                    "description": "contact-trial: part ID whose moving coordinate frame target_zone_mm belongs to (default: fixed in space).",
+                },
+                "probe_count": {
+                    "type": "integer",
+                    "description": "contact-trial: number of probes to scatter in probe_region_mm (1 to 64, default 8), in addition to probe_positions_mm.",
+                },
+                "probe_region_mm": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 6,
+                    "maxItems": 6,
+                    "description": "contact-trial: box [x1, y1, z1, x2, y2, z2] in mm in which the scattered probes get free places.",
+                },
+                "probe_seed": {"type": "integer", "description": "contact-trial: same seed, same scatter (default 0)."},
             },
             "required": ["project"],
         },
@@ -238,6 +262,24 @@ TOOLS = [
                 "svg_output": {"type": "string", "description": "Optional SVG file path."},
             },
             "required": ["project"],
+        },
+    },
+    {
+        "name": "t3build_trajectory",
+        "description": (
+            "Import the motion that an external solver computed (C++, Python, DEM, multibody or any other) for 3D replay in "
+            "Studio. The JSON file has poses of parts by ID and optional markers for each frame. `Try it` then offers "
+            "`External replay` under the badge `External calculation`, so that nobody takes it for a MuJoCo result."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "file": {"type": "string", "description": "Trajectory JSON file."},
+                "source": {"type": "string", "description": "Name of the solver, shown during the replay."},
+                "notes": {"type": "string", "description": "Assumptions and limits of the calculation, shown in Scope."},
+            },
+            "required": ["project", "file"],
         },
     },
     {
@@ -630,6 +672,7 @@ TOOLS = [
     },
 ]
 REQUIRED = {t["name"]: t["inputSchema"].get("required", []) for t in TOOLS}
+PROPERTIES = {t["name"]: t["inputSchema"]["properties"] for t in TOOLS}
 
 
 def _run_cli(argv):
@@ -676,6 +719,9 @@ def _dispatch(name, args):
     if args is not None and not isinstance(args, dict):
         return {"isError": True, "content": [{"type": "text", "text": "Invalid arguments: expected a JSON object"}]}
     a = args or {}
+    unknown = [key for key in a if key not in PROPERTIES.get(name, a)]
+    if unknown:
+        return _refuse(f"Unknown argument for {name}: {', '.join(map(str, unknown))}. Accepted: {', '.join(PROPERTIES[name])}")
     missing = [key for key in REQUIRED.get(name, []) if not a.get(key)]
     if missing:
         text = f"Missing argument: {', '.join(missing)}"
@@ -711,7 +757,7 @@ def _dispatch(name, args):
     if name == "t3build_verify":
         return _run_cli(["verify", proj, *_options(a, ("version",))])
     if name == "t3build_physics":
-        values = ("mode", "height", "tilt", "part", "duration", "friction", "torque", "rpm")
+        values = ("mode", "height", "tilt", "part", "duration", "friction", "torque", "rpm", "collision", "probe_count", "probe_seed")
         cmd = ["physics", proj, *_options(a, values, ("assembled", "flick", "free_base"))]
         if a.get("force") is not None:
             force = a["force"]
@@ -724,7 +770,7 @@ def _dispatch(name, args):
             cmd += ["--force", *[f"{x:.9f}" for x in nums]]  # argparse takes -1e-05 for an option
         for flag, key in (
             ("probe-shape", "probe_shape"), ("probe-mass", "probe_mass_g"), ("probe-friction", "probe_friction"),
-            ("sweep-phases", "sweep_phases"), ("travel-speed", "travel_speed_mm_s"), ("settle-speed", "settle_speed_mm_s"),
+            ("zone-part", "target_zone_part"), ("sweep-phases", "sweep_phases"), ("travel-speed", "travel_speed_mm_s"), ("settle-speed", "settle_speed_mm_s"),
         ):
             if a.get(key) is not None:
                 cmd.append(f"--{flag}={a[key]}")
@@ -737,7 +783,9 @@ def _dispatch(name, args):
                 raise ValueError("Invalid probe_positions_mm: expected a list of [x, y, z]")
             for start in starts:
                 cmd += _numbers("--probe-pos", "probe_positions_mm", start, (3,))
-            for flag, key, count in (("--zone", "target_zone_mm", 6), ("--travel-dir", "travel_dir", 3)):
+            for flag, key, count in (
+                ("--zone", "target_zone_mm", 6), ("--probe-region", "probe_region_mm", 6), ("--travel-dir", "travel_dir", 3),
+            ):
                 if a.get(key) is not None:
                     cmd += _numbers(flag, key, a[key], (count,))
         except ValueError as exc:
@@ -759,6 +807,8 @@ def _dispatch(name, args):
         except ValueError as exc:
             return _refuse(str(exc))
         return _run_cli(cmd)
+    if name == "t3build_trajectory":
+        return _run_cli(["trajectory", proj, *_options(a, ("file", "source", "notes"))])
     if name == "t3build_live_physics":
         cmd = ["live-physics", proj]
         if a.get("stop"):

@@ -303,6 +303,7 @@ function openStepSheet() {
 function switchTab(id) {
   if ((activeTab === 'try' || activeTab === 'circuit') && id !== 'try' && id !== 'circuit') stopPhysics();
   activeTab = id;
+  if (id !== 'try') setExtReplay(false);
   selectJoint(null);
   stopFirmwareTicks();
   resetHand();
@@ -325,6 +326,7 @@ function switchTab(id) {
     tr.innerHTML = (DATA.liveServer ? '<button class="icbtn" id="try-engine"></button>'
       : `<span class="engine-pill" id="try-offline" title="${T('ブラウザ内の簡易計算です。Studio（t3build studio）では MuJoCo で動きます', 'A simple approximation in this page. Studio (t3build studio) runs MuJoCo')}">${T('オフライン物理（近似）', 'Offline JS · approx')}</span>`)
       + '<span class="sep"></span>'
+      + (extTraj ? `<button class="icbtn" id="btn-ext-replay" aria-pressed="false" title="${T('T3 Build の外で計算した動きを再生します', 'Plays a motion that was computed outside T3 Build')}">${T('外部計算<span class="wide-only">再生</span>', 'External<span class="wide-only"> replay</span>')}</button>` : '')
       + `<button class="icbtn" id="btn-try-scope" aria-controls="drawer" aria-expanded="false" title="${T('何を計算し、何を計算していないか', 'What is calculated and what is not')}">${T('計算範囲', 'Scope')}</button>`
       + `<button class="icbtn" id="btn-try-resetview" title="Reset camera view">Reset<span class="wide-only"> view</span></button>`
       + `<button class="icbtn ${handOn?'active':''}" id="btn-try-hand" title="Show 3D hand on desk" aria-label="Hand">✋<span class="wide-only"> Hand</span></button>`
@@ -335,8 +337,13 @@ function switchTab(id) {
     });
     drawerOpen = false;
     renderEngineToggle();
+    renderExtState();
+    document.getElementById('btn-ext-replay')?.addEventListener('click', () => setExtReplay(!extReplay.on));
     document.getElementById('btn-try-scope').addEventListener('click', () => showScope(!drawerOpen));
-    document.getElementById('btn-try-resetview').addEventListener('click', resetTryView);
+    document.getElementById('btn-try-resetview').addEventListener('click', () => {
+      if (!extReplay.on) return resetTryView();
+      setView('iso'); frameAroundPanel(extBodies());
+    });
     document.getElementById('btn-try-hand').addEventListener('click', e => {
       handOn = !handOn;
       e.currentTarget.classList.toggle('active', handOn);
@@ -435,6 +442,76 @@ const METRIC_NAMES = {
 const metricName = key => METRIC_NAMES[key] ? T(...METRIC_NAMES[key])
   : key.replace(/_/g, ' ').replace(/([a-z])([A-Z])/g, (_, a, b) => `${a} ${b.toLowerCase()}`).replace(/^./, c => c.toUpperCase());
 const pairName = p => typeof p === 'string' ? p.replace(/<->/g, '×') : Array.isArray(p) ? p.join(' × ') : Array.isArray(p?.pair) ? p.pair.join(' × ') : typeof p?.pair === 'string' ? pairName(p.pair) : '';
+// The physics engine words its scope in English. The page knows those sentences in Japanese, and leaves any other text as it is.
+const SCOPE_NOUNS_JA = {
+  'mechanism parts': '機構の部品', parts: '部品', part: '部品', base: 'ベース', floor: '床', 'moving parts': '動く部品', 'fixed parts': '固定部品',
+  probes: 'プローブ', probe: 'プローブ', 'CAD parts': 'CAD 部品', 'dynamic parts': '動く部品', 'reference parts': '参照部品', everything: 'すべて',
+};
+const SCOPE_JA = {
+  'Rigid bodies only: parts never bend, compress, wear or break.': '剛体だけを計算します。部品は曲がらず、縮まず、摩耗も破損もしません。',
+  'Joints follow their designed ratios exactly: no backlash, bearing friction or motor limits.': '関節は設計どおりの比で正確に動きます。ガタ、軸受の摩擦、モーターの限界は含みません。',
+  'The driver slides and has no speed of rotation.': '駆動は直動なので、回転数はありません。',
+  'Joint ratios only. Teeth, surfaces and stops made of geometry do not touch.': '関節の比だけで動きます。歯、面、形状で作ったストッパーは接触しません。',
+  'Parts of a mechanism move through each other. Only joint ratios couple them.': '機構の部品どうしはすり抜けます。関節の比だけで連動します。',
+  'Floor contact covers the whole assembly on its free base, moving parts included.': '床との接触は、固定していないベースに載った全体（動く部品を含む）で計算します。',
+  'The base is fixed in space and there is no floor.': 'ベースは空間に固定され、床はありません。',
+  'Collisions are off with a fixed base. The reported 0 is not a measurement.': 'ベース固定では衝突を計算しません。表示される 0 は測定値ではありません。',
+  'The base is fixed in space and cannot tip.': 'ベースは空間に固定され、倒れません。',
+  'Joint ratios only, so that hubs and shafts that overlap do not eject each other.': '関節の比だけで動かします。重なったハブと軸が弾き合うのを防ぐためです。',
+  'The assembly is held at its height in the design.': '全体は設計した高さに保たれます。',
+  'Only probes collide. CAD parts pass through each other.': '衝突するのはプローブだけです。CAD 部品どうしはすり抜けます。',
+  'The assembly is held upright and cannot tip.': '全体は直立に保たれ、倒れません。',
+  'No target_zone_mm was given.': '目標範囲（target_zone_mm）が指定されていません。',
+  'The drive for a set rpm gives at most 400 × inertiaEff. A heavy probe slows or stalls it, see finalRpm. Give a torque to model a motor.': '回転数を指定した駆動の力は最大で 400 × inertiaEff です。重いプローブでは遅くなるか止まります（finalRpm を参照）。モーターを再現するにはトルクを指定してください。',
+  'Probes are rigid stand-ins with a small rolling resistance. No soft or foam compression, no adhesion and no elastic deformation of several bodies.': 'プローブは、わずかな転がり抵抗を持つ剛体の代用品です。柔らかい物や発泡材の圧縮、粘着、複数の物体の弾性変形は計算しません。',
+  'The target zone stays in place while the assembly travels.': '全体が移動しても、目標範囲は動きません。',
+  'The assembled parts form one rigid group.': '組み立てた部品を 1 つの剛体として扱います。',
+  'There is only one physical part.': '実体のある部品は 1 つだけです。',
+  'Joints are ignored here. Use mode mechanism to move them.': 'ここでは関節を無視します。動かすには mechanism モードを使ってください。',
+  'Reference parts are only shown. They have no mass and no contact.': '参照部品は表示だけです。質量も接触もありません。',
+  'The solver is rigid-body only. Use d.stress() for the load on a single part.': 'この計算は剛体だけです。部品 1 つの荷重は d.stress() で計算してください。',
+  'MuJoCo collides the convex hull of each part. Holes, pockets and gaps are filled.': 'MuJoCo は各部品の凸包で衝突を計算します。穴、くぼみ、すき間は埋まった形になります。',
+  'Contact forces are the largest at a single contact point. A flat face shares its load over several. max_contact_force_N and maxContactForceN include the floor and other probes, maxPartContactForceN only counts CAD parts.': '接触力は 1 つの接触点での最大値です。平らな面では荷重が複数の点に分かれます。max_contact_force_N と maxContactForceN は床や他のプローブとの接触も含み、maxPartContactForceN は CAD 部品との接触だけです。',
+  'Convex parts collide as their convex hull, which is their real shape.': 'くぼみの無い部品は凸包で衝突を計算します。実際の形と同じです。',
+  'Grab, flick, drive and tilt by hand': '手でつかむ・はじく・駆動する・傾ける', 'Grab, flick, drop and tilt by hand': '手でつかむ・はじく・落とす・傾ける',
+};
+const SCOPE_SHAPES_JA = { sphere: '球', box: '箱', capsule: 'カプセル' };
+// Sentences with part names or numbers in them. The summary of the input joins several with a comma.
+const NUM = '(-?[\\d.]+(?:e[-+]?\\d+)?)';
+const SCOPE_JA_FORMS = [
+  [/^The hull is clearly larger than the real shape of: (.+)\.$/, m => `凸包が実際の形より明らかに大きい部品: ${m[1]}。`],
+  [/^Exact rigid-body SDF collision keeps the holes, pockets and gaps open in: (.+)\.$/, m => `穴、くぼみ、すき間を残した正確な形（SDF）で衝突を計算する部品: ${m[1]}。`],
+  [/^Convex hull collision fills the holes, pockets and gaps of: (.+)\.$/, m => `穴、くぼみ、すき間が凸包で埋まる部品: ${m[1]}。`],
+  [RegExp(`^Final speeds are the mean over the last ${NUM} ms\\.$`), m => `最後の速さは、終わりの ${m[1]} ms の平均です。`],
+  [/^The target zone moves with (.+), and a probe settles relative to that part\.$/, m => `目標範囲は ${m[1]} と一緒に動きます。プローブが静止したかどうかも、その部品を基準に見ます。`],
+  [/^target zone moves with ([^,]+)/, m => `目標範囲は ${m[1]} と一緒に動く`],
+  [/^One flick of the driver/, () => '駆動を 1 回はじく'],
+  [RegExp(`^Driver held at ${NUM} rpm`), m => `駆動を ${m[1]} rpm に保つ`],
+  [RegExp(`^Constant ${NUM} (N·m|N) on the driver`), m => `駆動に一定の ${m[1]} ${m[2]}`],
+  [RegExp(`^assembly travels at ${NUM} mm/s`), m => `全体が ${m[1]} mm/s で移動`],
+  [/^(\d+) (sphere|box|capsule) probes?/, m => `${SCOPE_SHAPES_JA[m[2]]}のプローブ ${m[1]} 個`],
+  [/^(\d+) start phases/, m => `開始角度 ${m[1]} 通り`],
+  [RegExp(`^Dropped from ${NUM} mm`), m => `高さ ${m[1]} mm から落下`],
+  [RegExp(`^Standing on a floor tilted by ${NUM}°`), m => `${m[1]}° 傾いた床に置く`],
+  [RegExp(`^Pushed with ${NUM}, ${NUM}, ${NUM} N on (all parts|[^,]+)`), m => `${m[4] === 'all parts' ? 'すべての部品' : m[4]} を ${m[1]}, ${m[2]}, ${m[3]} N で押す`],
+  [RegExp(`^gravity tilted by ${NUM}°`), m => `重力を ${m[1]}° 傾ける`],
+  [RegExp(`^pushed with ${NUM}, ${NUM}, ${NUM} N`), m => `${m[1]}, ${m[2]}, ${m[3]} N で押す`],
+];
+function scopeText(text) {
+  if (!JAPANESE || typeof text !== 'string') return text;
+  if (SCOPE_JA[text]) return SCOPE_JA[text];
+  const said = [];
+  for (let rest = text; rest;) {
+    const [form, m] = SCOPE_JA_FORMS.map(([re, say]) => [say, rest.match(re)]).find(([, m]) => m) || [];
+    if (!m) return text;
+    said.push(form(m));
+    const after = rest.slice(m[0].length);
+    if (after && !after.startsWith(', ')) return text;
+    rest = after.slice(2);
+  }
+  return said.join('、') || text;
+}
+const scopePair = pair => JAPANESE ? pair.split(' × ').map(name => SCOPE_NOUNS_JA[name] || name).join(' × ') : pair;
 function inertiaText({ value, unit }) {
   const size = Math.abs(value);
   return `${size && (size < 1e-3 || size >= 1e4) ? value.toExponential(2) : String(Number(value.toPrecision(3)))} ${unit}`.trim();
@@ -465,27 +542,64 @@ const SCOPE_FROM = {
   run: () => T(`前回の実行（${lastRun.mode || 'physics'}）。この画面の動きは Offline JS の近似です`, `Last run (${lastRun.mode || 'physics'}). The motion on this page is an Offline JS approximation`),
   page: () => T('このページ内の簡易計算', 'A simple approximation in this page'),
 };
+const staleNote = text => `<p class="calc-stale" role="note">${text}</p>`;
+function renderExternalPanel(el) {
+  const row = (name, value) => `<div class="kv"><span>${name}</span><b>${esc(value)}</b></div>`, moved = extTraj.animatedParts || [];
+  el.innerHTML = `
+    <div class="drawer-scroll calc-panel">
+      <section class="calc-card" id="calc-external">
+        <h3>${T('外部計算', 'External calculation')}</h3>
+        <p class="calc-from">${T('物理は T3 Build の外で計算されました。この画面は取り込んだ結果を再生するだけで、内容は検証していません。', 'Physics was computed outside T3 Build. This page only replays the imported result and has not verified it.')}</p>
+        ${DATA.externalTrajectoryStale ? staleNote(T('この結果は旧リビジョンのものです。今の形とは合わないことがあります。計算し直して取り込んでください。', 'This result is from an older revision and may not fit the parts shown. Run the solver again and import the new result.')) : ''}
+        ${row(T('計算元', 'Solver'), extTraj.source || T('名称なし', 'Unnamed solver'))}
+        ${row(T('長さ', 'Duration'), `${Number(extTraj.durationS ?? extSpan).toFixed(2)} s`)}
+        ${row(T('フレーム', 'Frames'), `${extTraj.frames.length}${extTraj.sourceFrameCount > extTraj.frames.length ? T(`（元は ${extTraj.sourceFrameCount}）`, ` of ${extTraj.sourceFrameCount}`) : ''}`)}
+        ${row(T('マーカー', 'Markers'), extTraj.markerCount ?? (extTraj.frames[0].markers || []).length)}
+        ${extTraj.notes ? `<h4>${T('計算の前提（計算元の記載）', 'Notes from the solver')}</h4><p class="calc-from">${esc(extTraj.notes)}</p>` : ''}
+        ${moved.length ? `<h4>${T('動く部品', 'Animated parts')}</h4><span class="joint-parts">${moved.map(id => partChip(id)).join('')}</span>` : ''}
+      </section>
+    </div>`;
+  wireSheetHandle(el);
+}
+// What each collision shape stands for, and the contact forces of a contact trial of this very design.
+function shapesHtml(shapes) {
+  const names = { sdf: T('凹形状 SDF', 'SDF (concave)'), hull: T('凸包', 'Hull') };
+  return Object.entries(names).filter(([key]) => shapes?.[key]?.length)
+    .map(([key, name]) => `<li><b>${name}:</b> ${shapes[key].map(esc).join(', ')}</li>`).join('');
+}
+function trialForcesHtml() {
+  const trial = lastRun?.contactTrial;
+  if (!trial || mj.on) return '';
+  const value = key => [trial.summary?.[key], trial[key], lastRun[key]].find(Number.isFinite);
+  const rows = [['maxPartContactForceN', T('部品との接触力（最大）', 'Peak force from parts')], ['maxFloorContactForceN', T('床との接触力（最大）', 'Peak force from floor')]]
+    .filter(([key]) => value(key) !== undefined).map(([key, name]) => `<div class="kv" data-force="${key}"><span>${name}</span><b>${Number(value(key).toPrecision(3))} N</b></div>`).join('');
+  return rows ? `<h4>${T('プローブにかかった力', 'Forces on the probes')}</h4>${rows}` : '';
+}
 function renderScopePanel(el) {
+  if (extReplay.on) return renderExternalPanel(el);
   const { from, scope } = shownScope(), contacts = scope.contacts || {}, info = jointInfo();
   const solver = String(scope.solver || 'MuJoCo').replace(/^(MuJoCo \d+\.\d+)\.\d+$/, '$1') + (from === 'page' ? T('（近似）', ' (approx)') : '');
   const body = !scope.bodyModel || scope.bodyModel === 'rigid' ? T('剛体', 'Rigid bodies') : scope.bodyModel;
   const pairs = (contacts.pairs || []).map(pairName).filter(Boolean), excluded = contacts.excluded || [], notRun = Object.entries(scope.notEvaluated || {});
   // The live engine names a result twice: as in a recorded run and as in its state.
   const skipped = notRun.filter(([key], i) => notRun.findIndex(([k]) => metricName(k) === metricName(key)) === i);
-  const reasons = excluded.map(x => `<li><b>${esc(pairName(x))}</b>${x.reason ? ` ${esc(x.reason)}` : ''}</li>`).join('');
+  const reasons = excluded.map(x => `<li><b>${esc(scopePair(pairName(x)))}</b>${x.reason ? ` ${esc(scopeText(x.reason))}` : ''}</li>`).join(''), shapes = shapesHtml(contacts.collisionShapes);
   el.innerHTML = `
     <div class="drawer-scroll calc-panel">
       <section class="calc-card" id="calc-scope">
         <h3>${T('計算範囲', 'Calculation scope')}</h3>
         <p class="calc-from">${esc(SCOPE_FROM[from]())}</p>
+        ${physOutdated() ? staleNote(T('前回の物理結果は旧リビジョンです。最新の慣性を見るには物理を再実行してください。', 'Last physics run is from an older revision. Re-run physics to refresh inertia and metrics.')) : ''}
         <div class="kv"><span>${T('エンジン', 'Engine')}</span><b>${esc(solver)} · ${esc(body)}</b></div>
-        <div class="kv"><span>${T('入力', 'Input')}</span><b>${esc(scope.input?.summary || '–')}</b></div>
+        <div class="kv"><span>${T('入力', 'Input')}</span><b>${esc(scopeText(scope.input?.summary) || '–')}</b></div>
         <div class="kv"><span>${T('接触の組', 'Contact pairs')}</span>${contacts.evaluated ? `<b>${pairs.length || T('あり', 'Evaluated')}</b>` : NOT_EVALUATED()}</div>
-        ${contacts.evaluated && pairs.length ? `<ul class="calc-pairs">${pairs.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}
+        ${contacts.evaluated && pairs.length ? `<ul class="calc-pairs">${pairs.map(p => `<li>${esc(scopePair(p))}</li>`).join('')}</ul>` : ''}
         ${reasons ? `<ul class="calc-why">${reasons}</ul>` : ''}
+        ${shapes ? `<h4>${T('衝突形状', 'Collision shapes')}</h4><ul class="calc-why" id="calc-shapes">${shapes}</ul>` : ''}
+        ${trialForcesHtml()}
         ${skipped.length ? `<h4>${T('計算していないもの', 'Not evaluated')}</h4>${skipped.map(([key, why]) => `
-          <div class="calc-skip" data-metric="${esc(key)}"><div class="kv"><span>${esc(metricName(key))}</span>${NOT_EVALUATED()}</div>${typeof why === 'string' && why ? `<small>${esc(why)}</small>` : ''}</div>`).join('')}` : ''}
-        ${scope.limitations?.length ? `<details class="details-fold"><summary>${T('計算の前提', 'Limitations')}</summary><ul class="calc-why">${scope.limitations.map(x => `<li>${esc(x)}</li>`).join('')}</ul></details>` : ''}
+          <div class="calc-skip" data-metric="${esc(key)}"><div class="kv"><span>${esc(metricName(key))}</span>${NOT_EVALUATED()}</div>${typeof why === 'string' && why ? `<small>${esc(scopeText(why))}</small>` : ''}</div>`).join('')}` : ''}
+        ${scope.limitations?.length ? `<details class="details-fold"><summary>${T('計算の前提', 'Limitations')}</summary><ul class="calc-why">${scope.limitations.map(x => `<li>${esc(scopeText(x))}</li>`).join('')}</ul></details>` : ''}
       </section>
       ${info.joints.length ? `<section class="calc-card" id="calc-joints">
         <h3>${T('関節と連動部品', 'Joints & coupled parts')}</h3>
@@ -794,7 +908,39 @@ function bindChange(message, after = () => {}) {
   });
 }
 
+const secondsText = () => `${extReplay.t.toFixed(2)} / ${extSpan.toFixed(2)} s`;
+function renderReplayDock(wrap) {
+  wrap.innerHTML = `
+    <div class="try-hud ext-hud">
+      <button class="dock-btn" id="ext-play" ${extSpan ? '' : 'disabled'}></button>
+      <input id="ext-scrub" type="range" min="0" max="1000" step="1" value="0" aria-label="${T('再生位置', 'Playback position')}" ${extSpan ? '' : 'disabled'}>
+      <output id="ext-time"></output>
+      <button class="dock-btn" id="ext-speed" title="${T('再生の速さ', 'Playback speed')}"></button>
+      <button class="dock-btn cta" id="dock-change">Change</button>
+    </div>`;
+  document.getElementById('ext-play').addEventListener('click', () => { extReplay.play = !extReplay.play; updateReplayRow(); });
+  document.getElementById('ext-scrub').addEventListener('input', e => {
+    extReplay.play = false; extReplay.t = extSpan * Number(e.target.value) / 1000;
+    updateReplayRow();
+  });
+  document.getElementById('ext-speed').addEventListener('click', () => {
+    extReplay.speed = EXT_SPEEDS[(EXT_SPEEDS.indexOf(extReplay.speed) + 1) % EXT_SPEEDS.length];
+    updateReplayRow();
+  });
+  bindChange(T('直したい部品をタップ', 'Click any part on the model to pin a note'));
+  updateReplayRow();
+}
+function updateReplayRow() {
+  const scrub = document.getElementById('ext-scrub');
+  if (!scrub) return;
+  scrub.value = extSpan ? Math.round(extReplay.t / extSpan * 1000) : 0;
+  scrub.setAttribute('aria-valuetext', secondsText());
+  setText('ext-play', extReplay.play ? T('一時停止', 'Pause') : T('再生', 'Play'));
+  setText('ext-time', secondsText());
+  setText('ext-speed', `${extReplay.speed}×`);
+}
 function renderTryDock(wrap) {
+  if (extReplay.on) return renderReplayDock(wrap);
   const isMech = tryIsMech(), on = mj.on;
   const canDrop = !isMech || (on && mj.info.freeBase);
   const kind = shownDrive(), follows = DATA.parts.some(p => p.motion?.degrees);

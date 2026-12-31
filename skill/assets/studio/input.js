@@ -91,8 +91,9 @@ function freeArea() {
   const shown = drawerOpen, open = shown && !(sheet && d.classList.contains('sheet-collapsed'));
   // Everything that stands at the bottom. A sheet that is folded up still shows its handle.
   const bars = [document.getElementById('dock-wrap'), document.getElementById('mob-step-strip'), ...(shown && sheet ? [d] : [])].filter(el => el.offsetHeight);
+  const bar = document.getElementById('live-bar'), under = extReplay.on && bar.offsetTop >= 50; // on a phone the badge has its own row
   return {
-    open, left: 10, top: 56, right: open && !sheet ? d.offsetLeft - 8 : cssW - 10,
+    open, left: 10, top: under ? bar.offsetTop + bar.offsetHeight + 8 : 56, right: open && !sheet ? d.offsetLeft - 8 : cssW - 10,
     bottom: Math.min(canvas.clientHeight, ...bars.map(el => el.offsetTop)) - 8,
   };
 }
@@ -104,6 +105,7 @@ function shownBodies() {
   const st = activeStudy(), rest = M4.ident();
   if (st) return [[st.v, rest]];
   if (activeTab === 'build') return buildMode === 'bed' ? printParts.map(p => [p.v, bedMatrix(p)]) : assembledBodies();
+  if (activeTab === 'try' && extReplay.on) return extBodies();
   const bodies = DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).map(p => [p.v, partMatrix(p)]);
   return activeTab === 'try' ? [...bodies, ...sweptBodies()] : bodies;
 }
@@ -217,6 +219,7 @@ function rayTri(ro, rd, a, b, c) {
 }
 
 function partMatrix(p) {
+  if (activeTab === 'try' && extReplay.on) return extMatrix(p);
   if (activeTab === 'build') {
     if (buildMode === 'bed') return bedMatrix(p);
     const away = assemblyRole(p) === 'active' ? 1 - moveIn() : 0, from = p.explode || [0,0,0];

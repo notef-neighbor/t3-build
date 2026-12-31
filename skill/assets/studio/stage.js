@@ -95,6 +95,48 @@ const screenQuad = (() => {
   return { vao, count: 6, ax, bx, ay, by, z };
 })();
 
+// Markers of an external trajectory: one unit sphere, drawn once per marker with its own place, radius and color.
+const markerSphere = (() => {
+  const around = 12, up = 8, verts = [], faces = [];
+  for (let i = 0; i <= up; i++) for (let k = 0; k < around; k++) {
+    const lat = Math.PI * i / up, lon = 2 * Math.PI * k / around;
+    verts.push(Math.sin(lat) * Math.cos(lon), Math.sin(lat) * Math.sin(lon), -Math.cos(lat));
+  }
+  for (let i = 0; i < up; i++) for (let k = 0; k < around; k++) {
+    const a = i * around + k, b = i * around + (k + 1) % around;
+    faces.push(a, b, b + around, a, b + around, a + around);
+  }
+  const pos = new Float32Array(faces.flatMap(n => verts.slice(n * 3, n * 3 + 3)));
+  const sphere = makeVao(pos, pos, new Float32Array(pos.length));
+  // Without its own array the color comes from gl.vertexAttrib3f.
+  gl.bindVertexArray(sphere.vao); gl.disableVertexAttribArray(2); gl.bindVertexArray(null);
+  return sphere;
+})();
+const MARKER_COLOR = '#f59e0b';
+const markerRgb = new Map();
+function markerColor(hex) {
+  const key = /^#[0-9a-f]{6}$/i.test(hex) ? hex : MARKER_COLOR;
+  if (!markerRgb.has(key)) markerRgb.set(key, hexRgb(key));
+  return markerRgb.get(key);
+}
+function drawMarkers(vp, markers) {
+  gl.uniform1i(U.mode, 0); gl.uniform1f(U.alpha, 1); gl.uniform1f(U.boost, 0); gl.uniform4f(U.tint, 0, 0, 0, 0);
+  gl.bindVertexArray(markerSphere.vao);
+  for (const { pos: [x, y, z], r, c } of markers) {
+    const model = new Float32Array([r,0,0,0, 0,r,0,0, 0,0,r,0, x,y,z + deskShift,1]);
+    gl.uniformMatrix4fv(U.model, false, model);
+    gl.uniformMatrix4fv(U.mvp, false, M4.mul(vp, model));
+    gl.vertexAttrib3f(2, ...markerColor(c));
+    gl.drawArrays(gl.TRIANGLES, 0, markerSphere.count);
+  }
+  gl.bindVertexArray(null);
+}
+// Where a part is while an external trajectory plays.
+function extMatrix(p) {
+  const { origin, quat } = extPose(p.id);
+  return M4.fromPose([origin[0], origin[1], origin[2] + deskShift], quat);
+}
+
 // PEI 3D Print Bed (Build it tab)
 const bedW = DATA.machine?.bed?.[0] || 256, bedD = DATA.machine?.bed?.[1] || 256;
 const peiBed = buildQuad(0, 0, bedW, bedD, -0.2, [0.74, 0.66, 0.50]);

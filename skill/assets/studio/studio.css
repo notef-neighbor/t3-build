@@ -13,6 +13,7 @@
     --c-amber: #f59e0b;
     --c-red: #f87171;
     --c-purple: #a855f7;
+    --c-ext: #6d28d9;
   }
   html, body {
     margin: 0; padding: 0;
@@ -202,6 +203,10 @@
   .calc-badge {
     padding: 3px 7px; border-radius: 99px; white-space: nowrap; font: 600 10.5px/1.2 var(--font-sans, sans-serif);
     background: rgba(245,158,11,0.11); border: 1px solid rgba(245,158,11,0.3); color: #e9c583;
+  }
+  .calc-stale {
+    margin: 0 0 8px; padding: 7px 9px; border-radius: 8px; font-size: 11.5px; line-height: 1.45;
+    background: rgba(245,158,11,0.13); border: 1px solid rgba(245,158,11,0.42); color: #f6d9a0;
   }
   .calc-pairs, .calc-why { margin: 5px 0 0; padding-left: 15px; font-size: 11px; line-height: 1.45; color: var(--c-muted); overflow-wrap: anywhere; }
   .calc-why b { color: var(--c-text); font-weight: 500; }
@@ -522,6 +527,24 @@
   .try-stats span b { color: #fff; margin-left: 4px; }
   .try-actions { display: flex; align-items: center; gap: 6px; }
 
+  /* Replay of an external trajectory: its own color, so that nobody takes it for the engine of this page. */
+  #btn-ext-replay { color: #cdb4fd; white-space: nowrap; }
+  :lang(ja) #btn-ext-replay { gap: 0; }
+  #btn-ext-replay.active { background: var(--c-ext); color: #fff; }
+  .stage.ext-replay :is(#try-engine, #try-offline, #try-engine + .sep, #try-offline + .sep, #btn-try-hand, #btn-try-rot) { display: none; }
+  .ext-hud { flex-direction: row; gap: 8px; border-color: rgba(167,139,250,0.55); }
+  .ext-hud input[type=range] { width: 240px; min-width: 60px; flex: 1; accent-color: #a78bfa; }
+  .ext-hud output { white-space: nowrap; font: 500 12px/1 ui-monospace, monospace; color: #e8e6e0; }
+  #ext-play { min-width: 66px; justify-content: center; }
+  #ext-speed { min-width: 50px; justify-content: center; font-family: ui-monospace, monospace; }
+  #ext-badge {
+    min-width: 0; max-width: min(460px, 100%); padding: 7px 12px; border-radius: 999px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: auto;
+    background: var(--c-ext); border: 1px solid #a78bfa; color: #fff; font: 600 12px/1.2 var(--font-sans, sans-serif);
+    box-shadow: 0 6px 20px rgba(0,0,0,0.35);
+  }
+  #ext-badge.stale { border: 2px solid var(--c-amber); }
+
   /* Pin-to-Edit Popover */
   .note-pop {
     position: absolute; z-index: 9; display: none; flex-direction: column; gap: 6px;
@@ -697,6 +720,10 @@
     .dock-sub input[type=range] { width: 100px; }
     .try-hud { padding: 6px 10px; gap: 5px; }
     .try-stats { gap: 8px; font-size: 11px; }
+    .dock-wrap:has(.ext-hud) { width: calc(100% - 16px); }
+    .ext-hud { gap: 4px; padding: 6px 8px; width: 100%; }
+    .ext-hud input[type=range] { width: 0; height: 28px; }
+    .ext-hud output { font-size: 11px; }
     #annotate-bar { white-space: nowrap; }
     #annotate-bar button { min-width: 56px; min-height: 32px; }
     .build-head { flex-wrap: wrap; }

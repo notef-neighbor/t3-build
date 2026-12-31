@@ -11,6 +11,7 @@ import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
 import mujoco
 import numpy as np
@@ -18,7 +19,7 @@ import trimesh
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-from open3dbuilds import geometry, live, live_physics, physics, pipeline, scene as scene_loader, section
+from open3dbuilds import geometry, live, live_physics, physics, pipeline, scene as scene_loader, section, trajectory
 from open3dbuilds.design import Design
 from open3dbuilds.recorder import Recorder
 
@@ -75,6 +76,32 @@ import cadquery as cq
 def build(d):
     d.title = "Block"
     d.part("block", cq.Workplane("XY", origin=(0, 0, 5)).box(10, 30, 10))
+"""
+# A trough that is open at the top: 40 x 40 mm, 20 mm high, with walls and a floor of 2 mm.
+TROUGH = """
+import cadquery as cq
+def build(d):
+    d.title = "Trough"
+    d.part("trough", cq.Workplane("XY", origin=(0, 0, 10)).box(40, 40, 20).faces(">Z").shell(-2))
+"""
+# Three walls under a roof, open at the floor and toward +X.
+SCOOP = """
+import cadquery as cq
+def build(d):
+    d.title = "Scoop"
+    solid = cq.Workplane("XY", origin=(0, 0, 10)).box(40, 40, 20)
+    d.part("scoop", solid.cut(cq.Workplane("XY", origin=(4, 0, 8)).box(40, 32, 18)))
+"""
+# A square frame on the end of an arm carries a ball around the pivot, in one of its corners.
+CARRIER = """
+import cadquery as cq
+def build(d):
+    d.title = "Carrier"
+    d.part("post", cq.Workplane("XY").circle(3).extrude(12))
+    frame = cq.Workplane("XY", origin=(30, 0, 0)).rect(16, 16).rect(12, 12).extrude(8)
+    d.part("frame", frame.union(cq.Workplane("XY", origin=(14, 0, 6)).box(16, 4, 4)))
+    d.drive("Turn", 360, seconds=2, loop=True)
+    d.move("frame", pivot=(0, 0, 0), degrees=360)
 """
 SCOPE_KEYS = set("mode solver bodyModel input parts contacts evaluatedMetrics notEvaluated limitations".split())
 
@@ -615,8 +642,9 @@ class ContactTrials(TemporaryProject):
         stops = ARM.replace("360, seconds=2, loop=True", "90, seconds=1").replace("degrees=360", "degrees=90")
         data, trial = self.trial(stops, **spec, duration_s=1, target_zone_mm=(20, 60, 10, -20, 0, 0))
         self.assertEqual(trial["targetZoneMm"], dict(min=[-20, 0, 0], max=[20, 60, 10]))
-        self.assertEqual(trial["summary"], dict(totalTrials=1, totalProbes=1, capturedProbes=1, captureRate=1.,
-                                                maxContactForceN=trial["trials"][0]["maxContactForceN"]))
+        self.assertEqual(trial["summary"], dict(
+            totalTrials=1, totalProbes=1, capturedProbes=1, captureRate=1., touchedProbes=1,
+            **{key: trial["trials"][0][key] for key in physics.FORCE_KEYS}))
         self.assertEqual(data["max_contact_force_N"], trial["summary"]["maxContactForceN"])
         probe, = trial["trials"][0]["probes"]
         self.assertTrue(probe["inZone"] and probe["captured"])
@@ -740,6 +768,370 @@ class ContactTrials(TemporaryProject):
             with self.subTest(bad), self.assertRaises(ValueError):
                 physics.simulate(self.project, mode="contact-trial", **bad)
         self.assertFalse((self.project / "try_physics.json").exists())
+
+
+    def test_untouched_probe_only_feels_the_floor(self):
+        _, trial = self.trial(ARM, rpm=30, duration_s=.3, probe_mass_g=100, probe_size_mm=10,
+                              probe_positions_mm=[(-60, 0, 5), (25, 6.5, 5)])
+        still, pushed = trial["trials"][0]["probes"]
+        self.assertEqual(still["maxPartContactForceN"], 0.)
+        self.assertIs(still["touchedByPart"], False)
+        self.assertGreater(still["maxFloorContactForceN"], .5)
+        self.assertLess(still["maxFloorContactForceN"], 2)  # its weight of 0.98 N, and settling at the start
+        self.assertEqual(still["maxContactForceN"], still["maxFloorContactForceN"])
+        self.assertIs(pushed["touchedByPart"], True)
+        self.assertGreater(pushed["maxPartContactForceN"], 0)
+        self.assertEqual(trial["summary"]["touchedProbes"], 1)
+        self.assertEqual(trial["summary"]["maxPartContactForceN"], pushed["maxPartContactForceN"])
+        _, trial = self.trial(ARM, rpm=30, duration_s=.1, probe_mass_g=100, probe_positions_mm=[(-60, 0, 1)])
+        self.assertEqual((trial["summary"]["touchedProbes"], trial["summary"]["maxPartContactForceN"]), (0, 0.))
+        # Two probes that press on each other do not count as touched by a part.
+        _, trial = self.trial(ARM, duration_s=.1, probe_size_mm=4, probe_positions_mm=[(-60, 0, 2), (-60, 1, 5.8)])
+        for probe in trial["trials"][0]["probes"]:
+            self.assertGreater(probe["maxContactForceN"], 0)
+            self.assertFalse(probe["touchedByPart"] or probe["maxPartContactForceN"])
+
+
+class ConcaveCollision(TemporaryProject):
+    DROP = dict(mode="contact-trial", duration_s=.6, probe_size_mm=6, probe_positions_mm=[(3, 4, 26)],
+                target_zone_mm=(-18, -18, 2, 18, 18, 18))
+
+    def test_probe_falls_into_a_trough_unless_its_hull_closes_it(self):
+        self.design(TROUGH)
+        for collision in (None, "auto", "sdf"):
+            with self.subTest(collision=collision):
+                data = self.result(**self.DROP, collision=collision)
+                self.assertEqual(data["warnings"], [])
+                self.assertEqual(data["collision"], collision or "auto")
+                self.assertEqual(data["contactTrial"]["summary"]["captureRate"], 1.)
+                self.assertAlmostEqual(data["contactTrial"]["trials"][0]["probes"][0]["endMm"][2], 5, delta=.1)
+                self.assertEqual(data["scope"]["contacts"]["collisionShapes"], dict(sdf=["trough"], hull=[]))
+                limits = " ".join(data["scope"]["limitations"])
+                self.assertIn("SDF collision keeps the holes, pockets and gaps open in: trough", limits)
+                self.assertNotIn("fills", limits)
+        mass = data["total_mass_g"]
+        data = self.result(**self.DROP, collision="hull")
+        self.assertEqual(data["contactTrial"]["summary"]["captureRate"], 0.)
+        self.assertGreater(data["contactTrial"]["trials"][0]["probes"][0]["endMm"][2], 22)
+        self.assertEqual(data["warnings"], [
+            "Target zone lies inside the convex hull cavity of trough; probes cannot enter under hull collision. "
+            "Re-run with --collision auto or --collision sdf."])
+        self.assertEqual(data["scope"]["contacts"]["collisionShapes"], dict(sdf=[], hull=["trough"]))
+        self.assertIn("fills the holes, pockets and gaps of: trough", " ".join(data["scope"]["limitations"]))
+        self.assertEqual(data["total_mass_g"], mass)
+        # A zone beside the part, or inside its solid floor, is not a closed cavity.
+        for zone in ((30, -5, 0, 40, 5, 10), (-5, -5, .2, 5, 5, 1.8)):
+            self.assertEqual(self.result(**{**self.DROP, "target_zone_mm": zone}, collision="hull")["warnings"], [])
+
+    def test_auto_keeps_the_hull_of_convex_parts(self):
+        self.design(ARM)
+        shapes = {}
+        for collision in ("auto", "sdf"):
+            data = self.result(mode="contact-trial", duration_s=.02, collision=collision)
+            shapes[collision] = data["scope"]["contacts"]["collisionShapes"]
+        self.assertEqual(shapes, dict(auto=dict(sdf=[], hull=["post", "arm"]), sdf=dict(sdf=["post", "arm"], hull=[])))
+
+    def test_only_sdf_models_set_its_options(self):
+        self.design(TROUGH)
+        scene = physics.load_scene(self.project)
+        mass, inertia = [], []
+        for collision, kind, option in (("auto", mujoco.mjtGeom.mjGEOM_SDF, (12, 40)),
+                                        ("hull", mujoco.mjtGeom.mjGEOM_MESH, (10, 40))):
+            trial = physics._contact_trial("sphere", 2, [(0, 0, 40)], None, .35, None, 1, 0, (1, 0, 0), 5)
+            m = physics.build_mechanism(scene, self.project, trial=trial, collision=collision)
+            self.assertEqual(m.model.geom("g_trough").type[0], kind)
+            self.assertEqual((m.model.opt.sdf_iterations, m.model.opt.sdf_initpoints), option)
+            free = physics._build_free(scene, self.project, friction=.6, assembled=False, height_mm=5, collision=collision)
+            mass.append(free.model.body("b_trough").mass[0])
+            inertia.append(free.model.body("b_trough").inertia.copy())
+        self.assertAlmostEqual(mass[0] / mass[1], 1, places=6)
+        np.testing.assert_allclose(inertia[0], inertia[1], rtol=1e-6)
+
+    def test_loose_part_lands_in_a_trough(self):
+        self.design(TROUGH + '''    d.part("cube", cq.Workplane("XY", origin=(3, 2, 14)).box(8, 8, 8))\n''')
+        # The cube starts inside the trough, so the hull throws it out.
+        data = self.result(mode="drop", height_mm=5, collision="auto")
+        self.assertEqual(data["scope"]["contacts"]["collisionShapes"], dict(sdf=["trough", "cube"], hull=[]))
+        self.assertEqual(data["warnings"], [])
+        poses = data["frames"][-1]["poses"]
+        self.assertAlmostEqual(poses["cube"]["com"][2] - poses["trough"]["origin"][2], 6, delta=.3)
+        self.assertTrue(data["settled"])
+        self.assertAlmostEqual(data["frames"][1]["t"], .016)
+        data = self.result(mode="drop", height_mm=5)
+        self.assertEqual(data["scope"]["contacts"]["collisionShapes"]["hull"], ["trough", "cube"])
+        self.assertIn("Initial contact penetration", " ".join(data["warnings"]))
+
+    def test_open_mesh_and_refused_sdf_fall_back_with_a_warning(self):
+        self.design(TROUGH)
+        scene = physics.load_scene(self.project)
+        whole = scene["parts"][0]["mesh"]
+        self.assertEqual(physics._part_collision_type(whole, "auto"), "sdf")
+        trial = lambda: physics._contact_trial("sphere", 2, [(0, 0, 40)], None, .35, (-9, -9, 4, 9, 9, 16), 1, 0,
+                                               (1, 0, 0), 5)
+        compile_model = physics._compile_model
+        for refusal in ("Error: SDF of mesh 'm_trough' failed", "SDF failed"):
+            def refuse(xml, parts):
+                if xml.find(".//geom[@type='sdf']") is not None:
+                    raise ValueError(refusal)
+                return compile_model(xml, parts)
+
+            with self.subTest(refusal), patch.object(physics, "_compile_model", refuse):
+                m = physics.build_mechanism(scene, self.project, trial=trial(), collision="auto")
+                self.assertEqual(m.shapes, dict(trough="hull"))
+                self.assertIn("trough: SDF collision rejected", m.warnings[0])
+                self.assertEqual(len(m.warnings), 1)
+                self.assertIn("fills the holes", " ".join(physics.simulation_scope(
+                    scene, "contact-trial", dict(kind="contact-trial", value=dict(drive=None), unit=None, summary="x"),
+                    trial=trial(), probe_count=1, shapes=m.shapes)["limitations"]))
+        with patch.object(physics, "_compile_model", side_effect=ValueError("something else")):
+            with self.assertRaisesRegex(ValueError, "something else"):
+                physics.build_mechanism(scene, self.project, trial=trial(), collision="auto")
+        whole.update_faces(np.arange(len(whole.faces)) > 0)
+        self.assertEqual(physics._part_collision_type(whole, "sdf"), "mesh")
+        for collision, count in (("auto", 1), ("sdf", 1), ("hull", 0)):
+            m = physics.build_mechanism(scene, self.project, trial=trial(), collision=collision)
+            self.assertEqual(sum("trough is not a watertight solid" in w for w in m.warnings), count)
+
+    def test_collision_option(self):
+        self.design(SMALL)
+        with self.assertRaises(ValueError):
+            physics.simulate(self.project, collision="exact")
+        data = self.result(mode="mechanism", duration_s=.02, collision="sdf")
+        self.assertIn("collision sdf was ignored", data["warnings"][0])
+        self.assertEqual(data["scope"]["contacts"]["collisionShapes"], dict(sdf=[], hull=[]))
+        data = self.result(mode="mechanism", duration_s=.02, collision="sdf", free_base=True)
+        self.assertEqual(data["scope"]["contacts"]["collisionShapes"], dict(sdf=["base", "wheel"], hull=[]))
+
+    def test_zone_travels_with_a_part(self):
+        self.design(SCOOP)
+        spec = dict(mode="contact-trial", duration_s=.9, travel_speed_mm_s=80, probe_size_mm=6,
+                    probe_positions_mm=[(35, 3, 3)], target_zone_mm=(-16, -16, 0, 20, 16, 17))
+        data = self.result(**spec, target_zone_part="scoop")
+        self.assertEqual(data["warnings"], [])
+        self.assertGreater(data["frames"][-1]["poses"]["scoop"]["origin"][0], 60)
+        trial = data["contactTrial"]
+        self.assertEqual((trial["targetZonePart"], data["scope"]["input"]["targetZonePart"]), ("scoop", "scoop"))
+        probe, = trial["trials"][0]["probes"]
+        self.assertIs(probe["captured"], True)
+        self.assertLess(probe["zoneRelativeSpeedMmS"], 5)
+        self.assertGreater(probe["finalSpeedMmS"], 60)
+        self.assertGreater(probe["displacementMm"], 20)
+        self.assertAlmostEqual(probe["zoneRelativeEndMm"][0], -16 + 3, delta=.3)  # against the rear wall
+        self.assertAlmostEqual(probe["endMm"][0] - probe["zoneRelativeEndMm"][0], 72, delta=.1)
+        self.assertTrue(data["settled"])
+        self.assertIn("zoneRelativeSpeedMmS", data["scope"]["evaluatedMetrics"])
+        # The same zone in the world is left behind.
+        data = self.result(**spec)
+        probe, = data["contactTrial"]["trials"][0]["probes"]
+        self.assertIs(probe["captured"], False)
+        self.assertNotIn("zoneRelativeEndMm", probe)
+        self.assertIsNone(data["contactTrial"]["targetZonePart"])
+        self.assertNotIn("targetZonePart", data["scope"]["input"])
+
+    def test_zone_turns_with_a_part(self):
+        self.design(CARRIER)
+        # At the second start phase the frame stands on the other side, and so does its zone.
+        for phases, start in ((1, (30, 0, 2.5)), (2, (-30, 0, 2.5))):
+            data = self.result(mode="contact-trial", rpm=30, duration_s=1, probe_size_mm=5, sweep_phases=phases,
+                               probe_positions_mm=[start], target_zone_mm=(23, -7, 0, 37, 7, 8), target_zone_part="frame")
+            self.assertEqual(data["warnings"], [])
+            probe, = data["contactTrial"]["trials"][-1]["probes"]
+            turned = np.radians(data["frames"][-1]["phase"] * 360)
+            self.assertGreater(data["mechanism"]["turns"], .4)
+            x, y, _ = probe["endMm"]
+            local = [x * math.cos(turned) + y * math.sin(turned), y * math.cos(turned) - x * math.sin(turned)]
+            np.testing.assert_allclose(probe["zoneRelativeEndMm"][:2], local, atol=.01)
+            np.testing.assert_allclose(local, (33.5, -3.5), atol=.3)
+            self.assertGreater(probe["finalSpeedMmS"], 60)
+            self.assertLess(probe["zoneRelativeSpeedMmS"], 5)
+            self.assertIs(probe["captured"], True)
+
+    def test_zone_part_validation(self):
+        self.design(CARRIER)
+        zone = dict(target_zone_mm=(0, 0, 0, 1, 1, 1))
+        with self.assertRaisesRegex(ValueError, "Unknown target_zone_part: lid"):
+            physics.simulate(self.project, mode="contact-trial", target_zone_part="lid", **zone)
+        with self.assertRaisesRegex(ValueError, "requires target_zone_mm"):
+            physics.simulate(self.project, mode="contact-trial", target_zone_part="frame")
+        # A fixed part leaves the zone where it is.
+        data = self.result(mode="contact-trial", duration_s=.05, target_zone_part="post", probe_size_mm=5,
+                           probe_positions_mm=[(-60, 0, 2.5)], target_zone_mm=(-61, -1, 0, -59, 1, 5))
+        probe, = data["contactTrial"]["trials"][0]["probes"]
+        self.assertEqual(probe["endMm"], probe["zoneRelativeEndMm"])
+        self.assertTrue(probe["captured"])
+
+
+class ScatteredProbes(TemporaryProject):
+    def starts(self, **options):
+        data = self.result(mode="contact-trial", duration_s=.02, **options)
+        return data, np.array([p["startMm"] for p in data["contactTrial"]["trials"][0]["probes"]])
+
+    def test_seed_and_clearance(self):
+        self.design(ARM)
+        spec = dict(probe_size_mm=4, probe_count=6, probe_region_mm=(40, 20, 6, -10, -20, -30))
+        data, first = self.starts(**spec, probe_seed=42)
+        self.assertEqual(data["warnings"], [])
+        _, again = self.starts(**spec, probe_seed=42)
+        np.testing.assert_array_equal(first, again)
+        _, other = self.starts(**spec, probe_seed=43)
+        self.assertGreater(np.abs(first - other).max(), 1)
+        for points in (first, other):
+            self.assertEqual(len(points), 6)
+            self.assertTrue((points[:, 2] >= 2 - 1e-9).all())  # on the floor or above it
+            self.assertTrue(((points[:, :2] >= (-10, -20)) & (points[:, :2] <= (40, 20))).all())
+            gaps = np.linalg.norm(points[:, None] - points[None], axis=2)[~np.eye(6, dtype=bool)]
+            self.assertGreaterEqual(gaps.min(), 4.2 - .002)
+            for part in physics.load_scene(self.project)["parts"]:
+                self.assertFalse(physics._inside_mesh(part["mesh"], points).any())
+        spec = data["contactTrial"]["probeSpec"]
+        self.assertEqual(spec["count"], 6)
+        self.assertEqual(spec["scatter"], dict(count=6, regionMm=dict(min=[-10, -20, -30], max=[40, 20, 6]), seed=42))
+
+    def test_explicit_probes_come_first(self):
+        self.design(ARM)
+        data, points = self.starts(probe_positions_mm=[(60, 0, 1)], probe_region_mm=(50, -30, 0, 90, 30, 0))
+        self.assertEqual(points[0].tolist(), [60, 0, 1])
+        self.assertEqual((len(points), data["contactTrial"]["probeSpec"]["scatter"]["count"]), (9, 8))
+        self.assertEqual(data["scope"]["input"]["value"]["probeCount"], 9)
+        data, _ = self.starts(probe_positions_mm=[(60, 0, 1)], probe_count=3)
+        self.assertIn("probe_count was ignored", data["warnings"][0])
+        self.assertNotIn("scatter", data["contactTrial"]["probeSpec"])
+
+    def test_places_are_free_at_every_start_phase(self):
+        self.design(ARM)
+        data, _ = self.starts(probe_size_mm=4, probe_count=12, probe_region_mm=(-40, -40, 2, 40, 40, 2), sweep_phases=4)
+        self.assertEqual(data["warnings"], [])
+
+    def test_real_cavity_is_free(self):
+        self.design(TROUGH)
+        region = dict(probe_size_mm=3, probe_count=5, probe_region_mm=(-15, -15, 4, 15, 15, 16))
+        for collision, blocked in (("auto", False), ("hull", True)):
+            data, _ = self.starts(**region, collision=collision)
+            self.assertEqual(any("No free place" in w for w in data["warnings"]), blocked)
+
+    def test_crowded_region_and_validation(self):
+        self.design(ARM)
+        data, points = self.starts(probe_size_mm=4, probe_count=5, probe_region_mm=(60, 0, 2, 61, 1, 2))
+        self.assertEqual(len(points), 5)
+        self.assertIn("No free place found in probe_region_mm for probe_1", data["warnings"][0])
+        region = dict(probe_region_mm=(0, 0, 0, 1, 1, 1))
+        for bad in (dict(probe_count=4), dict(probe_count=0, **region), dict(probe_count=65, **region),
+                    dict(probe_count=1.5, **region), dict(probe_seed=-1, **region),
+                    dict(probe_region_mm=(0, 0, 0, 1, 1)), dict(probe_region_mm=(0, 0, 0, 1, 1, math.inf))):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                physics.simulate(self.project, mode="contact-trial", **bad)
+
+
+class Results(TemporaryProject):
+    def test_revision_of_the_simulated_design(self):
+        self.design(SMALL)
+        summary = physics.simulate(self.project, mode="mechanism", duration_s=.02)
+        saved = json.loads((self.project / "try_physics.json").read_text())
+        before = pipeline.revision(self.project.resolve())
+        self.assertEqual((saved["revision"], summary["revision"]), (before, before))
+        self.design(SMALL.replace(".box(10, 8, 4))", ".box(10, 8, 4), density=2.7)"))
+        self.assertNotEqual(pipeline.revision(self.project.resolve()), saved["revision"])
+        self.assertEqual(physics.simulate(self.project, mode="drop", duration_s=.02)["revision"],
+                         pipeline.revision(self.project.resolve()))
+
+    def test_options_of_another_mode_are_named(self):
+        self.design(SMALL)
+        for options in (dict(probe_positions_mm=[(0, 0, 1)]), dict(target_zone_mm=(0, 0, 0, 1, 1, 1)),
+                        dict(target_zone_part="wheel"), dict(probe_region_mm=(0, 0, 0, 1, 1, 1)), dict(probe_count=1),
+                        dict(sweep_phases=2), dict(travel_speed_mm_s=5.), dict(probe_mass_g=1.)):
+            with self.subTest(options):
+                data = self.result(mode="mechanism", duration_s=.02, **options)
+                self.assertTrue(any(next(iter(options)) in w and "contact-trial" in w and "ignored" in w
+                                    for w in data["warnings"]))
+        for mode in ("mechanism", "drop"):
+            data = self.result(mode=mode, assembled=True, duration_s=.02, probe_size_mm=[2.], travel_dir=[1., 0., 0.])
+            self.assertEqual(data["warnings"], [])
+
+
+class Trajectories(TemporaryProject):
+    def setUp(self):
+        super().setUp()
+        self.design(SMALL)
+        self.file = self.project / "solver.json"
+        self.output = self.project / trajectory.OUTPUT
+
+    def load(self, data, **options):
+        self.file.write_text(json.dumps(data))
+        return trajectory.import_trajectory(self.project, self.file, **options)
+
+    def test_import(self):
+        result = self.load(dict(source="Particle solver", notes="planar", units="m", dt_s=.1, frames=[
+            dict(parts=dict(wheel=dict(translation=[.001, 0, 0], quat=[2, 0, 0, 0])), markers=[[.01, -.02, .003]]),
+            dict(parts=dict(wheel=dict(origin=[.002, 0, 0])),
+                 probes=[dict(id="a", pos=[.011, -.02, .003], radius=.0005, color="#FF0000")])]))
+        page = str((self.project / "t3_preview.html").resolve())
+        self.assertEqual(result, dict(
+            ok=True, external=True, source="Particle solver", notes="planar", units="mm",
+            revision=pipeline.revision(self.project.resolve()), durationS=.1, frameCount=2, markerCount=1,
+            animatedParts=["wheel"], output=str(self.output.resolve()), inlineHtml=page, show=[
+                dict(tool="preview_open", via=f"t3build studio {self.project.resolve()} --no-browser", keepOpen=True),
+                dict(tool="html_render", file=page)]))
+        saved = json.loads(self.output.read_text())
+        self.assertEqual(saved["format"], "t3build-trajectory-v1")
+        self.assertEqual(saved["frames"], [
+            dict(t=0, parts=dict(wheel=dict(origin=[1, 0, 0], quat=[1, 0, 0, 0])),
+                 markers=[dict(pos=[10, -20, 3], r=1, c="#f59e0b")]),
+            dict(t=.1, parts=dict(wheel=dict(origin=[2, 0, 0], quat=[1, 0, 0, 0])),
+                 markers=[dict(pos=[11, -20, 3], r=.5, c="#ff0000", id="a")])])
+        self.assertEqual(trajectory.load_trajectory(self.project), saved)
+        self.assertIn("Particle solver", Path(page).read_text(encoding="utf-8"))
+        result = self.load(dict(source="File", notes="old", frames=[dict(t=2, markers=[[0, 0, 0]])]), source="Mine", notes="new")
+        self.assertEqual((result["source"], result["notes"], result["durationS"]), ("Mine", "new", 0))
+        self.assertEqual(self.load(dict(frames=[{}]))["source"], "External solver")
+
+    def test_long_unordered_and_unknown(self):
+        frames = [dict(markers=[dict(id=k, pos=[ord(k), i, 0]) for k in ("ab" if i % 2 else "ba")]) for i in range(1500)]
+        result = self.load(dict(frames=frames))
+        self.assertEqual((result["frameCount"], result["sourceFrameCount"]), (600, 1500))
+        self.assertIn("600 of 1500", result["warnings"][0])
+        saved = trajectory.load_trajectory(self.project)["frames"]
+        self.assertEqual([saved[0]["markers"][0]["pos"][1], saved[-1]["markers"][0]["pos"][1]], [0, 1499])
+        self.assertEqual({tuple(m["id"] for m in f["markers"]) for f in saved}, {("b", "a")})
+        result = self.load(dict(frames=[dict(parts=dict(gate=dict(origin=[0, 0, 0])))]))
+        self.assertIn("no part gate", result["warnings"][0])
+
+    def test_refusals_keep_the_last_import(self):
+        self.load(dict(frames=[dict(markers=[[1, 2, 3]])]))
+        before = self.output.read_bytes()
+        pose = lambda **p: [dict(parts=dict(wheel=p))]
+        for name, bad in dict(
+                nan=dict(frames=[dict(markers=[[math.nan, 0, 0]])]), inf=dict(frames=pose(origin=[0, math.inf, 0])),
+                quat=dict(frames=pose(origin=[0, 0, 0], quat=[0, 0, 0, 0])), pose=dict(frames=pose(quat=[1, 0, 0, 0])),
+                empty=dict(frames=[]), missing={}, units=dict(units="inch", frames=[{}]), time=dict(frames=[dict(t=-1)]),
+                order=dict(frames=[dict(t=1), dict(t=1)]), many=dict(frames=[{}] * 2001), text=dict(frames=[dict(t="1")]),
+                radius=dict(frames=[dict(markers=[dict(pos=[0, 0, 0], radius=0)])]), dt=dict(dt_s=0, frames=[{}]),
+                color=dict(frames=[dict(markers=[dict(pos=[0, 0, 0], color="red")])]), short=dict(frames=[dict(markers=[[1, 2]])]),
+                format=dict(format="other", frames=[{}]), array=[1]).items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.load(bad)
+        for raw in ("{", '{"frames":[{"t":1e999}]}'):
+            self.file.write_text(raw)
+            with self.subTest(raw), self.assertRaises(ValueError):
+                trajectory.import_trajectory(self.project, self.file)
+        with patch.object(trajectory, "MAX_BYTES", 10), self.assertRaisesRegex(ValueError, "at most"):
+            self.load(dict(frames=[{}]))
+        with self.assertRaisesRegex(ValueError, "No trajectory file"):
+            trajectory.import_trajectory(self.project, self.project / "none.json")
+        with patch.object(physics.os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.load(dict(frames=[dict(markers=[[9, 9, 9]])]))
+        self.assertEqual(self.output.read_bytes(), before)
+        self.assertEqual(list(self.project.glob(".external_trajectory-*")), [])
+
+    def test_unreadable_store_is_ignored(self):
+        self.assertIsNone(trajectory.load_trajectory(self.project))
+        good = dict(format=trajectory.FORMAT, units="mm", frames=[dict(t=0)])
+        self.output.write_text(json.dumps(good))
+        self.assertEqual(trajectory.load_trajectory(self.project)["frameCount"], 1)
+        for raw in ("{", "[]", json.dumps({**good, "format": "x"}), json.dumps({**good, "frames": []}),
+                    json.dumps({**good, "frames": [dict(t=math.nan)]})):
+            self.output.write_text(raw)
+            with self.subTest(raw):
+                self.assertIsNone(trajectory.load_trajectory(self.project))
 
 
 class Sections(TemporaryProject):

@@ -41,6 +41,8 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__
+from .pipeline import fingerprint, revision, saved_settings, versions
+from .trajectory import load_trajectory
 
 HAND_JS = ("hand_draw.js", "hand_space.js", "hand_plan.js", "hand.js")  # in the order they need each other
 STUDIO_JS_BEFORE_HAND = ("core.js", "stage.js", "try.js", "build_bed.js")
@@ -294,6 +296,25 @@ def _last_physics(path: Path) -> dict | None:
     return data
 
 
+def _shown_design(project: Path, revision: str, from_source: bool) -> str:
+    """The revision that a stored result must have to describe the shown parts.
+
+    After a build, `step` shows design.py while its revision still names the newest version. An edit since then makes
+    every result of that version old.
+    """
+    built = versions(project) if from_source else []
+    if not built:
+        return revision
+    report = json.loads((built[-1] / "files" / "report.json").read_text(encoding="utf-8"))
+    same = report.get("sourceHash") == fingerprint(project) and report.get("settings") == saved_settings(project)
+    return revision if same else f"{revision}+edited"
+
+
+def _is_stale(result: dict | None, design: str) -> bool:
+    """Results of older releases name no revision, so nothing can be said about them."""
+    return bool(result and result.get("revision") and design and result["revision"] != design)
+
+
 def _mechanism_links(scene: dict) -> dict:
     """The coupled and the fixed parts for the joint list of the page."""
     from .physics import describe_mechanism_links
@@ -337,7 +358,6 @@ def _collect_scene_data(
     default_tab: str | None = None,
 ):
     from .exports import shopping_list
-    from .pipeline import revision
     from .pcb_gen import order_state
     from .printers import plate_hint
     from .scene import load as load_scene
@@ -379,6 +399,9 @@ def _collect_scene_data(
     resolved_version = loaded["version"] or "live"
     if ver is not None:
         shown_revision = resolved_version
+    shown_design = _shown_design(project, shown_revision, force_source)
+    last_phys = _last_physics(project / "try_physics.json")
+    ext_traj = load_trajectory(project)
     downloads = []
 
     for info in loaded["parts"]:
@@ -557,7 +580,10 @@ def _collect_scene_data(
         "liveServer": live_server,
         "parts": parts_data,
         "studies": studies_data,
-        "physics": _last_physics(project / "try_physics.json"),
+        "physics": last_phys,
+        "physicsStale": _is_stale(last_phys, shown_design),
+        "externalTrajectory": ext_traj,
+        "externalTrajectoryStale": _is_stale(ext_traj, shown_design),
         "pcbSpec": pcb,
         "order": order_state(project),
         "boardCounts": _board_counts(project),
@@ -611,6 +637,7 @@ HTML_SHELL = """<!doctype html>
     <div class="live-bar" id="live-bar">
       <div id="follow-banner" role="status" hidden><span class="fb-dot"></span><span id="follow-text"></span></div>
       <button id="btn-reload" type="button" hidden></button>
+      <div id="ext-badge" role="status" hidden></div>
       <div id="pin-pill" role="status" hidden><span id="pin-text"></span><button id="pin-clear" type="button" title="Hide the pins. The notes stay saved." aria-label="Hide the pins">×</button></div>
     </div>
 

@@ -36,6 +36,7 @@ BUILD_TRIES = 3  # engines built in a row for a design that changes meanwhile
 # Everything besides the revision that the page shows.
 PAGE_SOURCES = (
     "try_physics.json",
+    "external_trajectory.json",
     "pcb_spec.json",
     "pcb_layout.svg",
     "circuit_sim.json",

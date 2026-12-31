@@ -63,6 +63,7 @@ document.addEventListener('keydown', e => {
     if (document.getElementById('note-pop').classList.contains('open')) closeNotePop();
     else if (pins.open !== null) showPin(null);
     else if (editorTool === 'change' || editorTool === 'measure') { setAnnotateMode(false); renderDock(); }
+    else if (selectedJointName) selectJoint(null);
   }
 });
 const MENUS = { 'plus-menu': 'btn-plus', 'view-menu': 'btn-reset-view', 'dl-menu': 'btn-dl-menu' };
@@ -302,6 +303,7 @@ function openStepSheet() {
 function switchTab(id) {
   if ((activeTab === 'try' || activeTab === 'circuit') && id !== 'try' && id !== 'circuit') stopPhysics();
   activeTab = id;
+  selectJoint(null);
   stopFirmwareTicks();
   resetHand();
   tools.say = null;
@@ -323,14 +325,17 @@ function switchTab(id) {
     tr.innerHTML = (DATA.liveServer ? '<button class="icbtn" id="try-engine"></button>'
       : `<span class="engine-pill" id="try-offline" title="${T('ブラウザ内の簡易計算です。Studio（t3build studio）では MuJoCo で動きます', 'A simple approximation in this page. Studio (t3build studio) runs MuJoCo')}">${T('オフライン物理（近似）', 'Offline JS · approx')}</span>`)
       + '<span class="sep"></span>'
-      + `<button class="icbtn" id="btn-try-resetview" title="Reset camera view">Reset view</button>`
-      + `<button class="icbtn ${handOn?'active':''}" id="btn-try-hand" title="Show 3D hand on desk">✋ Hand</button>`
-      + `<button class="icbtn ${tryRotateMode?'active':''}" id="btn-try-rot">↻ Rotate</button>`;
+      + `<button class="icbtn" id="btn-try-scope" aria-controls="drawer" aria-expanded="false" title="${T('何を計算し、何を計算していないか', 'What is calculated and what is not')}">${T('計算範囲', 'Scope')}</button>`
+      + `<button class="icbtn" id="btn-try-resetview" title="Reset camera view">Reset<span class="wide-only"> view</span></button>`
+      + `<button class="icbtn ${handOn?'active':''}" id="btn-try-hand" title="Show 3D hand on desk" aria-label="Hand">✋<span class="wide-only"> Hand</span></button>`
+      + `<button class="icbtn ${tryRotateMode?'active':''}" id="btn-try-rot" title="Orbit camera mode" aria-label="Rotate">↻<span class="wide-only"> Rotate</span></button>`;
     document.getElementById('try-engine')?.addEventListener('click', () => {
       mj.want = !(mj.on || mj.connecting);
       if (mj.want) startPhysics(true); else stopPhysics();
     });
+    drawerOpen = false;
     renderEngineToggle();
+    document.getElementById('btn-try-scope').addEventListener('click', () => showScope(!drawerOpen));
     document.getElementById('btn-try-resetview').addEventListener('click', resetTryView);
     document.getElementById('btn-try-hand').addEventListener('click', e => {
       handOn = !handOn;
@@ -338,10 +343,9 @@ function switchTab(id) {
     });
     document.getElementById('btn-try-rot').addEventListener('click', e => {
       tryRotateMode = !tryRotateMode;
-      e.target.classList.toggle('active', tryRotateMode);
+      e.currentTarget.classList.toggle('active', tryRotateMode);
       showToast(tryRotateMode ? 'Orbit camera mode' : (tryIsMech() ? 'Drag parts directly to drive' : 'Drag parts to grab'));
     });
-    drawerOpen = false;
   } else {
     const panel = ['pcb', 'circuit', 'firmware', 'sculta'].includes(id);
     drawerOpen = panel || Boolean(activeStudy()) || window.innerWidth >= WIDE_STAGE;
@@ -409,12 +413,96 @@ function hideDrawer(hidden) {
   el.classList.toggle('hidden', hidden);
   el.inert = hidden;
 }
+// Calculation scope and joints ------------------------------------------------------------------
+const scopeOpen = () => activeTab === 'try' && drawerOpen;
+function showScope(open) {
+  drawerOpen = open; sheetCollapsed = false;
+  const b = document.getElementById('btn-try-scope');
+  b.classList.toggle('active', open);
+  b.setAttribute('aria-expanded', String(open));
+  if (!open) selectJoint(null);
+  renderDrawer();
+  setTimeout(followPanel, SHEET_MS, true);
+}
+const NOT_EVALUATED = () => `<span class="calc-badge">${T('未評価', 'Not evaluated')}</span>`;
+const METRIC_NAMES = {
+  max_contact_force_N: ['接触力', 'Contact force'], contactN: ['接触力', 'Contact force'], contactForce: ['接触力', 'Contact force'], partToPartContact: ['部品どうしの接触', 'Part-to-part contact'],
+  elasticDeformation: ['弾性変形', 'Elastic deformation'], tipped: ['転倒', 'Tipping'], inertia: ['慣性', 'Inertia'], friction: ['摩擦', 'Friction'],
+  torque: ['トルク', 'Torque'], max_tilt_deg: ['最大の傾き', 'Maximum tilt'], tilt: ['最大の傾き', 'Maximum tilt'], final_tilt_deg: ['最後の傾き', 'Final tilt'], stable: ['安定性', 'Stability'], wear: ['摩耗', 'Wear'],
+  capturedProbes: ['捕捉できた数', 'Captured probes'], captureRate: ['捕捉率', 'Capture rate'],
+};
+// A metric that this page does not know keeps its own name, in words.
+const metricName = key => METRIC_NAMES[key] ? T(...METRIC_NAMES[key])
+  : key.replace(/_/g, ' ').replace(/([a-z])([A-Z])/g, (_, a, b) => `${a} ${b.toLowerCase()}`).replace(/^./, c => c.toUpperCase());
+const pairName = p => typeof p === 'string' ? p.replace(/<->/g, '×') : Array.isArray(p) ? p.join(' × ') : Array.isArray(p?.pair) ? p.pair.join(' × ') : typeof p?.pair === 'string' ? pairName(p.pair) : '';
+function inertiaText({ value, unit }) {
+  const size = Math.abs(value);
+  return `${size && (size < 1e-3 || size >= 1e4) ? value.toExponential(2) : String(Number(value.toPrecision(3)))} ${unit}`.trim();
+}
+const partLabel = id => DATA.parts.find(p => p.id === id)?.label || id;
+const partChip = (id, cls = '') => {
+  const p = DATA.parts.find(q => q.id === id);
+  return `<span class="part-chip ${cls}" title="${esc(partLabel(id))}"><i class="swatch" style="background:${esc(p?.color || '#98968f')}"></i>${esc(id)}</span>`;
+};
+function jointItem(j) {
+  const on = j.name === selectedJointName, shares = (j.partContributions || []).filter(c => Number.isFinite(c.inertia));
+  const kind = j.type === 'slide' ? T('直動', 'Slide') : T('回転', 'Hinge');
+  return `<button type="button" class="joint-item ${on ? 'active' : ''}" data-joint="${esc(j.name)}" aria-pressed="${on}">
+    <span class="joint-head"><b>${esc(j.name)}</b>${j.driver ? `<span class="joint-drv">${T('駆動', 'Driver')}</span>` : ''}<small>${kind}${Number.isFinite(j.ratio) ? ` · ${Number(j.ratio.toFixed(3))}×` : ''}</small></span>
+    <span class="joint-parts" aria-label="${T('連動部品', 'Coupled parts')}">${j.parts.map(id => partChip(id)).join('')}${(j.referenceParts || []).map(id => partChip(id, 'ref')).join('')}</span>
+    ${shares.length ? `<span class="joint-shares">${shares.map(c => `<span><i>${esc(c.id)}</i><i>${esc(inertiaText({ value: c.inertia, unit: c.inertiaUnit || j.inertiaUnit || '' }))}</i></span>`).join('')}</span>` : ''}
+  </button>`;
+}
+function jointListHtml(info) {
+  const fixed = info.fixed.length ? `<div class="joint-fixed"><span>${T('固定部品', 'Fixed parts')}</span><span class="joint-parts">${info.fixed.map(id => partChip(id)).join('')}</span></div>` : '';
+  return `<div class="joint-list" role="group" aria-label="${T('関節と連動部品', 'Joints & coupled parts')}">${info.joints.map(jointItem).join('')}</div>${fixed}`;
+}
+function bindJoints(el) {
+  el.querySelectorAll('[data-joint]').forEach(b => b.addEventListener('click', () => selectJoint(b.dataset.joint)));
+}
+const SCOPE_FROM = {
+  live: () => T('いま動いている計算', 'Running now'),
+  run: () => T(`前回の実行（${lastRun.mode || 'physics'}）。この画面の動きは Offline JS の近似です`, `Last run (${lastRun.mode || 'physics'}). The motion on this page is an Offline JS approximation`),
+  page: () => T('このページ内の簡易計算', 'A simple approximation in this page'),
+};
+function renderScopePanel(el) {
+  const { from, scope } = shownScope(), contacts = scope.contacts || {}, info = jointInfo();
+  const solver = String(scope.solver || 'MuJoCo').replace(/^(MuJoCo \d+\.\d+)\.\d+$/, '$1') + (from === 'page' ? T('（近似）', ' (approx)') : '');
+  const body = !scope.bodyModel || scope.bodyModel === 'rigid' ? T('剛体', 'Rigid bodies') : scope.bodyModel;
+  const pairs = (contacts.pairs || []).map(pairName).filter(Boolean), excluded = contacts.excluded || [], notRun = Object.entries(scope.notEvaluated || {});
+  // The live engine names a result twice: as in a recorded run and as in its state.
+  const skipped = notRun.filter(([key], i) => notRun.findIndex(([k]) => metricName(k) === metricName(key)) === i);
+  const reasons = excluded.map(x => `<li><b>${esc(pairName(x))}</b>${x.reason ? ` ${esc(x.reason)}` : ''}</li>`).join('');
+  el.innerHTML = `
+    <div class="drawer-scroll calc-panel">
+      <section class="calc-card" id="calc-scope">
+        <h3>${T('計算範囲', 'Calculation scope')}</h3>
+        <p class="calc-from">${esc(SCOPE_FROM[from]())}</p>
+        <div class="kv"><span>${T('エンジン', 'Engine')}</span><b>${esc(solver)} · ${esc(body)}</b></div>
+        <div class="kv"><span>${T('入力', 'Input')}</span><b>${esc(scope.input?.summary || '–')}</b></div>
+        <div class="kv"><span>${T('接触の組', 'Contact pairs')}</span>${contacts.evaluated ? `<b>${pairs.length || T('あり', 'Evaluated')}</b>` : NOT_EVALUATED()}</div>
+        ${contacts.evaluated && pairs.length ? `<ul class="calc-pairs">${pairs.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}
+        ${reasons ? `<ul class="calc-why">${reasons}</ul>` : ''}
+        ${skipped.length ? `<h4>${T('計算していないもの', 'Not evaluated')}</h4>${skipped.map(([key, why]) => `
+          <div class="calc-skip" data-metric="${esc(key)}"><div class="kv"><span>${esc(metricName(key))}</span>${NOT_EVALUATED()}</div>${typeof why === 'string' && why ? `<small>${esc(why)}</small>` : ''}</div>`).join('')}` : ''}
+        ${scope.limitations?.length ? `<details class="details-fold"><summary>${T('計算の前提', 'Limitations')}</summary><ul class="calc-why">${scope.limitations.map(x => `<li>${esc(x)}</li>`).join('')}</ul></details>` : ''}
+      </section>
+      ${info.joints.length ? `<section class="calc-card" id="calc-joints">
+        <h3>${T('関節と連動部品', 'Joints & coupled parts')}</h3>
+        <div class="kv"><span>${T('有効慣性', 'Effective inertia')}</span>${info.inertia ? `<b id="calc-inertia">${esc(inertiaText(info.inertia))}</b>` : NOT_EVALUATED()}</div>
+        ${jointListHtml(info)}
+      </section>` : ''}
+    </div>`;
+  bindJoints(el);
+  wireSheetHandle(el);
+}
 function renderDrawer() {
   const el = document.getElementById('drawer');
-  hideDrawer(!drawerOpen || activeTab === 'try');
+  hideDrawer(!drawerOpen);
+  el.classList.toggle('over-hud', activeTab === 'try');
   el.classList.toggle('tall', ['pcb', 'circuit', 'firmware', 'sculta'].includes(activeTab));
   for (const k of ['pcb', 'circuit', 'firmware', 'sculta']) el.classList.toggle('wide-' + k, activeTab === k);
-  if (activeTab === 'try') return;
+  if (activeTab === 'try') { if (drawerOpen) renderScopePanel(el); return; }
 
   if (activeTab === 'pcb') { renderPcbPanel(el); wireSheetHandle(el); return; }
   if (activeTab === 'circuit') { renderCircuitPanel(el); wireSheetHandle(el); return; }
@@ -643,13 +731,15 @@ function renderDrawer() {
       </div>`;
   }).join('');
 
+  const jointSet = jointInfo();
   const jointsHtml = hasMech ? `
     <div class="joint-box">
-      <div class="kv"><span>Joints 1</span><b>${esc(DATA.driver.label || 'Drive')}</b></div>
+      <div class="kv"><span>${T('関節', 'Joints')} ${jointSet.joints.length || 1}</span><b>${esc(DATA.driver.label || 'Drive')}</b></div>
       <div class="joint-row">
         <input id="ed-joint-sl" type="range" min="0" max="1000" aria-label="${esc(DATA.driver.label || 'Drive')}" value="${Math.round(mech.t*1000)}">
         <span class="joint-num" id="ed-joint-val">${Math.round(mech.t*(DATA.driver.span||360))}${DATA.driver.unit||'°'}</span>
       </div>
+      ${jointSet.joints.length ? jointListHtml(jointSet) : ''}
     </div>` : '';
 
   const present = LAYERS.map(([k, name]) => [k, name, DATA.parts.filter(p => p.layer === k).length]).filter(l => l[2]);
@@ -670,6 +760,7 @@ function renderDrawer() {
       <div class="kv"><span>Units</span><b>Metric (mm)</b></div>
       ${jointsHtml}
     </div>`;
+  bindJoints(el);
   wireSheetHandle(el);
 
   el.querySelectorAll('[data-layer]').forEach(sw => sw.addEventListener('click', () => {
@@ -711,12 +802,14 @@ function renderTryDock(wrap) {
     : kind === 'tilt' ? [['Angle', 'try-c1'], ...(on ? [['Grab', 'try-f']] : [])]
     : kind === 'slide' ? [['Travel', 'try-c1'], ...(follows ? [['Driven', 'try-c2']] : []), ['Speed', 'try-rpm'], ...(on ? [['Force', 'try-torque'], ['Grab', 'try-f']] : [])]
     : [['Drive', 'try-c1'], ['Driven', 'try-c2'], ['Speed', 'try-rpm'], ...(on ? [['Torque', 'try-torque'], ['Grab', 'try-f']] : [])];
-  const free = [['Grab', 'try-f'], ['Tilt', 'try-tilt'], [on ? 'Contact' : 'Impact', 'try-imp']];
+  const skipped = contactSkipped();
+  const free = [['Grab', 'try-f'], ['Tilt', 'try-tilt'], ...(skipped ? [] : [[on ? 'Contact' : 'Impact', 'try-imp']])];
   const tilt = on ? Math.round(mj.state.gravityTilt || 0) : sim.tiltDeg;
   const btn = (id, label) => `<button class="dock-btn" id="${id}">${label}</button>`;
   wrap.innerHTML = `
     <div class="try-hud">
-      <div class="try-stats">${(stats || free).map(([label, id]) => `<span>${ui(label)}<b id="${id}">–</b></span>`).join('')}</div>
+      <div class="try-stats" id="try-stats">${(stats || free).map(([label, id]) => `<span>${ui(label)}<b id="${id}">–</b></span>`).join('')}${skipped
+        ? `<button type="button" class="calc-pill" id="try-contact-scope" title="${T('計算範囲を開く', 'Open the calculation scope')}">${T('接触: 未評価', 'Contact: Not evaluated')}</button>` : ''}</div>
       <div class="try-actions">
         ${isMech ? btn('try-auto', ui('Auto')) : ''}
         ${btn('try-flick', ui('Flick'))}
@@ -761,6 +854,7 @@ function renderTryDock(wrap) {
     else initLiveBodies(4);
     setTilt(0);
   });
+  click('try-contact-scope', () => showScope(true));
   click('try-snd', e => { soundOn = !soundOn; e.currentTarget.textContent = soundOn ? '🔊' : '🔇'; });
   bindChange(T('直したい部品をタップ', 'Click any part on the model to pin a note'));
 }

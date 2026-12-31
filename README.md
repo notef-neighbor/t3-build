@@ -4,7 +4,7 @@
 
 *Built for [T3 Code](https://t3.codes) — and also works standalone in **Codex**, **Claude Code**, and **Gemini CLI**.*
 
-[English](README.md) · [日本語](README.ja.md)
+[English](README.md) · [日本語](README.ja.md) · [Changelog](CHANGELOG.md)
 
 > **AI doesn't just write code anymore.**
 > From everyday desk stands, dustpans, and toys to working mechanical assemblies, autorouted PCBs, and real compiled C/Rust firmware running live on a 3D gadget — **Vibe Build** anything with the AI model you already use in [T3 Code](https://t3.codes).

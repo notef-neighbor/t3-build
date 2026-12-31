@@ -18,7 +18,7 @@ import trimesh
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-from open3dbuilds import geometry, live, live_physics, physics, pipeline, scene as scene_loader
+from open3dbuilds import geometry, live, live_physics, physics, pipeline, scene as scene_loader, section
 from open3dbuilds.design import Design
 from open3dbuilds.recorder import Recorder
 
@@ -46,6 +46,37 @@ def build(d):
         d.part(key, cq.Workplane("XY", origin=(x, 0, 6)).box(5, 4, 2), process="reference")
     d.step("Place the lid.", "lid")
 """
+# Two parts on one shaft. The sleeve is the heavier half of what the driver turns.
+COAXIAL = """
+import cadquery as cq
+def build(d):
+    d.title = "Coaxial rotor"
+    d.part("base", cq.Workplane("XY", origin=(10, 0, -14)).box(30, 30, 4))
+    d.part("core", cq.Workplane("YZ").circle(5).extrude(20))
+    d.part("sleeve", cq.Workplane("YZ").circle(8).circle(5).extrude(20))
+    d.part("mark", cq.Workplane("XY", origin=(10, 0, 9)).box(2, 2, 2), process="reference")
+    d.part("bench", cq.Workplane("XY", origin=(10, 60, -14)).box(9, 9, 4), process="reference")
+    d.drive("Turn", 360, seconds=2, loop=True)
+    for key in ("core", "sleeve", "mark"):
+        d.move(key, axis=(1, 0, 0), pivot=(0, 0, 0), degrees=360)
+"""
+# An arm sweeps over the floor around a fixed post.
+ARM = """
+import cadquery as cq
+def build(d):
+    d.title = "Arm"
+    d.part("post", cq.Workplane("XY").circle(3).extrude(20))
+    d.part("arm", cq.Workplane("XY", origin=(20, 0, 5)).box(34, 4, 10))
+    d.drive("Turn", 360, seconds=2, loop=True)
+    d.move("arm", pivot=(0, 0, 0), degrees=360)
+"""
+BLOCK = """
+import cadquery as cq
+def build(d):
+    d.title = "Block"
+    d.part("block", cq.Workplane("XY", origin=(0, 0, 5)).box(10, 30, 10))
+"""
+SCOPE_KEYS = set("mode solver bodyModel input parts contacts evaluatedMetrics notEvaluated limitations".split())
 
 
 class TemporaryProject(unittest.TestCase):
@@ -365,8 +396,9 @@ class Mechanisms(TemporaryProject):
             self.assertEqual(len(data["frames"]), 1 + round(60 * data["duration_s"]))
             mech = data["mechanism"]
             self.assertEqual(mech["input"], kind)
-            self.assertEqual(set(mech), set("driverJoint driverPart input inertiaEff damping peakRpm "
-                                            "finalRpm turns maxCouplingError joints warnings".split()))
+            self.assertEqual(set(mech), set("driverJoint driverPart input inertiaEff inertiaEffUnit damping "
+                                            "peakRpm finalRpm turns maxCouplingError fixedParts referenceParts "
+                                            "joints warnings".split()))
             frame = data["frames"][-1]
             self.assertEqual(set(frame), set("t tilt contactN poses joints phase torqueNm rpm".split()))
             self.assertEqual(set(frame["poses"]["wheel"]), {"origin", "quat", "com"})
@@ -409,6 +441,383 @@ class Mechanisms(TemporaryProject):
         assets = {e.get("name"): e.get("inertia") for e in ET.parse(path).findall("./asset/mesh")}
         self.assertEqual(assets["m_base"], "exact")
         self.assertNotEqual(assets["m_wheel"], "exact")
+
+
+class CoupledParts(TemporaryProject):
+    def test_coaxial_parts_share_one_joint(self):
+        self.design(COAXIAL)
+        mech = self.result(mode="mechanism", rpm=60, duration_s=.1)["mechanism"]
+        self.assertEqual(mech["inertiaEffUnit"], "kg·m²")
+        self.assertEqual(mech["fixedParts"], ["base"])
+        self.assertEqual(mech["referenceParts"], ["mark", "bench"])
+        joint, = mech["joints"]
+        self.assertEqual((joint["part"], joint["parts"]), ("core", ["core", "sleeve"]))
+        self.assertEqual(joint["referenceParts"], ["mark"])
+        self.assertEqual((joint["axis"], joint["pivotMm"], joint["inertiaUnit"]), ([1, 0, 0], [0, 0, 0], "kg·m²"))
+        shares = {share["id"]: share for share in joint["partContributions"]}
+        self.assertEqual(list(shares), ["core", "sleeve"])
+        self.assertAlmostEqual(sum(x["inertia"] for x in shares.values()) / mech["inertiaEff"], 1, places=5)
+        self.assertAlmostEqual(sum(x["massG"] for x in shares.values()), joint["massG"], delta=.0011)
+        # Solid and hollow cylinder of PLA, 20 mm long.
+        for key, ro, ri in (("core", .005, 0), ("sleeve", .008, .005)):
+            mass = 1240 * math.pi * (ro**2 - ri**2) * .02
+            self.assertAlmostEqual(shares[key]["massG"] / 1000 / mass, 1, delta=.002)
+            self.assertAlmostEqual(shares[key]["inertia"] / (mass * (ro**2 + ri**2) / 2), 1, delta=.004)
+
+        self.design(COAXIAL.replace('("core", "sleeve", "mark")', '("core",)'))
+        alone = self.result(mode="mechanism", rpm=60, duration_s=.1)["mechanism"]
+        self.assertEqual(alone["joints"][0]["parts"], ["core"])
+        self.assertEqual(alone["fixedParts"], ["base", "sleeve"])
+        self.assertAlmostEqual(alone["inertiaEff"] / shares["core"]["inertia"], 1, places=5)
+        self.assertGreater(mech["inertiaEff"], 6 * alone["inertiaEff"])
+
+    def test_links_without_the_solver_match_the_solver(self):
+        track = SMALL.replace('d.move("wheel", pivot=(5, 0, 0), degrees=360)',
+                              'd.track("wheel", [(0,0,0,0,0),(.5,100,4,-2,3),(1,360,0,0,0)])')
+        both = SMALL.replace("360, seconds=2, loop=True", "90, seconds=2").replace(
+            "degrees=360", "degrees=-90, slide=(4, 3, 0)")
+        for name, design in (("coaxial", COAXIAL), ("track", track), ("slide and hinge", both)):
+            with self.subTest(name):
+                self.design(design)
+                scene = physics.load_scene(self.project)
+                described = physics.describe_mechanism_links(scene)
+                self.assertEqual(described["driver"], scene["driver"])
+                m = physics.build_mechanism(scene, self.project)
+                report = physics._joint_report(m)
+                self.assertEqual(len(report), len(described["joints"]))
+                for joint, expected in zip(report, described["joints"]):
+                    self.assertEqual({key: joint[key] for key in expected}, expected)
+                self.assertEqual(sum(j["driver"] for j in described["joints"]), 1)
+                # Each share is taken at its own joint. The ratios bring them together at the driver.
+                total = sum(share["inertia"] * j["ratio"]**2 for j in report for share in j["partContributions"])
+                if name != "track":
+                    self.assertAlmostEqual(total / m.driver["inertiaEff"], 1, places=5)
+        self.assertEqual([(j["type"], j["inertiaUnit"], j["pivotMm"]) for j in report],
+                         [("slide", "kg", None), ("hinge", "kg·m²", [5, 0, 0])])
+        self.design(PAYLOAD)
+        described = physics.describe_mechanism_links(physics.load_scene(self.project))
+        self.assertEqual((described["driver"], described["joints"]), (None, []))
+        self.assertEqual(described["fixedParts"], ["shell_bottom", "lid"])
+
+    def test_slide_reports_mass(self):
+        self.design(SMALL.replace('360, seconds=2, loop=True', '25, unit="mm", seconds=2')
+                    .replace('degrees=360', 'slide=(25,0,0)'))
+        data = self.result(mode="mechanism", torque_nm=.001, duration_s=.05)
+        mech = data["mechanism"]
+        self.assertEqual(mech["inertiaEffUnit"], "kg")
+        share, = mech["joints"][0]["partContributions"]
+        self.assertAlmostEqual(share["inertia"], 10 * 8 * 4 * 1.24e-6)
+        self.assertAlmostEqual(share["inertia"], mech["inertiaEff"])
+        self.assertEqual(data["scope"]["input"]["unit"], "N")
+        self.assertIn("peakRpm", data["scope"]["notEvaluated"])
+
+
+class Scope(TemporaryProject):
+    def scope(self, data, mode, evaluated):
+        scope = data["scope"]
+        self.assertEqual(set(scope), SCOPE_KEYS)
+        self.assertEqual((scope["mode"], scope["bodyModel"], scope["solver"]), (mode, "rigid", "MuJoCo 4.2.0"))
+        self.assertEqual(set(scope["input"]), {"kind", "value", "unit", "summary"})
+        self.assertTrue(scope["input"]["summary"])
+        self.assertIs(scope["contacts"]["evaluated"], evaluated)
+        self.assertEqual(bool(scope["contacts"]["pairs"]), evaluated)
+        self.assertFalse(set(scope["evaluatedMetrics"]) & set(scope["notEvaluated"]))
+        self.assertEqual(len(scope["evaluatedMetrics"]), len(set(scope["evaluatedMetrics"])))
+        self.assertIn("elasticDeformation", scope["notEvaluated"])
+        self.assertTrue(all(scope["notEvaluated"].values()))
+        self.assertTrue(all(set(e) == {"pair", "reason"} for e in scope["contacts"]["excluded"]))
+        json.dumps(scope, allow_nan=False)
+        return scope
+
+    def test_mechanism(self):
+        self.design(COAXIAL)
+        contact = {"max_contact_force_N", "tipped", "max_tilt_deg"}
+        data = self.result(mode="mechanism", rpm=30, duration_s=.1)
+        scope = self.scope(data, "mechanism", False)
+        self.assertIs(type(data["max_contact_force_N"]), float)
+        self.assertLessEqual(contact, set(scope["notEvaluated"]))
+        self.assertEqual(scope["parts"], dict(moving=["core", "sleeve"], fixed=["base"], reference=["mark", "bench"]))
+        self.assertEqual((scope["input"]["kind"], scope["input"]["value"], scope["input"]["unit"]), ("rpm", 30, "rpm"))
+        free = self.scope(self.result(mode="mechanism", duration_s=.1, free_base=True), "mechanism", True)
+        self.assertEqual(free["contacts"]["pairs"], ["base <-> floor"])
+        self.assertIn("mechanism parts <-> mechanism parts", [e["pair"] for e in free["contacts"]["excluded"]])
+        self.assertLessEqual(contact, set(free["evaluatedMetrics"]))
+        self.assertIn("partToPartContact", free["notEvaluated"])
+        self.assertEqual(free["input"]["kind"], "flick")
+
+    def test_free_bodies(self):
+        self.design(PAYLOAD)
+        for mode, kind, value, unit in (("drop", "drop", 40, "mm"), ("stability", "tilt", 15, "deg"),
+                                        ("push", "push", [2, 0, 0], "N")):
+            for assembled in (False, True):
+                with self.subTest(mode=mode, assembled=assembled):
+                    data = self.result(mode=mode, assembled=assembled, duration_s=.05)
+                    scope = self.scope(data, mode, True)
+                    self.assertIn("dynamic parts <-> floor", scope["contacts"]["pairs"])
+                    # `bench` stands in the world as an obstacle. The other references ride along.
+                    self.assertIn("dynamic parts <-> reference parts", scope["contacts"]["pairs"])
+                    self.assertEqual("part <-> part" in scope["contacts"]["pairs"], not assembled)
+                    self.assertEqual("part <-> part" in [e["pair"] for e in scope["contacts"]["excluded"]], assembled)
+                    self.assertIn("max_contact_force_N", scope["evaluatedMetrics"])
+                    self.assertEqual(scope["parts"]["moving"], ["shell_bottom", "lid"])
+                    self.assertEqual([scope["input"][k] for k in ("kind", "value", "unit")], [kind, value, unit])
+
+    def test_live(self):
+        self.design(COAXIAL)
+        e = self.engine()
+        info = e.info()
+        batch = self.result(mode="mechanism", duration_s=.05)
+        live_scope, scope = self.scope(info, "mechanism", False), batch["scope"]
+        self.assertEqual(live_scope["input"]["kind"], "interactive")
+        for key in ("parts", "contacts", "limitations"):
+            self.assertEqual(live_scope[key], scope[key])
+        self.assertLessEqual({"contactN", "tilt", *scope["notEvaluated"]}, set(live_scope["notEvaluated"]))
+        for key in ("inertiaEff", "inertiaEffUnit", "fixedParts", "referenceParts"):
+            self.assertEqual(info[key], batch["mechanism"][key])
+        for key in ("parts", "inertiaUnit", "partContributions", "massG", "axis", "pivotMm"):
+            self.assertEqual(info["joints"][0][key], batch["mechanism"]["joints"][0][key])
+        self.assertEqual(set(e.latest()), STATE_KEYS)
+        json.dumps(info, allow_nan=False)
+        free = self.scope(self.engine(free_base=True).info(), "mechanism", True)
+        self.assertIn("contactN", free["evaluatedMetrics"])
+        self.design(PAYLOAD)
+        for assembled in (False, True):
+            info = self.engine(assembled=assembled).info()
+            scope = self.scope(info, "free", True)
+            self.assertEqual("part <-> part" in scope["contacts"]["pairs"], not assembled)
+            self.assertEqual(info["fixedParts"], [])
+            self.assertNotIn("inertiaEff", info)
+
+    def test_concave_parts_are_named(self):
+        self.design(BLOCK.replace('.box(10, 30, 10)', '.box(10, 30, 10).faces(">Z").shell(-1)'))
+        scope = self.scope(self.result(mode="drop", duration_s=.05), "drop", True)
+        self.assertIn("block", scope["limitations"][-1])
+        self.design(BLOCK)
+        scope = self.scope(self.result(mode="drop", duration_s=.05), "drop", True)
+        self.assertNotIn("block", " ".join(scope["limitations"]))
+
+
+class ContactTrials(TemporaryProject):
+    def trial(self, design, **options):
+        self.design(design)
+        data = self.result(mode="contact-trial", **options)
+        self.assertFalse(data["warnings"])
+        return data, data["contactTrial"]
+
+    def test_arm_sweeps_probe_into_zone(self):
+        spec = dict(rpm=30, probe_shape="box", probe_size_mm=5, probe_positions_mm=[(25, 10, 2.5)])
+        # A probe that is still pushed through the zone is in it, but not captured.
+        _, trial = self.trial(ARM, **spec, duration_s=.6, target_zone_mm=(-20, 0, 0, 20, 60, 10))
+        probe = trial["trials"][0]["probes"][0]
+        self.assertEqual((probe["inZone"], probe["captured"], trial["summary"]["captureRate"]), (True, False, 0))
+        self.assertGreater(probe["finalSpeedMmS"], 50)
+        # An arm that stops at 90° leaves it there. The corners are given in mixed order.
+        stops = ARM.replace("360, seconds=2, loop=True", "90, seconds=1").replace("degrees=360", "degrees=90")
+        data, trial = self.trial(stops, **spec, duration_s=1, target_zone_mm=(20, 60, 10, -20, 0, 0))
+        self.assertEqual(trial["targetZoneMm"], dict(min=[-20, 0, 0], max=[20, 60, 10]))
+        self.assertEqual(trial["summary"], dict(totalTrials=1, totalProbes=1, capturedProbes=1, captureRate=1.,
+                                                maxContactForceN=trial["trials"][0]["maxContactForceN"]))
+        self.assertEqual(data["max_contact_force_N"], trial["summary"]["maxContactForceN"])
+        probe, = trial["trials"][0]["probes"]
+        self.assertTrue(probe["inZone"] and probe["captured"])
+        weight = trial["probeSpec"]["massG"] / 1000 * 9.81
+        self.assertAlmostEqual(trial["probeSpec"]["massG"], 125 * 1.1e-3)
+        self.assertGreater(probe["maxContactForceN"], 2 * weight)
+        self.assertLess(probe["finalSpeedMmS"], 5)
+        path = np.array(probe["trajectoryMm"])
+        self.assertTrue(20 <= len(path) <= 40)
+        self.assertEqual((path[0].tolist(), path[-1, 0]), ([0, 25, 10, 2.5], 1))
+        self.assertEqual(path[-1, 1:].tolist(), probe["endMm"])
+        self.assertTrue((np.diff(path[:, 0]) > 0).all())
+        np.testing.assert_allclose(path[:, 3], 2.5, atol=.3)  # it stays on the floor
+        self.assertAlmostEqual(probe["displacementMm"], math.dist(probe["startMm"], probe["endMm"]), places=2)
+        self.assertTrue(data["stable"] and data["settled"])
+        self.assertEqual(data["frames_count"], 61)
+        self.assertEqual(set(data["frames"][-1]), set("t tilt contactN poses joints phase torqueNm rpm".split()))
+        self.assertEqual(set(data["frames"][-1]["poses"]), {"post", "arm"})
+        # The speed controller gives way a little to its damping and to the load of the probe.
+        self.assertTrue(25 < data["mechanism"]["peakRpm"] < 30.5)
+
+        scope = data["scope"]
+        self.assertTrue(scope["contacts"]["evaluated"])
+        self.assertEqual(scope["contacts"]["pairs"],
+                         ["moving parts <-> probes", "fixed parts <-> probes", "probes <-> floor"])
+        self.assertIn("elasticDeformation", scope["notEvaluated"])
+        self.assertIn("captureRate", scope["evaluatedMetrics"])
+        self.assertIn("convex hull", " ".join(scope["limitations"]))
+        self.assertIn("stalls", " ".join(scope["limitations"]))
+        self.assertEqual(scope["input"]["kind"], "contact-trial")
+
+    def test_phase_sweep(self):
+        data, trial = self.trial(ARM, rpm=30, duration_s=.6, sweep_phases=3, probe_size_mm=5,
+                                 probe_positions_mm=[(25, 10, 2.5), (25, -10, 2.5)])
+        self.assertEqual([t["startPhase"] for t in trial["trials"]], [0, .3333, .6667])
+        self.assertEqual((trial["summary"]["totalTrials"], trial["summary"]["totalProbes"]), (3, 6))
+        self.assertIsNone(trial["targetZoneMm"])
+        self.assertIsNone(trial["summary"]["captureRate"])
+        self.assertIsNone(trial["trials"][0]["capturedCount"])
+        self.assertIsNone(trial["trials"][0]["probes"][0]["captured"])
+        self.assertIn("captureRate", data["scope"]["notEvaluated"])
+        self.assertIn("probe <-> probe", data["scope"]["contacts"]["pairs"])
+        # Only the arm that starts in front of a probe reaches it within 0.3 turns.
+        moved = [[p["displacementMm"] > 1 for p in t["probes"]] for t in trial["trials"]]
+        self.assertEqual(moved, [[True, False], [False, False], [False, True]])
+        self.assertTrue(all(p["trajectoryMm"][0][1:] == p["startMm"] for t in trial["trials"] for p in t["probes"]))
+        # The replay is the last trial.
+        self.assertAlmostEqual(data["frames"][0]["phase"], 2 / 3)
+        self.assertAlmostEqual(data["mechanism"]["turns"], .29, delta=.02)
+
+    def test_travel_and_rest(self):
+        spec = dict(probe_shape="box", probe_size_mm=4, probe_positions_mm=[(20, 0, 2)], duration_s=1)
+        data, trial = self.trial(BLOCK, **spec, travel_speed_mm_s=-40, travel_dir=(-2, 0, 0))
+        self.assertEqual(trial["travel"], dict(speedMmS=-40, dir=[-1, 0, 0]))
+        self.assertAlmostEqual(data["frames"][-1]["poses"]["block"]["origin"][0], 40, delta=.01)
+        probe = trial["trials"][0]["probes"][0]
+        self.assertAlmostEqual(probe["endMm"][0], 5 + 40 + 2, delta=1)  # in front of the leading face
+        self.assertNotIn("mechanism", data)
+        self.assertEqual(data["scope"]["parts"]["fixed"], ["block"])
+        self.assertNotIn("moving parts <-> probes", data["scope"]["contacts"]["pairs"])
+        # Without travel a ball rests on one point with its weight.
+        data, trial = self.trial(BLOCK, **{**spec, "probe_shape": "sphere"})
+        self.assertLess(trial["trials"][0]["probes"][0]["displacementMm"], .01)
+        weight = trial["probeSpec"]["massG"] / 1000 * 9.81
+        self.assertAlmostEqual(data["frames"][-1]["contactN"] / weight, 1, delta=.01)
+        # The base also carries a mechanism and its references.
+        design = ARM.replace('    d.drive(', '    d.part("tag", cq.Workplane("XY", origin=(0, 0, 25)).box(2, 2, 2), '
+                                             'process="reference")\n    d.drive(')
+        data, _ = self.trial(design, rpm=30, duration_s=.5, travel_speed_mm_s=40, travel_dir=(0, 1, 0),
+                             probe_positions_mm=[(-30, 0, 1)])
+        for pid in ("post", "arm", "tag"):
+            self.assertAlmostEqual(data["frames"][-1]["poses"][pid]["origin"][1], 20, delta=.01)
+        self.assertAlmostEqual(data["mechanism"]["finalRpm"], 30, delta=1)
+
+    def test_shapes_and_default_position(self):
+        # The arm hangs above the floor, the fixed post stands beside its middle.
+        design = ARM.replace("origin=(20, 0, 5)", "origin=(20, 0, 15)")
+        for shape, size, real, height in (("sphere", 2, 2, 1), ("box", [2, 3, 4], [2, 3, 4], 2),
+                                          ("capsule", 2, [2, 4], 1), ("capsule", [1, 6], [1, 6], .5)):
+            with self.subTest(shape=shape, size=size):
+                _, trial = self.trial(design, duration_s=.1, probe_shape=shape, probe_size_mm=size, probe_mass_g=.5)
+                self.assertEqual(trial["probeSpec"], dict(shape=shape, sizeMm=real, massG=.5, friction=.35, count=1))
+                np.testing.assert_allclose(trial["trials"][0]["probes"][0]["startMm"], [20, 0, height])
+                self.assertLess(trial["trials"][0]["probes"][0]["displacementMm"], .05)
+        _, trial = self.trial(design, duration_s=.02, probe_size_mm=.2)
+        self.assertEqual(trial["probeSpec"]["massG"], .005)
+
+    def test_contact_groups_and_mass(self):
+        self.design(ARM)
+        scene = physics.load_scene(self.project)
+        for shape, size in (("sphere", 4), ("box", [2, 4, 6]), ("capsule", [3, 9])):
+            trial = physics._contact_trial(shape, size, [(0, 0, 0), (1, 0, 0)], None, .35, None, 1, 0, (1, 0, 0), 5)
+            m = physics.build_mechanism(scene, self.project, trial=trial)
+            pairs = {frozenset(m.model.geom(g).name for g in c.geom) for c in m.data.contact}
+            self.assertEqual(pairs, {frozenset(p) for p in (("probe_0", "g_post"), ("probe_1", "g_post"),
+                             ("probe_0", "floor"), ("probe_1", "floor"), ("probe_0", "probe_1"))} |
+                             ({frozenset((p, "g_arm")) for p in ("probe_0", "probe_1")} & pairs))
+            self.assertAlmostEqual(m.model.body("probe_0").mass[0] * 1000, trial.mass_g)
+            mesh = dict(sphere=trimesh.creation.icosphere(subdivisions=4, radius=2),
+                        box=trimesh.creation.box([2, 4, 6]),
+                        capsule=trimesh.creation.capsule(height=6, radius=1.5, count=[64, 64]))[shape]
+            expected = np.sort(mesh.principal_inertia_components / mesh.volume * trial.mass_g * 1e-9)
+            np.testing.assert_allclose(np.sort(m.model.body("probe_0").inertia), expected, rtol=.01)
+
+    def test_warnings(self):
+        self.design(ARM)
+        data = self.result(mode="contact-trial", duration_s=.02, probe_positions_mm=[(20, 0, 5)])
+        self.assertIn("probe_0 starts inside arm", data["warnings"][0])
+        self.design(ARM.replace("pivot=(0, 0, 0)", "axis=(1, 0, 0), pivot=(0, 0, 1)"))
+        data = self.result(mode="contact-trial", duration_s=.02, probe_positions_mm=[(60, 0, 1)])
+        self.assertIn("below the floor", " ".join(data["warnings"]))
+
+    def test_validation(self):
+        self.design(BLOCK)
+        for bad in (dict(probe_shape="cone"), dict(probe_size_mm=0), dict(probe_size_mm=[1, 2]),
+                    dict(probe_size_mm=math.nan), dict(probe_shape="capsule", probe_size_mm=[4, 4]),
+                    dict(probe_positions_mm=[]), dict(probe_positions_mm=[(1, 2)]), dict(probe_mass_g=0),
+                    dict(probe_friction=-1), dict(target_zone_mm=(1, 2, 3)), dict(sweep_phases=0),
+                    dict(sweep_phases=49), dict(sweep_phases=1.5), dict(travel_speed_mm_s=math.inf),
+                    dict(travel_dir=(0, 0, 0)), dict(settle_speed_mm_s=-1), dict(free_base=True), dict(rpm=10)):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                physics.simulate(self.project, mode="contact-trial", **bad)
+        self.assertFalse((self.project / "try_physics.json").exists())
+
+
+class Sections(TemporaryProject):
+    def test_coaxial_contours(self):
+        self.design(COAXIAL)
+        svg = self.project / "out/section.svg"
+        result = section.export_section(self.project, plane="yz", offset_mm=7, svg_output=svg)
+        saved = json.loads((self.project / "section.json").read_text())
+        self.assertEqual(saved, {k: v for k, v in result.items() if k not in ("output", "svg")})
+        self.assertEqual(Path(result["output"]), (self.project / "section.json").resolve())
+        self.assertEqual((saved["units"], saved["coordinateSystem"]), ("mm", "right-handed assembly mm"))
+        self.assertEqual(saved["plane"], dict(name="YZ", originMm=[7, 0, 0], normal=[1, 0, 0], u=[0, 1, 0],
+                                              v=[0, 0, 1], offsetMm=7))
+        self.assertEqual((saved["partCount"], saved["contourCount"], saved["warnings"]), (3, 4, []))
+        self.assertEqual(saved["joints"][0]["parts"], ["core", "sleeve"])
+        self.assertEqual(saved["driver"]["span"], 360)
+        parts = {p["id"]: p for p in saved["parts"]}
+        for pid, radii in (("core", [5]), ("sleeve", [8, 5])):
+            contours = sorted(parts[pid]["contours_2d_mm"], key=lambda c: -c["areaMm2"])
+            self.assertEqual([c["hole"] for c in contours], [False, True][:len(radii)])
+            for contour, r in zip(contours, radii):
+                self.assertTrue(contour["closed"])
+                self.assertAlmostEqual(contour["areaMm2"] / (math.pi * r**2), 1, delta=.002)
+                self.assertAlmostEqual(contour["lengthMm"] / (math.tau * r), 1, delta=.001)
+                self.assertLess(np.ptp(np.linalg.norm(contour["points"], axis=1)), .06)
+                self.assertNotEqual(contour["points"][0], contour["points"][-1])
+        self.assertAlmostEqual(parts["sleeve"]["areaMm2"] / (math.pi * (8**2 - 5**2)), 1, delta=.002)
+        self.assertAlmostEqual(parts["base"]["areaMm2"], 120)
+        for flat, space in zip(parts["sleeve"]["contours_2d_mm"], parts["sleeve"]["contours_3d_mm"]):
+            np.testing.assert_allclose(np.array(space["points"])[:, 1:], flat["points"], atol=1e-9)
+            np.testing.assert_allclose(np.array(space["points"])[:, 0], 7, atol=1e-6)
+        sleeve = parts["sleeve"]
+        self.assertEqual(sleeve["transform4x4"], np.eye(4).tolist())
+        self.assertEqual(sleeve["motion"], dict(axis=[1, 0, 0], pivotMm=[0, 0, 0], degrees=360, slideMm=[0, 0, 0]))
+        self.assertIsNone(parts["base"]["motion"])
+        self.assertEqual((sleeve["process"], sleeve["densityGCm3"]), ("print", 1.24))
+        np.testing.assert_allclose(sleeve["boundsMm"], [[0, -8, -8], [20, 8, 8]], atol=.05)
+        root = ET.parse(svg).getroot()
+        ns = "{http://www.w3.org/2000/svg}"
+        self.assertEqual([p.get("id") for p in root.iter(ns + "path")], ["base", "core", "sleeve"])
+        self.assertIn("10 mm", [t.text for t in root.iter(ns + "text")])
+
+    def test_planes_and_selection(self):
+        self.design(COAXIAL)
+        out = self.project / "cut.json"
+        result = section.export_section(self.project, part_ids=["sleeve"], output=out)
+        self.assertTrue(out.is_file())
+        self.assertFalse((self.project / "section.json").exists())
+        self.assertNotIn("svg", result)
+        self.assertEqual([p["id"] for p in result["parts"]], ["sleeve"])
+        self.assertEqual(result["contourCount"], 2)  # both walls of the tube
+        self.assertAlmostEqual(result["parts"][0]["areaMm2"], 2 * 3 * 20, delta=.2)
+        self.assertEqual(section.export_section(self.project, include_reference=True)["partCount"], 5)
+        self.assertEqual(section.export_section(self.project, part_ids=["mark"])["partCount"], 1)
+        for normal in ((0, 0, 5), (1, 0, 0), (0, 1, 0), (1, 1, 1), (-1, 2, .3)):
+            plane = section.export_section(self.project, normal=normal, origin_mm=(10, 0, 0))["plane"]
+            basis = np.array([plane["u"], plane["v"], plane["normal"]])
+            np.testing.assert_allclose(basis @ basis.T, np.eye(3), atol=1e-12)
+            self.assertAlmostEqual(np.linalg.det(basis), 1)
+            np.testing.assert_allclose(plane["normal"], np.array(normal) / np.linalg.norm(normal))
+        # A cut at 45° through the core is an ellipse with sqrt(2) times the area.
+        tilted = section.export_section(self.project, normal=(1, 0, 1), origin_mm=(10, 0, 0), part_ids=["core"])
+        self.assertAlmostEqual(tilted["parts"][0]["areaMm2"] / (25 * math.pi * math.sqrt(2)), 1, delta=.002)
+        with self.assertRaisesRegex(ValueError, "Unknown part: missing"):
+            section.export_section(self.project, part_ids=["core", "missing"])
+        for bad in (dict(plane="AB"), dict(normal=(0, 0, 0)), dict(offset_mm=math.nan), dict(origin_mm=(1, 2))):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                section.export_section(self.project, **bad)
+
+    def test_misses_are_explained(self):
+        self.design(COAXIAL)
+        svg = self.project / "empty.svg"
+        result = section.export_section(self.project, offset_mm=500, svg_output=svg)
+        self.assertEqual(result["contourCount"], 0)
+        self.assertIn("does not cut", result["warnings"][0])
+        ET.parse(svg)
+        result = section.export_section(self.project, plane="YZ", offset_mm=20, part_ids=["core"])
+        self.assertIn("core only touches the plane", result["warnings"][0])
 
 
 class Live(TemporaryProject):

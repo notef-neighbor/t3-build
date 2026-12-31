@@ -33,7 +33,7 @@ sys.path[:0] = [str(SCRIPTS), str(SCRIPTS / "tests")]
 
 import test_easyeda as boards  # noqa: E402
 
-from open3dbuilds import easyeda, pipeline, sculta_bridge, server, studio_server, studio_tools  # noqa: E402
+from open3dbuilds import __version__, easyeda, pipeline, sculta_bridge, server, studio_server, studio_tools  # noqa: E402
 from open3dbuilds.live import Live  # noqa: E402
 from open3dbuilds.t3_preview import export_preview, render_html  # noqa: E402
 
@@ -219,10 +219,48 @@ class FakeEngine:
         handler.wfile.write(body)
 
 
-def make_fake(project):
-    engine = FakeEngine(project)
+SLEEVE = {
+    **PARTS,
+    # On the shaft of the crank, so both turn as one.
+    "sleeve": (box((8, 8, 8), (15, 0, 13)), part("sleeve", bed=1, motion=dict(PARTS["crank"][1]["motion"]))),
+}
+NO_CONTACT = "The parts of a mechanism do not collide here"
+SCOPE = {
+    "mode": "mechanism", "solver": "MuJoCo 4.2.0", "bodyModel": "rigid",
+    "input": {"kind": "rpm", "value": 191, "unit": "rpm", "summary": "Driver held at 191 rpm"},
+    "parts": {"moving": ["crank", "sleeve", "wheel"], "fixed": ["case"], "reference": []},
+    "contacts": {"evaluated": False, "pairs": [], "excluded": [{"pair": "part × part", "reason": NO_CONTACT}]},
+    "evaluatedMetrics": ["peakRpm", "turns"],
+    "notEvaluated": {"max_contact_force_N": NO_CONTACT, "contactN": NO_CONTACT, "elasticDeformation": "Bodies are rigid", "gearBacklash": "Ideal ratio"},
+    "limitations": ["Rigid bodies only"],
+}  # fmt: skip
+
+
+def coupled(name, parts, ratio, driver):
+    return {"name": name, "part": parts[0], "parts": parts, "referenceParts": [], "type": "hinge", "unit": "deg",
+            "ratio": ratio, "axis": [0, 0, 1], "pivotMm": [15, 0, 0], "driver": driver, "massG": 4.2, "inertiaUnit": "kg·m²",
+            "partContributions": [{"id": p, "massG": 2.1, "inertia": 2.5e-7, "inertiaUnit": "kg·m²"} for p in parts]}  # fmt: skip
+
+
+COUPLED = {
+    "joints": [coupled("j_crank_rot", ["crank", "sleeve"], 1.0, True), coupled("j_wheel_rot", ["wheel"], -0.5, False)],
+    "fixedParts": ["case"], "referenceParts": [], "inertiaEff": 9.58e-7, "inertiaEffUnit": "kg·m²",
+}  # fmt: skip
+
+
+class ScopeEngine(FakeEngine):
+    def info(self):
+        return {**super().info(), **COUPLED, "scope": SCOPE}
+
+
+def make_fake(project, kind=FakeEngine):
+    engine = kind(project)
     engine.start()
     return engine
+
+
+def make_scoped(project):
+    return make_fake(project, ScopeEngine)
 
 
 def wait_for(probe, seconds=8.0, what="condition"):
@@ -1096,10 +1134,35 @@ class RenderTest(unittest.TestCase):
             page = Path(result["html"]).read_text("utf-8")
             _, data = render_html(project)
         self.assertEqual(data["physics"], {"stable": True, "mode": "drop"})
+        self.assertEqual(data["t3BuildVersion"], __version__)
         self.assertTrue(result["hasPhysics"])
         self.assertIn('"liveServer":false', page)
         self.assertNotRegex(page, r"<(script|img|link|iframe)[^>]+(src|href)=(?!\"data:)")
         self.assertNotRegex(page, r"https?://|@import|url\(")
+
+    def test_page_knows_scope_and_coupled_parts(self):
+        with tempfile.TemporaryDirectory(prefix="o3d_studio_") as folder:
+            project = Path(folder)
+            publish(project, "v001", SLEEVE)
+            trial = {"probes": 3}
+            run = {"mode": "mechanism", "scope": SCOPE, "mechanism": COUPLED, "contactTrial": trial, "frames": [{"t": 0}]}
+            (project / "try_physics.json").write_text(json.dumps(run))
+            page, data = render_html(project)
+        self.assertEqual(data["physics"], {k: v for k, v in run.items() if k != "frames"})
+        embedded = page.split('<script id="scene-data" type="application/json">')[1].split("</script>")[0]
+        links = json.loads(embedded)["mechanismLinks"]
+        self.assertEqual({j["name"]: j["parts"] for j in links["joints"]},
+                         {"j_crank_rot": ["crank", "sleeve"], "j_wheel_rot": ["wheel"]})  # fmt: skip
+        self.assertEqual(links["fixedParts"], ["case"])
+
+    def test_page_opens_without_a_joint_list(self):
+        with tempfile.TemporaryDirectory(prefix="o3d_studio_") as folder:
+            project = Path(folder)
+            old = {**PARTS, "crank": (PARTS["crank"][0], part("crank", bed=2, motion={"degrees": 720}))}
+            publish(project, "v001", old)
+            _, data = render_html(project)
+        self.assertEqual(data["mechanismLinks"]["joints"], [])
+        self.assertEqual(len(data["parts"]), len(PARTS))
 
 
 # The page in a real browser --------------------------------------------------------------------
@@ -1528,6 +1591,120 @@ class PageTest(BrowserCase):
                 self.assertEqual(page.js("fileStem(DATA.title)"), stem)
         self.assertEqual(page.js("[fileStem('!?'), fileStem('')]"), ["t3-build", "t3-build"])
         self.assertLessEqual(page.js("new TextEncoder().encode(fileStem('𠮷'.repeat(200))).length"), 240)
+
+
+class ScopeTest(BrowserCase):
+    """What Try it says about its own numbers, and which parts a joint moves."""
+
+    TEXT = "document.getElementById('drawer').innerText"
+    LIT = "[...highlightedPartIds].sort()"
+    STYLES = "Object.fromEntries(DATA.parts.map(p => [p.id, jointStyle(p, partStyle(p))]).filter(x => x[1]).map(([id, s]) => [id, [s.terra, s.ghost]]))"
+
+    engine = staticmethod(make_scoped)
+
+    def prepare(self):
+        publish(self.project, "v001", SLEEVE)
+
+    def test_live_scope_and_joint_highlight(self):
+        page = self.page
+        self.open("try")
+        page.wait("mj.on")
+        self.assertTrue(page.js("document.getElementById('drawer').classList.contains('hidden')"))
+        self.assertNotIn("0.00 N", page.js("document.getElementById('try-contact-scope').textContent"))
+        page("click", sel="#btn-try-scope")
+        text = page.js(self.TEXT)
+        for words in ("MuJoCo 4.2 · Rigid bodies", "Driver held at 191 rpm", "Not evaluated", NO_CONTACT, "Contact force",
+                      "Elastic deformation", "Gear backlash", "9.58e-7 kg·m²", "2.50e-7 kg·m²", "sleeve", "case"):  # fmt: skip
+            self.assertIn(words, text)
+        self.assertNotRegex(text, r"\b0(\.0+)? N\b")
+        self.assertEqual(text.count("Contact force"), 1)
+        self.assertNotIn("Contact n", text)
+        self.assertEqual(page.js("document.getElementById('btn-try-scope').getAttribute('aria-expanded')"), "true")
+
+        page("click", sel="[data-joint=j_crank_rot]")
+        self.assertEqual(page.js(self.LIT), ["crank", "sleeve"])
+        self.assertEqual(page.js("[...document.querySelectorAll('.joint-item.active')].map(b => b.dataset.joint)"), ["j_crank_rot"])
+        self.assertEqual(page.js("document.activeElement.dataset.joint"), "j_crank_rot")
+        styles = page.js(self.STYLES)
+        self.assertEqual([styles[k] for k in ("crank", "sleeve", "wheel", "case")], [[True, False]] * 2 + [[False, True]] * 2)
+        page("click", sel="[data-joint=j_wheel_rot]")
+        self.assertEqual(page.js(self.LIT), ["wheel"])
+        page("press", key="Escape")
+        self.assertEqual(page.js(f"[{self.LIT}, selectedJointName, document.querySelectorAll('.joint-item.active').length]"), [[], None, 0])
+        page("click", sel="[data-joint=j_crank_rot]")
+        page("click", sel="[data-joint=j_crank_rot]")
+        self.assertIsNone(page.js("selectedJointName"))
+        page("click", sel="[data-joint=j_crank_rot]")
+        page("click", sel="[data-tab=editor]")
+        self.assertIsNone(page.js("selectedJointName"))
+        self.assertEqual(self.page("logged"), [])
+
+    def test_contact_pill_opens_the_scope(self):
+        page = self.page
+        self.open("try")
+        page.wait("mj.on")
+        page("click", sel="#try-contact-scope")
+        self.assertTrue(page.js("document.getElementById('calc-scope').checkVisibility()"))
+        # The open panel follows the engine that runs.
+        page("click", sel="#try-engine")
+        page.wait("!mj.on")
+        self.assertIn("Offline JS (approx)", page.js(self.TEXT))
+        self.assertIsNone(page.js("document.getElementById('try-contact-scope')"))
+        page("click", sel="#btn-try-scope")
+        self.assertTrue(page.js("document.getElementById('drawer').inert"))
+
+    def test_editor_lists_every_joint(self):
+        page = self.page
+        self.open("editor")
+        self.assertEqual(page.js("[...document.querySelectorAll('.joint-item')].map(b => [b.dataset.joint, [...b.querySelectorAll('.joint-parts .part-chip')].map(c => c.innerText)])"),
+                         [["j_crank_rot", ["crank", "sleeve"]], ["j_wheel_rot", ["wheel"]]])  # fmt: skip
+        page("click", sel="[data-joint=j_crank_rot]")
+        self.assertEqual(page.js(self.LIT), ["crank", "sleeve"])
+        page("click", sel=".part-item[data-pid=wheel] .part-row")
+        self.assertTrue(page.js("document.querySelector('[data-joint=j_crank_rot]').classList.contains('active')"), "kept when the list is drawn anew")
+
+    def test_offline_page_on_a_phone(self):
+        page = self.page
+        self.addCleanup(page, "size", width=1100, height=720)
+        page("size", width=390, height=844)
+        fits = """['stage-tr', 'drawer'].every(id => { const r = document.getElementById(id).getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth; })
+          && document.documentElement.scrollWidth <= innerWidth"""
+        for lang, title, words in (("en", "Mock crank", ("Not evaluated", "Offline JS (approx)", "coupled parts")),
+                                   ("ja", "歯車ハンドル", ("未評価", "計算範囲", "固定部品", "有効慣性"))):  # fmt: skip
+            with self.subTest(lang):
+                publish(self.project, f"v00{2 if lang == 'en' else 3}", SLEEVE, title=title)
+                target = Path(export_preview(self.project)["html"]).as_uri() + "?tab=try"
+                page("goto", url=target)
+                page("click", sel="#btn-try-scope")
+                text = page.js(self.TEXT)
+                for word in words:
+                    self.assertIn(word, text)
+                page("click", sel="[data-joint=j_crank_rot]")
+                self.assertEqual(page.js(self.LIT), ["crank", "sleeve"])
+                self.assertTrue(page.js(fits))
+                # The sheet does not cover the parts that the joint moves, and closing it brings the old view back.
+                page.wait("""(() => { const { top, bottom } = freeArea(), h = canvas.clientHeight, w = canvas.clientWidth;
+                  const vp = M4.mul(M4.persp(FOV, w / h, 0.5, 9999), M4.lookAt(getEye(), cam.target, [0,0,1]));
+                  return DATA.parts.filter(p => highlightedPartIds.has(p.id)).every(p => p.bounds.every(b => {
+                    const [, y] = project2D(vp, matPt(partMatrix(p), b), w, h); return y > top && y < bottom; })); })()""")
+                page("click", sel="#btn-try-scope")
+                self.assertIsNone(page.js("selectedJointName"))
+                page.wait("(() => { const now = camKey(); setView(null); frameAroundPanel(); return now === camKey(); })()")
+
+    def test_last_run_is_named_as_such(self):
+        run = {"mode": "mechanism", "scope": SCOPE, "mechanism": COUPLED}
+        (self.project / "try_physics.json").write_text(json.dumps(run))
+        self.page("goto", url=Path(export_preview(self.project)["html"]).as_uri() + "?tab=try")
+        self.page("click", sel="#btn-try-scope")
+        text = self.page.js(self.TEXT)
+        for words in ("Last run (mechanism)", "Offline JS approximation", "Driver held at 191 rpm", "9.58e-7 kg·m²"):
+            self.assertIn(words, text)
+        # The inertia of a design with other joints says nothing about this one.
+        run["mechanism"] = {**COUPLED, "joints": [coupled("j_crank_rot", ["crank"], 1.0, True)]}
+        (self.project / "try_physics.json").write_text(json.dumps(run))
+        self.page("goto", url=Path(export_preview(self.project)["html"]).as_uri() + "?tab=try")
+        self.page("click", sel="#btn-try-scope")
+        self.assertNotIn("9.58e-7", self.page.js(self.TEXT))
 
 
 class OrderPolicyTest(unittest.TestCase):

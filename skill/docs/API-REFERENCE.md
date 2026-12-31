@@ -42,7 +42,8 @@ CLI: `t3build COMMAND PROJECT [options]`. MCP: `t3build_COMMAND` with `-` writte
 
 | Command | Options | MCP |
 | --- | --- | --- |
-| `physics` | `--mode drop\|stability\|push\|mechanism` `--height MM` `--tilt DEG` `--force FX FY FZ` `--part ID` `--duration S` `--friction` `--assembled`; for `mechanism`: one of `--flick` `--torque` `--rpm`, and `--free-base` | yes, `free_base` |
+| `physics` | `--mode drop\|stability\|push\|mechanism\|contact-trial` `--height MM` `--tilt DEG` `--force FX FY FZ` `--part ID` `--duration S` `--friction` `--assembled`; for `mechanism`: one of `--flick` `--torque` `--rpm`, and `--free-base`; for `contact-trial`: [below](#contact-trial) | yes, `free_base` |
+| `section` | `--plane XY\|YZ\|XZ` `--offset MM` `--normal NX NY NZ` `--origin X Y Z` `--part ID` (repeatable) `--include-reference` `-o FILE.json` `--svg FILE.svg` | `t3build_section`, see [below](#cross-section) |
 | `live-physics` | `--mode auto\|mechanism\|free` `--free-base` `--assembled` `--port` `--no-browser` `--stop` | yes, `free_base`, `no_browser` defaults to true |
 | `studio` | `--port` `--no-browser` `--stop` | yes, `no_browser` defaults to true |
 
@@ -52,6 +53,66 @@ CLI: `t3build COMMAND PROJECT [options]`. MCP: `t3build_COMMAND` with `-` writte
 
 ```sh
 t3build physics builds/gears --mode mechanism --rpm 60 --duration 2
+```
+
+#### Scope
+
+Every physics answer, `try_physics.json` and `GET /physics/info` carry the same `scope`. It says what the numbers cover.
+
+| Field | Content |
+| --- | --- |
+| `mode`, `solver`, `bodyModel` | For example `mechanism`, `MuJoCo 4.2.0`, `rigid` |
+| `input` | `kind`, `value`, `unit` and a readable `summary` of what was asked for |
+| `parts` | IDs under `moving`, `fixed`, `reference` |
+| `contacts` | `evaluated`, `pairs`, and `excluded` as `{"pair","reason"}` |
+| `evaluatedMetrics` | Names of the metrics that were computed |
+| `notEvaluated` | Metric → reason. **Its value elsewhere in the answer, such as `max_contact_force_N: 0`, is no result** |
+| `limitations` | Assumptions as sentences |
+
+For a mechanism, `mechanism` and `/physics/info` also have `inertiaEff` with `inertiaEffUnit` (`kg·m²`, or `kg` if the driver slides), `fixedParts` and `referenceParts`. Each entry of `joints` names all parts that move with it in `parts`, with `ratio`, `axis`, `pivotMm`, `massG`, `inertiaUnit` and the share of each part in `partContributions`. `part` is only the first of them.
+
+#### Contact trial
+
+`physics PROJECT --mode contact-trial` puts loose rigid probes against the parts. `--flick`, `--torque` and `--rpm` work as for `mechanism`; `--free-base` does not apply. Parts collide as their convex hulls.
+
+| CLI | MCP | Default |
+| --- | --- | --- |
+| `--probe-shape sphere\|box\|capsule` | `probe_shape` | `sphere` |
+| `--probe-size MM [MM [MM]]` | `probe_size_mm`, a list | `2`. Sphere: diameter. Box: edge, or X Y Z. Capsule: diameter, or diameter and length |
+| `--probe-pos X Y Z`, repeatable | `probe_positions_mm`, a list of `[x, y, z]` | one probe on the floor below the moving parts |
+| `--probe-mass G` | `probe_mass_g` | by its size at 1.1 g/cm³ |
+| `--probe-friction` | `probe_friction` | `0.35` |
+| `--zone X1 Y1 Z1 X2 Y2 Z2` | `target_zone_mm` | none |
+| `--sweep-phases N` | `sweep_phases` | `1`, at most `48` |
+| `--travel-speed MM/S` | `travel_speed_mm_s` | `0` |
+| `--travel-dir DX DY DZ` | `travel_dir` | `1 0 0` |
+| `--settle-speed MM/S` | `settle_speed_mm_s` | `5` |
+
+```sh
+t3build physics builds/gripper --mode contact-trial --rpm 30 --probe-shape box --probe-size 8 8 8 --probe-pos 0 0 12 --zone -20 -20 0 20 20 30 --sweep-phases 6
+```
+
+The answer has `contactTrial.trials`, one entry per start angle, with `maxContactForceN`, `endMm`, `inZone` and `captured` for each probe. A probe is captured if it ends inside the zone slower than `--settle-speed`. Positions over time (`trajectoryMm`) are only in `try_physics.json`.
+
+#### Cross-section
+
+`section` cuts the assembled parts with one plane and exports closed 2D outlines, joint axes and pivots, and a 4×4 transform per part, in mm.
+
+| CLI | MCP | Default |
+| --- | --- | --- |
+| `--plane XY\|YZ\|XZ` | `plane` | `XY` |
+| `--offset MM` | `offset_mm` | `0` |
+| `--normal NX NY NZ` | `normal` | from the plane |
+| `--origin X Y Z` | `origin_mm` | `0 0 0` |
+| `--part ID`, repeatable | `parts`, a list | all except reference parts |
+| `--include-reference` | `include_reference` | off |
+| `-o FILE.json` | `output` | `PROJECT/section.json` |
+| `--svg FILE.svg` | `svg_output` | none |
+
+The file has `contours_2d_mm` and `contours_3d_mm` per part. The answer leaves the points out and gives `areaMm2` and the number of `contours` instead. Read `warnings`: a plane that only touches a surface gives no reliable outline.
+
+```sh
+t3build section builds/gears --plane XZ --offset 4 -o section.json --svg section.svg
 ```
 
 ### EasyEDA (§2.4)
@@ -165,6 +226,12 @@ The routes behind the tabs `PCB` and `Sculta`. Bodies are JSON objects; `*` is r
 curl -X POST -d '{"heights":{"U1":3.2},"rebuild":true}' http://127.0.0.1:PORT/easyeda/update-heights
 # {"ok":true,"updated":["U1"],"summary":{…},"built":"v002","printWarnings":[]}
 ```
+
+## Changes in 0.4.0 (2026-12-31)
+
+- New: `section` and `t3build_section`, `physics --mode contact-trial`, `scope` in every physics answer and in `/physics/info`, `parts`, `partContributions` and units for joints and inertia.
+- Studio: `Scope` in `Try it`, a joint list in `Editor` and `Try it` that highlights coupled parts. The page data has `mechanismLinks` and `t3BuildVersion`.
+- Nothing was removed. `max_contact_force_N` keeps its number, but counts only if `scope.notEvaluated` does not list it.
 
 ## Changes in v3 (2026-12-30)
 

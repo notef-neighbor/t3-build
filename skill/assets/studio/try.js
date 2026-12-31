@@ -257,6 +257,7 @@ function engineName() {
 function renderEngineToggle() {
   const b = document.getElementById('try-engine');
   if (!b) return;
+  if (scopeOpen()) renderDrawer();
   b.textContent = mj.on ? engineName() : 'Offline JS';
   b.classList.toggle('active', mj.on);
   b.classList.toggle('connecting', mj.connecting);
@@ -267,6 +268,75 @@ function renderEngineToggle() {
     : isOtherRevision(mj.info?.revision) ? T('デザインが変わりました。再読み込みしてください', 'The design changed. Reload the page')
     : mj.info && !mj.info.available ? `MuJoCo unavailable: ${mj.info.reason || ''}` : 'Click to switch to MuJoCo';
 }
+
+// Joints and what moves with them -------------------------------------------------------------
+let selectedJointName = null;
+let highlightedPartIds = new Set();
+const lastRun = DATA.physics || null; // the last `t3build physics`, which may be older than the design on this page
+const sameParts = (a = [], b = []) => a.length === b.length && a.every(id => b.includes(id));
+const withParts = list => (list || []).filter(j => j.parts?.length);
+// The coupling comes from the running engine or from the design. The last run only adds the inertia of joints that still hold the same parts.
+function jointInfo() {
+  const links = DATA.mechanismLinks || {}, ran = lastRun?.mechanism || {}, live = mj.on && withParts(mj.info.joints).length ? mj.info : null;
+  const base = live || (withParts(links.joints).length ? links : ran), old = new Map(withParts(ran.joints).map(j => [j.name, j]));
+  const joints = withParts(base.joints).map(j => {
+    const was = old.get(j.name);
+    return was && !live && sameParts(was.parts, j.parts) ? { ...was, ...j, ratio: j.ratio ?? was.ratio } : j;
+  });
+  const current = live || (joints.length && joints.length === old.size && joints.every(j => sameParts(old.get(j.name)?.parts, j.parts)) ? ran : {});
+  const driver = joints.find(j => j.driver === true)?.name || base.driver?.joint || base.driver?.name || base.driverJoint;
+  return {
+    joints: joints.map(j => ({ ...j, driver: j.name === driver })),
+    fixed: base.fixedParts || links.fixedParts || [], reference: base.referenceParts || links.referenceParts || [],
+    inertia: Number.isFinite(current.inertiaEff) ? { value: current.inertiaEff, unit: current.inertiaEffUnit || '' } : null,
+  };
+}
+// Choosing the chosen joint again lets go of it. The list stays as it is, so the keyboard focus does too.
+function selectJoint(name) {
+  const joint = name === selectedJointName ? null : jointInfo().joints.find(j => j.name === name);
+  selectedJointName = joint?.name || null;
+  highlightedPartIds = new Set(joint ? [...joint.parts, ...(joint.referenceParts || [])] : []);
+  for (const b of document.querySelectorAll('#drawer [data-joint]')) {
+    b.classList.toggle('active', b.dataset.joint === selectedJointName);
+    b.setAttribute('aria-pressed', String(b.dataset.joint === selectedJointName));
+  }
+}
+
+// What the numbers of Try it cover ------------------------------------------------------------
+const RIGID_ONLY = () => T('剛体だけを計算します', 'Rigid bodies only');
+const NO_PAIRS = () => T('機構の部品どうしは接触しません。関節の比だけで動きます', 'Parts of a mechanism do not touch each other. The joints alone move them');
+// Engines before 0.4 send no scope. Their contact settings follow from the mode.
+function liveScope() {
+  if (mj.info.scope) return mj.info.scope;
+  const loose = mj.info.mode !== 'mechanism', touches = loose || mj.info.freeBase;
+  return {
+    solver: mj.info.engine, bodyModel: 'rigid', mode: mj.info.mode, input: { summary: T('画面での操作', 'Interactive input on this page') },
+    contacts: { evaluated: touches, pairs: touches ? [T('部品 × 床', 'Parts × floor')] : [], excluded: loose ? [] : [{ pair: T('部品 × 部品', 'Part × part'), reason: NO_PAIRS() }] },
+    notEvaluated: { ...(touches ? {} : { max_contact_force_N: NO_PAIRS() }), elasticDeformation: RIGID_ONLY() },
+  };
+}
+function offlineScope() {
+  const pair = T('部品 × 部品', 'Part × part');
+  return {
+    solver: 'Offline JS', bodyModel: 'rigid', mode: hasMech ? 'mechanism' : 'free', input: { summary: T('画面での操作', 'Interactive input on this page') },
+    contacts: hasMech ? { evaluated: false, pairs: [], excluded: [{ pair, reason: NO_PAIRS() }] }
+      : { evaluated: true, pairs: [T('全体（1 つの剛体）× 机', 'Whole assembly as one body × desk')], excluded: [{ pair, reason: T('全部品を 1 つの剛体として動かします', 'All parts move as one rigid body') }] },
+    notEvaluated: {
+      partToPartContact: hasMech ? NO_PAIRS() : T('全部品を 1 つの剛体として動かします', 'All parts move as one rigid body'),
+      ...(hasMech ? { max_contact_force_N: NO_PAIRS(), inertia: T('動きだけの近似です', 'The motion is only approximated') } : {}),
+      elasticDeformation: RIGID_ONLY(),
+    },
+  };
+}
+function shownScope() {
+  if (mj.on) return { from: 'live', scope: liveScope() };
+  return lastRun?.scope ? { from: 'run', scope: lastRun.scope } : { from: 'page', scope: offlineScope() };
+}
+const contactSkipped = () => {
+  if (!mj.on) return false;
+  const said = mj.info.scope?.notEvaluated;
+  return said ? Boolean(said.max_contact_force_N) : mj.info.mode === 'mechanism' && !mj.info.freeBase;
+};
 const tryIsMech = () => mj.on ? mj.state.mode === 'mechanism' : hasMech;
 function canGrab(p) {
   if (mj.on) return mj.info.movable ? mj.info.movable.includes(p.id) : p.process !== 'reference';

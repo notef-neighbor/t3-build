@@ -4,7 +4,7 @@
 
 *[T3 Code](https://t3.codes) 向けに設計 — **Codex・Claude Code・Gemini CLI** 単体でもそのまま動きます。*
 
-[English](README.md) · [日本語](README.ja.md)
+[English](README.md) · [日本語](README.ja.md) · [更新履歴 (Changelog)](CHANGELOG.md)
 
 > **AI で生み出せるものは、もうコードだけじゃない。**
 > 日用品・掃除道具・おもちゃ・動く機構から、電子基板＆実コンパイル C/Rust ファームウェアが 3D で動く本格ガジェットまで — [T3 Code](https://t3.codes) で好きな AI と話しながら何でも「バイブビルド」できます。

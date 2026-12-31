@@ -4,7 +4,7 @@ description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it
 license: Apache-2.0
 compatibility: "Python 3.9+ CLI and WebGL 2 browser (isolated Python 3.12 engine via uv for CadQuery, Manifold3D, gmsh + scikit-fem, MuJoCo 4.2; optional Sculta, ngspice, Rust t3-pcb, clang/rustc, and EasyEDA Pro bridge)."
 metadata:
-  version: "0.3.7"
+  version: "0.4.0"
 ---
 
 # T3 Build — Design it · Try it · Build it
@@ -79,6 +79,8 @@ After every `build` (**always run `verify` + open BOTH the sidebar Studio AND in
 | Open live 3D Studio in sidebar | `studio DIR --no-browser` | **Required in T3 Code**: `preview_open` with its `url` (leave tab open!) |
 | Embed 3D Studio card in chat | `preview-html DIR` | **Required in T3 Code**: `html_preview`, then `html_render` |
 | Turn the mechanism, or test a fall | `physics DIR --mode mechanism` / `--mode drop` | Refreshes `t3_preview.html` |
+| Test whether loose objects are moved, held or stuck | `physics DIR --mode contact-trial` | Refreshes `t3_preview.html` |
+| Hand geometry to an external solver | `section DIR --plane XZ --svg cut.svg` | JSON and SVG in mm |
 | See it yourself without a browser | `sculta render DIR` | Open the PNG |
 | Get a dimensioned drawing | `sculta draw DIR [--part ID]` | SVG in mm |
 | Get another format | `sculta convert DIR --to glb,usdz,blend` | |
@@ -105,8 +107,22 @@ t3build physics DIR --mode mechanism --torque 0.0002  # N·m, or N if the driver
 ```
 
 - Give at most one of the three. Read `mechanism` in the answer: `peakRpm`, `finalRpm`, `turns`, `maxCouplingError`, `warnings`. `stable` only means that it came to rest, so it is false while a motor drives it.
-- Parts of a mechanism do not touch each other here. Ratios, inertia and damping are simulated. Tooth contact, friction and jamming are not; collisions along the way are checked by `build`.
+- Parts of a mechanism do not touch each other in this mode. Ratios, inertia and damping are simulated. Tooth contact, friction and jamming are not; collisions along the way are checked by `build`.
 - `--free-base` puts the base loosely on the floor instead of fixing it.
+- Parts with the same motion share one joint. `mechanism.joints[].parts` lists every part that a joint moves, `fixedParts` those that stay. `inertiaEff` is the inertia at the driver, in the unit of `inertiaEffUnit`: `kg·m²` for a rotating driver, `kg` for a slide.
+
+**Scope: read it before you quote a number.** Every physics answer has a `scope` with the input, the body model, the contact pairs and `limitations`. A metric listed in `scope.notEvaluated` was not computed. Its `0` is **no result**: never report `0 N` contact force of a fixed-base mechanism as "no contact" or "passed". Tell the person what was left out. In the studio, `Scope` in `Try it` shows the same, and a click on a joint there or in `Editor` highlights all parts that it moves.
+
+**Contact trial.** Sets loose rigid probes (sphere, box or capsule) against the parts while the drive turns, for grippers, rollers, chutes, cams and latches. Read `contactTrial`: contact force and end position of each probe, and which ones were `captured`, which means at rest inside the zone.
+
+```sh
+t3build physics DIR --mode contact-trial --rpm 60 --probe-shape sphere --probe-size 4 --probe-pos 0 20 10 --zone -10 -10 0 10 10 20 --sweep-phases 8
+```
+
+- **Pass `--probe-pos` outside the CAD parts** so the probe does not start embedded in a base or housing (without it, one probe is placed on the floor below the moving parts, which triggers a penetration warning if a solid sits there). Repeat `--probe-pos` for several probes. `--zone` is the box that they should reach. `--sweep-phases 8` repeats the trial from 8 start angles, because one lucky angle proves little. `--travel-speed` and `--travel-dir` move the whole assembly.
+- Probes and parts are rigid, and each part collides as its **convex hull**: holes, pockets and gaps are filled. `scope.limitations` names the parts where that matters. If the object must enter a gap, model its two sides as separate parts. Bending, squeezing and wear are not simulated, so a trial compares designs and does not replace a test print.
+
+**Cross-section.** `section DIR --plane XY|YZ|XZ --offset MM` cuts the assembly and writes closed outlines, joint axes, pivots and part transforms in mm as JSON, with `--svg FILE` also as a drawing. The answer only sums up each part; the outlines are in the file `output`. Use `--normal` and `--origin` for any other plane and `--part ID` for single parts. Give the file to an external solver for what `notEvaluated` lists.
 
 **Free parts.** `--mode drop --height 40`, `--mode stability --tilt 15`, `--mode push --force 2 0 0`. Add `--assembled` if the parts are joined. A board inside its case rides along without colliding.
 

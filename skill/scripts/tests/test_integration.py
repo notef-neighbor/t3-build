@@ -9,6 +9,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -28,13 +29,21 @@ NEW = {
 SAMPLE = {"string": "-x y", "number": -1e-05, "integer": 512, "boolean": True}
 
 
+def sample_list(spec):
+    if spec["items"]["type"] == "string":
+        return ["-x y", "lid"]
+    if spec["items"]["type"] == "array":
+        return [sample_list(spec["items"])] * 2
+    return [-1e-05, 2.0, 3.0, 4.0, 5.0, 6.0][: spec.get("minItems", 3)]
+
+
 def sample(tool, skip=()):
     """Every argument of a tool, with values that a careless command line would mistake for options."""
     given = {}
     for key, spec in tool["inputSchema"]["properties"].items():
         if key in skip:
             continue
-        given[key] = spec["enum"][-1] if "enum" in spec else SAMPLE.get(spec["type"], [1.0, 2.0, 3.0])
+        given[key] = spec["enum"][-1] if "enum" in spec else SAMPLE[spec["type"]] if spec["type"] in SAMPLE else sample_list(spec)
     if "project" in given:
         given["project"] = "/nowhere/demo"
     return given
@@ -81,11 +90,77 @@ class Tools(unittest.TestCase):
 
     def test_physics_options(self):
         args = engine.parse(self.argv("t3build_physics"))
-        self.assertEqual((args.mode, args.torque, args.rpm), ("mechanism", -1e-05, -1e-05))
+        self.assertEqual((args.mode, args.torque, args.rpm), ("contact-trial", -1e-05, -1e-05))
         self.assertTrue(args.flick and args.free_base)
+        self.assertEqual((args.probe_shape, args.probe_size, args.probe_pos), ("capsule", [-1e-05], [[-1e-05, 2, 3]] * 2))
+        self.assertEqual((args.probe_mass, args.probe_friction, args.sweep_phases), (-1e-05, -1e-05, 512))
+        self.assertEqual((args.zone, args.travel_dir), ([-1e-05, 2, 3, 4, 5, 6], [-1e-05, 2, 3]))
+        self.assertEqual((args.travel_speed, args.settle_speed), (-1e-05, -1e-05))
         args = cli.parse(self.argv("t3build_live_physics", skip=("stop",)))
         self.assertEqual((args.mode, args.free_base), ("free", True))
         self.assertIsNone(engine.parse(["physics", "x"]).duration)
+
+    def test_contact_trial_reaches_the_simulation(self):
+        from open3dbuilds import physics
+
+        def called(*argv):
+            with mock.patch.object(physics, "simulate", return_value={"ok": True}) as run:
+                self.assertEqual(engine.main(["physics", "/nowhere/demo", *argv]), {"ok": True})
+            return run.call_args.kwargs
+
+        trial = ("--mode", "contact-trial")
+        given = called(*trial)
+        defaults = dict(probe_shape="sphere", probe_size_mm=2.0, probe_positions_mm=None, probe_mass_g=None, probe_friction=0.35,
+                        target_zone_mm=None, sweep_phases=1, travel_speed_mm_s=0.0, travel_dir=[1.0, 0.0, 0.0], settle_speed_mm_s=5.0)  # fmt: skip
+        self.assertEqual({k: given.get(k) for k in defaults}, defaults)
+        given = called(*trial, "--probe-shape", "box", "--probe-size", "2", "3", "4", "--probe-pos", "0", "-1", "5",
+                       "--probe-pos", "1", "1", "5", "--zone", "0", "0", "0", "9", "9", "9", "--sweep-phases", "8")  # fmt: skip
+        self.assertEqual((given["probe_shape"], given["probe_size_mm"], given["sweep_phases"]), ("box", (2, 3, 4), 8))
+        self.assertEqual((given["probe_positions_mm"], given["target_zone_mm"]), ([[0, -1, 5], [1, 1, 5]], [0, 0, 0, 9, 9, 9]))
+        path = {"id": "probe_0", "captured": True, "trajectoryMm": [[0, 0, 0, 0]] * 500}
+        found = {"ok": True, "contactTrial": {"sweepPhases": 1, "trials": [{"index": 0, "probes": [path]}]}}
+        with mock.patch.object(physics, "simulate", return_value=found):
+            printed = engine.main(["physics", "/nowhere/demo", *trial])
+        self.assertEqual(printed["contactTrial"]["trials"][0]["probes"], [{"id": "probe_0", "captured": True}])
+        # The other modes are called as before.
+        self.assertFalse(set(defaults) & set(called("--mode", "drop")))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            called(*trial, "--probe-size", "1", "2", "3", "4")
+
+    def test_section_reaches_its_function(self):
+        argv = self.argv("t3build_section")
+        with mock.patch.object(mcp_server, "_run_cli") as run:
+            mcp_server._dispatch("open3dbuilds_section", sample(self.tools["t3build_section"]))
+        self.assertEqual(run.call_args.args[0], argv)
+        self.assertIn("section", cli.DIRECT)
+        module = types.ModuleType("open3dbuilds.section")
+        module.export_section = mock.Mock(return_value={"ok": True, "parts": []})
+        with mock.patch.dict(sys.modules, {"open3dbuilds.section": module}):
+            self.assertEqual(engine.main(argv), {"ok": True, "parts": []})
+            module.export_section.assert_called_once_with(
+                Path("/nowhere/demo").resolve(), plane="XZ", origin_mm=[-1e-05, 2, 3], normal=[-1e-05, 2, 3], offset_mm=-1e-05,
+                part_ids=["-x y", "lid"], include_reference=True, output=Path("-x y"), svg_output=Path("-x y"),
+            )
+            module.export_section.return_value = {"ok": True, "output": "s.json", "parts": [
+                {"id": "lid", "areaMm2": 4.0, "contours_2d_mm": [{"points": [[0, 0]] * 500}], "contours_3d_mm": []}]}  # fmt: skip
+            self.assertEqual(engine.main(["section", "/nowhere/demo"]),
+                             {"ok": True, "output": "s.json", "parts": [{"id": "lid", "areaMm2": 4.0, "contours": 1}]})  # fmt: skip
+            module.export_section.assert_called_with(
+                Path("/nowhere/demo").resolve(), plane="XY", origin_mm=None, normal=None, offset_mm=0.0, part_ids=None,
+                include_reference=False, output=None, svg_output=None,
+            )
+
+    def test_wrong_lists_are_an_answer(self):
+        for name, wrong in (
+            ("t3build_physics", {"probe_size_mm": [1, 2, 3, 4]}), ("t3build_physics", {"probe_positions_mm": [1, 2, 3]}),
+            ("t3build_physics", {"target_zone_mm": [0, 0, 0]}), ("t3build_physics", {"travel_dir": ["x", 0, 0]}),
+            ("t3build_section", {"normal": [0, 1]}), ("t3build_section", {"parts": "lid"}),
+        ):  # fmt: skip
+            with self.subTest(wrong), mock.patch.object(mcp_server, "_run_cli") as run:
+                answer = mcp_server._dispatch(name, {"project": "x", **wrong})
+                self.assertTrue(answer["isError"])
+                self.assertIn(next(iter(wrong)), answer["content"][0]["text"])
+                run.assert_not_called()
 
     def test_missing_argument_is_an_answer(self):
         for name, tool in self.tools.items():
@@ -118,6 +193,8 @@ class Tools(unittest.TestCase):
         self.assertEqual(answers[4]["result"], answers[3]["result"])
         names = {t["name"] for t in answers[1]["result"]["tools"]}
         self.assertEqual(len(names), len(mcp_server.TOOLS))
+        self.assertIn("t3build_section", names)
+        self.assertEqual(answers[0]["result"]["serverInfo"]["version"], mcp_server.SERVER_INFO["version"])
         for group, keys in NEW.items():
             self.assertLessEqual({f"t3build_{group}_{key}" for key in keys}, names)
 

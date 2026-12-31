@@ -40,6 +40,8 @@ from pathlib import Path
 
 import numpy as np
 
+from . import __version__
+
 HAND_JS = ("hand_draw.js", "hand_space.js", "hand_plan.js", "hand.js")  # in the order they need each other
 STUDIO_JS_BEFORE_HAND = ("core.js", "stage.js", "try.js", "build_bed.js")
 STUDIO_JS_AFTER_HAND = ("input.js", "drawer.js", "frame.js")
@@ -292,6 +294,19 @@ def _last_physics(path: Path) -> dict | None:
     return data
 
 
+def _mechanism_links(scene: dict) -> dict:
+    """The coupled and the fixed parts for the joint list of the page."""
+    from .physics import describe_mechanism_links
+
+    try:
+        found = describe_mechanism_links(scene)
+    except (KeyError, TypeError):
+        # A version of an older release may describe its motions differently. Its page opens without the list.
+        found = {"driver": scene.get("driver"), "joints": [], "fixedParts": [], "referenceParts": []}
+    # Axes and pivots may be numpy values, which JSON does not know.
+    return json.loads(json.dumps(found, default=lambda value: value.tolist()))
+
+
 def _board_images(project: Path) -> dict:
     """The drawings of the board for a page without a server. Base64, because the page may not contain any address."""
     found = {}
@@ -525,6 +540,7 @@ def _collect_scene_data(
         "summary": summary,
         "projectId": hashlib.sha256(str(project.resolve()).encode("utf-8")).hexdigest()[:16],
         "version": resolved_version,
+        "t3BuildVersion": __version__,
         "revision": shown_revision,
         "size": size,
         "checks": checks,
@@ -532,6 +548,7 @@ def _collect_scene_data(
         "supplies": supplies,
         "notes": notes,
         "driver": driver,
+        "mechanismLinks": _mechanism_links(loaded),
         "machine": {"name": machine_name, "bed": machine_bed},
         "downloads": downloads,
         "printWarnings": print_warnings,

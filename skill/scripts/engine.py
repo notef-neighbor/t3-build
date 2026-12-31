@@ -37,6 +37,35 @@ class Later(ModuleType):
         return getattr(importlib.import_module(self.__name__), name)
 
 
+def probe_size(values):
+    """One number is a diameter or an edge, two are diameter and length of a capsule, three the sides of a box."""
+    if len(values) > 3:
+        raise ValueError("--probe-size takes one to three numbers in mm")
+    return values[0] if len(values) == 1 else tuple(values)
+
+
+def without(row, *keys):
+    return {k: v for k, v in row.items() if k not in keys}
+
+
+def brief_trial(answer):
+    """The path of every probe stays in try_physics.json. Printed, it would bury the result."""
+    trial = answer.get("contactTrial")
+    if not trial:
+        return answer
+    trials = [{**t, "probes": [without(p, "trajectoryMm") for p in t.get("probes", [])]} for t in trial.get("trials", [])]
+    return {**answer, "contactTrial": {**trial, "trials": trials}}
+
+
+def brief_section(answer):
+    """The points of the outlines stay in the JSON file for the same reason."""
+    parts = [
+        {**without(p, "contours_2d_mm", "contours_3d_mm"), "contours": len(p["contours_2d_mm"])}
+        for p in answer.get("parts", [])
+    ]
+    return {**answer, "parts": parts}
+
+
 def warm(pipe):
     """Load everything once. Systems that check new libraries do it now and not during the first design."""
     with tempfile.TemporaryDirectory() as folder:
@@ -163,7 +192,7 @@ def parse(argv):
     )
     slicing.add_argument("--printer", help="Required core model id when testing a common layout")
     phys = cmd.add_parser("physics", help="Run a MuJoCo simulation of free parts or of the driven mechanism")
-    phys.add_argument("--mode", choices=("drop", "stability", "push", "mechanism"), default="drop")
+    phys.add_argument("--mode", choices=("drop", "stability", "push", "mechanism", "contact-trial"), default="drop")
     phys.add_argument("--height", type=float, default=40.0, help="Drop height in mm (mode=drop)")
     phys.add_argument("--tilt", type=float, default=0.0, help="Surface tilt in degrees (mode=stability)")
     phys.add_argument("--force", nargs=3, type=float, default=[0.0, 0.0, 0.0], metavar=("FX", "FY", "FZ"))
@@ -179,6 +208,38 @@ def parse(argv):
     phys.add_argument(
         "--free-base", action="store_true", help="Let the base move instead of fixing it (mode=mechanism)"
     )
+    trial_opts = phys.add_argument_group("mode=contact-trial", "Rigid probes that touch the parts while the mechanism turns")
+    trial_opts.add_argument("--probe-shape", choices=("sphere", "box", "capsule"), default="sphere")
+    trial_opts.add_argument(
+        "--probe-size", nargs="+", type=float, default=[2.0], metavar="MM", help="Sphere: diameter. Box: edge, or X Y Z. Capsule: diameter, or diameter and length. Default 2"
+    )
+    trial_opts.add_argument(
+        "--probe-pos", nargs=3, type=float, action="append", metavar=("X", "Y", "Z"),
+        help="Center of a probe at the start in mm; repeat for several. Default: one on the floor below the moving parts",
+    )
+    trial_opts.add_argument("--probe-mass", type=float, metavar="G", help="Mass of each probe in grams, default by its size at 1.1 g/cm³")
+    trial_opts.add_argument("--probe-friction", type=float, default=0.35)
+    trial_opts.add_argument(
+        "--zone", nargs=6, type=float, metavar=("X1", "Y1", "Z1", "X2", "Y2", "Z2"),
+        help="Box in mm that the probes should reach",
+    )
+    trial_opts.add_argument("--sweep-phases", type=int, default=1, help="Repeat from this many start angles of the drive, up to 48")
+    trial_opts.add_argument("--travel-speed", type=float, default=0.0, metavar="MM/S", help="Speed of the whole assembly")
+    trial_opts.add_argument(
+        "--travel-dir", nargs=3, type=float, default=[1.0, 0.0, 0.0], metavar=("DX", "DY", "DZ")
+    )
+    trial_opts.add_argument(
+        "--settle-speed", type=float, default=5.0, metavar="MM/S", help="A probe slower than this inside the zone counts as captured"
+    )
+    cut = cmd.add_parser("section", help="Export a 2D cross-section with joint axes and part transforms")
+    cut.add_argument("--plane", choices=("XY", "YZ", "XZ"), default="XY")
+    cut.add_argument("--offset", type=float, default=0.0, metavar="MM", help="Shift of the plane along its normal")
+    cut.add_argument("--normal", nargs=3, type=float, metavar=("NX", "NY", "NZ"), help="Any plane instead of --plane")
+    cut.add_argument("--origin", nargs=3, type=float, metavar=("X", "Y", "Z"), help="Point on the plane in mm, default 0 0 0")
+    cut.add_argument("--part", action="append", metavar="ID", help="Cut only this part; repeat for several")
+    cut.add_argument("--include-reference", action="store_true", help="Also cut reference parts")
+    cut.add_argument("-o", "--output", type=Path, help="JSON file, default <project>/section.json")
+    cut.add_argument("--svg", type=Path, help="Also write the outlines as SVG")
     phtml = cmd.add_parser("preview-html", help="Generate self-contained WebGL 2 HTML for T3 Code html_render")
     phtml.add_argument("-o", "--output", type=Path, help="Output HTML path (default: <project>/t3_preview.html)")
     sp = cmd.add_parser("serve-physics", help="Internal: run live interactive MuJoCo HTTP/SSE server")
@@ -261,7 +322,21 @@ def main(argv):
         if args.cmd == "physics":
             from open3dbuilds.physics import simulate
 
-            return simulate(
+            trial = {}
+            if args.mode == "contact-trial":
+                trial = dict(
+                    probe_shape=args.probe_shape,
+                    probe_size_mm=probe_size(args.probe_size),
+                    probe_positions_mm=args.probe_pos,
+                    probe_mass_g=args.probe_mass,
+                    probe_friction=args.probe_friction,
+                    target_zone_mm=args.zone,
+                    sweep_phases=args.sweep_phases,
+                    travel_speed_mm_s=args.travel_speed,
+                    travel_dir=args.travel_dir,
+                    settle_speed_mm_s=args.settle_speed,
+                )
+            answer = simulate(
                 project,
                 mode=args.mode,
                 height_mm=args.height,
@@ -275,7 +350,24 @@ def main(argv):
                 rpm=args.rpm,
                 flick=args.flick,
                 free_base=args.free_base,
+                **trial,
             )
+            return brief_trial(answer)
+        if args.cmd == "section":
+            from open3dbuilds.section import export_section
+
+            answer = export_section(
+                project,
+                plane=args.plane,
+                origin_mm=args.origin,
+                normal=args.normal,
+                offset_mm=args.offset,
+                part_ids=args.part,
+                include_reference=args.include_reference,
+                output=args.output,
+                svg_output=args.svg,
+            )
+            return brief_section(answer)
         if args.cmd == "preview-html":
             from open3dbuilds.t3_preview import export_preview
 

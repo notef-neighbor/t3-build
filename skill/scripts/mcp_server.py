@@ -126,14 +126,16 @@ TOOLS = [
         "description": (
             "Run a real MuJoCo simulation ('Try it'): drop test, tilt/load stability test, push/tug test, or "
             "mode='mechanism', which drives the joints made from d.motion/d.driver (gears, slides, racks) by one of "
-            "flick, torque or rpm. Returns the verdict and metrics, writes try_physics.json and refreshes "
-            "t3_preview.html."
+            "flick, torque or rpm. mode='contact-trial' sets rigid probes against the parts while the drive turns, optionally "
+            "from several start angles, and reports contacts and which probes reach a target zone. Returns the verdict and "
+            "metrics, writes try_physics.json and refreshes t3_preview.html. Read `scope` first: a metric listed in "
+            "`scope.notEvaluated` was not computed, so its 0 is no result."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project": {"type": "string"},
-                "mode": {"type": "string", "enum": ["drop", "stability", "push", "mechanism"], "default": "drop"},
+                "mode": {"type": "string", "enum": ["drop", "stability", "push", "mechanism", "contact-trial"], "default": "drop"},
                 "height": {"type": "number", "description": "Drop height in mm (for mode='drop', default 40)."},
                 "tilt": {"type": "number", "description": "Surface tilt angle in degrees (for mode='stability')."},
                 "force": {
@@ -157,6 +159,83 @@ TOOLS = [
                     "description": "mechanism: one push on the driver. Default if neither torque nor rpm is given.",
                 },
                 "free_base": {"type": "boolean", "description": "mechanism: let the base move instead of fixing it."},
+                "probe_shape": {
+                    "type": "string",
+                    "enum": ["sphere", "box", "capsule"],
+                    "description": "contact-trial: shape of the rigid probes (default sphere).",
+                },
+                "probe_size_mm": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 1,
+                    "maxItems": 3,
+                    "description": "contact-trial, in mm: sphere [diameter], box [edge] or [x, y, z], capsule [diameter] or [diameter, length]. Default [2].",
+                },
+                "probe_positions_mm": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                    "description": "contact-trial: center [x, y, z] of each probe at the start in mm. Recommended: pass explicit positions outside CAD solids (omitting places one on the floor below the moving parts, which may intersect a base).",
+                },
+                "probe_mass_g": {"type": "number", "description": "contact-trial: mass of each probe in grams (default by its size at 1.1 g/cm³)."},
+                "probe_friction": {"type": "number", "description": "contact-trial: friction of the probes (default 0.35)."},
+                "target_zone_mm": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 6,
+                    "maxItems": 6,
+                    "description": "contact-trial: box [x1, y1, z1, x2, y2, z2] in mm that the probes should reach.",
+                },
+                "sweep_phases": {
+                    "type": "integer",
+                    "description": "contact-trial: repeat from this many start angles of the drive (default 1, at most 48).",
+                },
+                "travel_speed_mm_s": {"type": "number", "description": "contact-trial: speed of the whole assembly (default 0)."},
+                "travel_dir": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "description": "contact-trial: travel direction (default [1, 0, 0]).",
+                },
+                "settle_speed_mm_s": {
+                    "type": "number",
+                    "description": "contact-trial: a probe slower than this inside the zone counts as captured (default 5).",
+                },
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "t3build_section",
+        "description": (
+            "Cut the assembly with a plane and export closed 2D outlines, joint axes, pivots and part transforms in mm "
+            "as JSON, optionally also as SVG, for drawings and external solvers. The answer sums up each part; the points of "
+            "the outlines are in the file `output`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "plane": {"type": "string", "enum": ["XY", "YZ", "XZ"], "default": "XY"},
+                "offset_mm": {"type": "number", "description": "Shift of the plane along its normal (default 0)."},
+                "normal": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "description": "Normal of any other plane, instead of plane.",
+                },
+                "origin_mm": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "description": "Point on the plane (default [0, 0, 0]).",
+                },
+                "parts": {"type": "array", "items": {"type": "string"}, "description": "Cut only these part IDs."},
+                "include_reference": {"type": "boolean", "description": "Also cut reference parts."},
+                "output": {"type": "string", "description": "Optional JSON file path (default <project>/section.json)."},
+                "svg_output": {"type": "string", "description": "Optional SVG file path."},
             },
             "required": ["project"],
         },
@@ -576,6 +655,21 @@ def _options(args, values=(), flags=()):
     return given + [f"--{key.replace('_', '-')}" for key in flags if args.get(key)]
 
 
+def _refuse(text):
+    return {"isError": True, "content": [{"type": "text", "text": text}]}
+
+
+def _numbers(flag, key, value, sizes):
+    """--flag followed by the numbers of a list. Written without an exponent, because argparse takes -1e-05 for an option."""
+    expected = f"Invalid {key}: expected {' or '.join(map(str, sizes))} numbers"
+    if not isinstance(value, list) or len(value) not in sizes:
+        raise ValueError(expected)
+    try:
+        return [flag, *(f"{float(x):.9f}" for x in value)]
+    except (TypeError, ValueError):
+        raise ValueError(expected) from None
+
+
 def _dispatch(name, args):
     if isinstance(name, str) and name.startswith("open3dbuilds_"):
         name = "t3build_" + name[len("open3dbuilds_"):]
@@ -628,6 +722,42 @@ def _dispatch(name, args):
             except (TypeError, ValueError):
                 return {"isError": True, "content": [{"type": "text", "text": "Invalid force: elements must be numbers"}]}
             cmd += ["--force", *[f"{x:.9f}" for x in nums]]  # argparse takes -1e-05 for an option
+        for flag, key in (
+            ("probe-shape", "probe_shape"), ("probe-mass", "probe_mass_g"), ("probe-friction", "probe_friction"),
+            ("sweep-phases", "sweep_phases"), ("travel-speed", "travel_speed_mm_s"), ("settle-speed", "settle_speed_mm_s"),
+        ):
+            if a.get(key) is not None:
+                cmd.append(f"--{flag}={a[key]}")
+        try:
+            size = a.get("probe_size_mm")
+            if size is not None:
+                cmd += _numbers("--probe-size", "probe_size_mm", size if isinstance(size, list) else [size], (1, 2, 3))
+            starts = a.get("probe_positions_mm") or []
+            if not isinstance(starts, list):
+                raise ValueError("Invalid probe_positions_mm: expected a list of [x, y, z]")
+            for start in starts:
+                cmd += _numbers("--probe-pos", "probe_positions_mm", start, (3,))
+            for flag, key, count in (("--zone", "target_zone_mm", 6), ("--travel-dir", "travel_dir", 3)):
+                if a.get(key) is not None:
+                    cmd += _numbers(flag, key, a[key], (count,))
+        except ValueError as exc:
+            return _refuse(str(exc))
+        return _run_cli(cmd)
+    if name == "t3build_section":
+        parts = a.get("parts") or []
+        if not isinstance(parts, list) or not all(isinstance(part, str) for part in parts):
+            return _refuse("Invalid parts: expected a list of part IDs")
+        cmd = ["section", proj, *_options(a, ("plane", "output"), ("include_reference",))]
+        for flag, key in (("offset", "offset_mm"), ("svg", "svg_output")):
+            if a.get(key) is not None:
+                cmd.append(f"--{flag}={a[key]}")
+        cmd += [f"--part={part}" for part in parts]
+        try:
+            for flag, key in (("--normal", "normal"), ("--origin", "origin_mm")):
+                if a.get(key) is not None:
+                    cmd += _numbers(flag, key, a[key], (3,))
+        except ValueError as exc:
+            return _refuse(str(exc))
         return _run_cli(cmd)
     if name == "t3build_live_physics":
         cmd = ["live-physics", proj]

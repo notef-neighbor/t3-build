@@ -37,7 +37,7 @@ ENGINE = HERE / "engine.py"
 EXAMPLES = HERE.parent / "assets" / "examples"
 VIEWS = ("iso", "front", "back", "left", "right", "top", "bottom")
 DIRECT = (
-    "build verify history restore inspect printers check-printers import-printers slice-check selftest physics preview-html "
+    "build verify history restore inspect printers check-printers import-printers slice-check selftest physics section preview-html "
     "easyeda"
 ).split()
 
@@ -587,7 +587,8 @@ def parse(argv):
         ("import-printers", "Add the printers of a slicer on this computer"),
         ("slice-check", "Slice the plates with a slicer on this computer, on request only"),
         ("selftest", "Test the installation in a temporary folder"),
-        ("physics", "Run a MuJoCo physics test (drop, stability, push, mechanism)"),
+        ("physics", "Run a MuJoCo physics test (drop, stability, push, mechanism, contact-trial)"),
+        ("section", "Export a 2D cross-section with joint axes and part transforms as JSON or SVG"),
         ("preview-html", "Export a compact interactive 3D HTML viewer for T3 Code html_render"),
         ("easyeda", "Read a circuit board, scaffold its enclosure, send the outline back (EasyEDA Pro, KiCad)"),
         ("sculta", "Model with a Sculta script; render, draw and convert the latest version"),

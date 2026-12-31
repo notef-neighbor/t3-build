@@ -88,7 +88,7 @@ const WIDE_STAGE = 820; // from here on the panel opens by itself
 // The part of the stage that neither the panel nor the bars cover.
 function freeArea() {
   const d = document.getElementById('drawer'), cssW = canvas.clientWidth, sheet = cssW <= 560;
-  const shown = drawerOpen && activeTab !== 'try', open = shown && !(sheet && d.classList.contains('sheet-collapsed'));
+  const shown = drawerOpen, open = shown && !(sheet && d.classList.contains('sheet-collapsed'));
   // Everything that stands at the bottom. A sheet that is folded up still shows its handle.
   const bars = [document.getElementById('dock-wrap'), document.getElementById('mob-step-strip'), ...(shown && sheet ? [d] : [])].filter(el => el.offsetHeight);
   return {
@@ -127,7 +127,7 @@ function sweptBodies() {
 function frameAroundPanel(only = null) {
   const area = freeArea(), { left, top, right, bottom } = area, cssW = canvas.clientWidth, cssH = canvas.clientHeight;
   framed = { cam: camKey(), area: JSON.stringify(area), width: cssW };
-  const slides = DATA.parts.some(p => slideLen(p.motion) > 0), still = activeTab === 'try' && !slides && !only;
+  const slides = DATA.parts.some(p => slideLen(p.motion) > 0), still = activeTab === 'try' && !slides && !only && !area.open;
   if ((still && !hasMech) || right - left < 120 || bottom - top < 60) return;
   // On a wide stage setView() composes the printer and the workbench beside the panel.
   if (activeTab === 'build' && cssW >= WIDE_STAGE) return;
@@ -186,7 +186,7 @@ function followPanel(asked = false) {
   if (cam.goal || document.getElementById('note-pop').classList.contains('open')) return;
   const fresh = !framed.area, untouched = framed.cam === camKey();
   // The numbers in the bar of Try it change its height all the time, so only another width counts there.
-  if (activeTab === 'try' && !fresh && framed.width === canvas.clientWidth) return;
+  if (activeTab === 'try' && !asked && !fresh && framed.width === canvas.clientWidth) return;
   const area = freeArea();
   if (JSON.stringify(area) === framed.area || !(untouched || (asked && area.open))) return;
   if (untouched && !fresh) setView(null);

@@ -119,6 +119,11 @@ class LivePhysicsEngine:
                                                assembled=assembled, height_mm=15.)
                 self._movable = {pid: bid for pid, (bid, _) in self.sim.bodies.items()}
             self.model, self.data = self.sim.model, self.sim.data
+            self._layout = physics.describe_mechanism_links(self.scene)
+            actions = f"Grab, flick, {'drive' if mode == 'mechanism' else 'drop'} and tilt by hand"
+            self._scope = physics.simulation_scope(
+                self.scene, mode, dict(kind="interactive", value=None, unit=None, summary=actions),
+                free_base=self.free_base, assembled=assembled)
             self._latest = self._state()
         except BaseException:
             self._tmp.cleanup()
@@ -126,16 +131,19 @@ class LivePhysicsEngine:
 
     def info(self) -> dict:
         with self._condition:
-            driver, joints = None, []
+            driver, joints, inertia, fixed = None, [], {}, []
             if self.mode == "mechanism":
                 j = self.sim.driver
+                inertia = dict(inertiaEff=j["inertiaEff"], inertiaEffUnit=physics._inertia_unit(j))
+                fixed = self._layout["fixedParts"]
                 driver = dict(joint=j["name"], part=j["part"], type=j["type"],
                               strokeQ=j["Q"] * j["scale"])
                 joints = physics._joint_report(self.sim)
             return dict(available=not self._closed, engine=f"MuJoCo {self._mj.__version__}",
                         mode=self.mode, freeBase=self.free_base, zShiftMm=self.sim.z_shift_mm,
                         driver=driver, joints=joints, movable=list(self._movable), warnings=list(self.sim.warnings),
-                        settled=self._settled)
+                        settled=self._settled, scope=copy.deepcopy(self._scope), fixedParts=list(fixed),
+                        referenceParts=list(self._layout["referenceParts"]), **inertia)
 
     def start(self) -> None:
         with self._condition:

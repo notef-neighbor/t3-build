@@ -96,7 +96,7 @@ const label = (cls, text, [x, y]) => `<div class="callout ${cls}" data-x="${x.to
 function placeLabels(cssW, cssH) {
   const els = [...document.querySelectorAll('#callouts [data-x]')];
   if (!els.length) return;
-  const drawer = document.getElementById('drawer'), covers = drawerOpen && activeTab !== 'try', sheet = cssW <= 560;
+  const drawer = document.getElementById('drawer'), covers = drawerOpen, sheet = cssW <= 560;
   const right = (covers && !sheet ? drawer.offsetLeft : cssW) - 6;
   const bottom = (covers && sheet ? drawer.offsetTop : document.getElementById('dock-wrap').offsetTop) - 6;
   const placed = [];
@@ -120,6 +120,14 @@ function placeLabels(cssW, cssH) {
     placed.push({ x, y, w, h });
     el.style.left = x + 'px'; el.style.top = y + 'px';
   }
+}
+
+// While a joint is chosen, its parts stand out and all others fade, so that one sees what moves together.
+const JOINT_DIM = 0.42;
+function jointStyle(p, style) {
+  if (!style || !selectedJointName || (activeTab !== 'editor' && activeTab !== 'try')) return style;
+  if (highlightedPartIds.has(p.id)) return { ...style, terra: true, boost: style.boost + 0.14, edge: 0.95 };
+  return { ...style, alpha: Math.min(style.alpha, JOINT_DIM), ghost: true, boost: style.boost - 0.06, edge: 0.2 };
 }
 
 // Main Render Loop --------------------------------------------------------------------------
@@ -306,7 +314,7 @@ function drawFrame(now) {
     }
   } else {
     // Solid parts first, so that they show through the translucent ones.
-    const shown = partMeshes.map(item => ({ item, style: partStyle(item.part) })).filter(x => x.style);
+    const shown = partMeshes.map(item => ({ item, style: jointStyle(item.part, partStyle(item.part)) })).filter(x => x.style);
     shown.sort((a, b) => Number(a.style.ghost) - Number(b.style.ghost));
     gl.uniform1f(U.clip, clipHeight());
     for (const { item, style } of shown) {
@@ -317,7 +325,7 @@ function drawFrame(now) {
       const ledMax = isLed ? Math.max(fwLive.ledRgb[0], fwLive.ledRgb[1], fwLive.ledRgb[2]) : 0;
       const ledBoost = ledMax * 0.25;
       const boost = style.boost + ledBoost + ((mj.grab?.part.id===p.id || mech.grab?.part.id===p.id || sim.grab?.body.parts.includes(p)) ? 0.12
-        : (mech.hoverId===p.id || (activeTab==='editor' && selectedPartId===p.id)) ? 0.05 : 0.0);
+        : (mech.hoverId===p.id || (activeTab==='editor' && !selectedJointName && selectedPartId===p.id)) ? 0.05 : 0.0);
       gl.depthMask(!style.ghost);
       if (style.ghost) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
 
@@ -338,7 +346,7 @@ function drawFrame(now) {
       const edgeVao = (style.terra || (shadeMode === 'wire' && activeTab !== 'try')) ? item.edgesTerra : item.edgesDark;
       if (edgeVao) {
         gl.uniform1i(U.mode, 1);
-        gl.uniform1f(U.alpha, shadeMode==='wire' && activeTab!=='try' ? 0.85 : activeTab==='try' ? 0.38 : 0.62);
+        gl.uniform1f(U.alpha, style.edge ? style.edge : shadeMode==='wire' && activeTab!=='try' ? 0.85 : activeTab==='try' ? 0.38 : 0.62);
         gl.bindVertexArray(edgeVao.vao); gl.drawArrays(gl.LINES, 0, edgeVao.count);
       }
     }

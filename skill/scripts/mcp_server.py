@@ -190,9 +190,10 @@ TOOLS = [
     {
         "name": "t3build_studio",
         "description": (
-            "Start or stop the full-viewport T3 Build 3D Studio server (Editor / Try it / "
-            "Stress FEA / Build it / PCB / Circuit / Firmware / Sculta tabs, Pin-to-Edit comments, and 1-click 3MF/STEP downloads). "
-            "ALWAYS call this after building and pass the returned url to T3 Code's preview_open (leave the tab open for the user)."
+            "Start or stop the full-viewport dark T3 Build 3D Studio server (Editor / Try it / "
+            "Stress FEA / Build it / PCB / Circuit / Firmware / Sculta tabs, Following Agent banner, Pin-to-Edit notes, and 1-click downloads). "
+            "Works live from Step 1 (even before `build`) and refreshes t3_preview.html. "
+            "Execute every item in the returned `show` list: open `url` in T3 Code's preview_open (leave tab open) AND render `inlineHtml` via html_preview + html_render."
         ),
         "inputSchema": {
             "type": "object",

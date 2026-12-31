@@ -131,6 +131,26 @@ class Tools(unittest.TestCase):
         self.assertEqual(mcp_server.SERVER_INFO["version"], __version__)
         self.assertEqual(m.group(1), __version__)
 
+    def test_skill_quickstart_builds_and_verifies(self):
+        import re
+        from open3dbuilds import pipeline, step as step_mod
+
+        skill_md = (SCRIPTS.parent / "SKILL.md").read_text(encoding="utf-8")
+        m = re.search(r"## 1-Screen Quickstart Cheat Sheet.*?```python\n(.*?)```", skill_md, re.S)
+        self.assertIsNotNone(m, "Quickstart python block missing in SKILL.md")
+        with tempfile.TemporaryDirectory() as folder:
+            proj = Path(folder).resolve() / "qs"
+            proj.mkdir()
+            (proj / "design.py").write_text(m.group(1), encoding="utf-8")
+            stepped = step_mod.step(proj)
+            self.assertNotIn("error", stepped)
+            self.assertEqual(stepped.get("overlaps", []), [])
+            built = pipeline.build(proj)
+            self.assertEqual(built["interference"].get("maxOverlap", 0.0), 0.0)
+            self.assertEqual(built["interference"].get("maxVolume", 0.0), 0.0)
+            verified = pipeline.verify(proj)
+            self.assertEqual(verified["verified"], built["version"])
+
 
 class Language(unittest.TestCase):
     def test_resolution_priority(self):

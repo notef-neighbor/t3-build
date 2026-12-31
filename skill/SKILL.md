@@ -4,7 +4,7 @@ description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it
 license: Apache-2.0
 compatibility: "Python 3.9+ CLI and WebGL 2 browser (isolated Python 3.12 engine via uv for CadQuery, Manifold3D, gmsh + scikit-fem, MuJoCo 4.2; optional Sculta, ngspice, Rust t3-pcb, clang/rustc, and EasyEDA Pro bridge)."
 metadata:
-  version: "0.3.6"
+  version: "0.3.7"
 ---
 
 # T3 Build — Design it · Try it · Build it
@@ -15,7 +15,7 @@ You write a parametric CAD model in `design.py`. The person watches it grow in 3
 
 **NEVER make the user stare at text logs for 3–5 minutes, and NEVER finish with plain text or file paths alone.** On mobile / phone screens the sidebar (`preview_open`) is collapsed behind a tiny tab pill — **only `html_render` shows 3D directly inside the chat!**
 
-1. **Skip reading internal source files**: Do NOT read `scripts/open3dbuilds/*.py` or 5 reference docs before modeling. Use the 1-Screen Quickstart right below and start writing `design.py` immediately.
+1. **Check `t3build doctor` first (auto-install if missing)**, and skip reading internal source files (`scripts/open3dbuilds/*.py` or 5 reference docs) before modeling. Use the 1-Screen Quickstart right below and start writing `design.py` immediately.
 2. **Always use the dark T3 Build Studio — NEVER open the legacy white `canvas` URL in `preview_open`**:
    - (Optional) Run `t3build open DIR --title "..." --lang ja|en --no-browser` only to initialize `.live/` (`Following Agent` status & `notes`). Do **not** open its legacy white `canvas` URL in `preview_open`.
    - Write a clean first-draft `design.py` quickly → run `t3build step DIR --say "..."` (automatically refreshes `t3_preview.html` from live `design.py`!) → run **`t3build studio DIR --no-browser`** right away!
@@ -33,20 +33,25 @@ import cadquery as cq
 
 def build(d):
     d.title = "Desk Stand"  # or Japanese title; d.lang = "ja"|"en"|"zh" optional
-    d.summary = "Adjustable stand with hinge stop"
+    d.summary = "Adjustable stand with hinge lugs"
     w = d.param("width", 80, 50, 140, label="Width", unit="mm")
-    base = cq.Workplane("XY").box(w, 60, 8, centered=(True, True, False))
-    arm = cq.Workplane("XY").box(w - 10, 6, 70, centered=(True, True, False)).translate((0, 0, 8))
+    base = (
+        cq.Workplane("XY")
+        .box(w, 60, 8, centered=(True, True, False))
+        .union(cq.Workplane("XY").box(10, 14, 16, centered=(True, True, False)).translate((-(w / 2 - 5), 0, 8)))
+        .union(cq.Workplane("XY").box(10, 14, 16, centered=(True, True, False)).translate((w / 2 - 5, 0, 8)))
+    )
+    arm = cq.Workplane("XY").box(w - 22, 6, 60, centered=(True, True, False)).translate((0, 0, 15))
     d.part("base", base, label="Base", color="#2d3138", material="PLA")
     d.part("arm", arm, label="Arm", color="#c95b3c", material="PETG", explode=(0, 0, 35))
     d.drive("Tilt arm", span=45, unit="°", seconds=3)
-    d.move("arm", axis=(1, 0, 0), pivot=(0, 0, 8), degrees=45)
-    d.supply("M3x12 bolt ×2")
-    d.step("Insert hinge pin into base fork", parts=["base", "arm"])
+    d.move("arm", axis=(1, 0, 0), pivot=(0, 0, 18), degrees=45)
+    d.supplies.append("M3x12 bolt ×2")
+    d.step("Seat the arm between the base hinge lugs and insert the M3 bolts", "base", "arm")
 ```
 
 - **CLI**: `t3build <command> <project> ...` (legacy alias `open3dbuilds` also works).
-  - Core loop: `t3build open DIR --title "..." --no-browser` → write `design.py` → `t3build step DIR --say "..."` (shows 3D card!) → `t3build try DIR --limits` → `t3build build DIR` → `t3build verify DIR` → `t3build studio DIR --no-browser`
+  - Core loop: `t3build open DIR --title "..." --no-browser` (session init only) → write `design.py` → `t3build step DIR --say "..."` → `t3build studio DIR --no-browser` (open dark Studio in sidebar + `inlineHtml` card in chat right from Step 1!) → iterate → `t3build try DIR --limits` → `t3build build DIR` → `t3build verify DIR` → refresh Studio & chat card
   - Built-in PCB templates: `pwm_motor_controller`, `sensor_breakout`, `smart_pocket_gadget`, `imu_servo_controller` (12-ch PCA9685 + BMI270) — `t3build pcb generate DIR --template <name>`
   - Circuit & Firmware: `t3build circuit from-pcb DIR` · `t3build firmware flash DIR --lang c|rust` · `t3build firmware step DIR --btn btn_a --ticks 3`
 - **MCP**: `t3build_<command>` (for example `t3build_open`, `t3build_step`, `t3build_build`, `t3build_studio`, `t3build_pcb_generate`, `t3build_live_physics`, `t3build_sculta_render`).
@@ -163,22 +168,22 @@ Write the title, labels, `--say` and `--next` lines and replies in the person's 
 
 ## Work in small steps
 
-**1. Open the canvas first**, before you research or design anything, and show the plan. Use a new folder in the workspace.
+**1. Initialize the project session and get a dark 3D Studio up within 60 seconds.** Use a new folder in the workspace.
 
 ```sh
-t3build open builds/desk-hook --title "Desk hook"
+t3build open builds/desk-hook --title "Desk hook" --no-browser
 t3build plan builds/desk-hook --summary "Clamps onto a 25 mm desk edge, holds a bag" --size 60 40 70 --part clamp=Clamp --part screw="Clamping screw"
 ```
 
-`--size` is roughly how large the parts you make will be together, in X, Y and Z. Give the person the `canvas` address. The first `open` on a computer also installs the CAD engine in the background, which takes a few minutes. Write `design.py` meanwhile.
+Do **not** open the legacy white `canvas` URL in `preview_open`. Immediately write a plain first-draft `design.py`, run `t3build step`, and start **`t3build studio builds/desk-hook --no-browser`** — then execute both items in `show` (`preview_open` with the dark Studio `url` + `html_preview`/`html_render` with `inlineHtml`).
 
-**2. Build in small steps.** Write the main body of the first part, run `step`, then continue. Add one part or two to five operations per step. The person is looking at an empty canvas, so take the first step within a minute or two. A plain body with the right outer dimensions is enough. Never write the whole design before the first `step`.
+**2. Build in small steps.** Write the main body of the first part, run `step`, then continue. Add one part or two to five operations per step. A plain body with the right outer dimensions is enough for Step 1. Never write the whole design before the first `step` and Studio preview.
 
 ```sh
 t3build step builds/desk-hook --say "The clamp first. Its slot is 25.4 mm, so it slides onto a 25 mm desk." --next "Designing the screw"
 ```
 
-A step takes a few seconds and publishes nothing. `--say` tells the person about one decision or dimension. `--next` names what you do after this step. The canvas shows it with a running clock until the next one. Give it every time, because you need far longer to write a step than the computer needs to build it, and without a word you seem to have stopped. When you turn to something else, such as research, name it with `t3build doing builds/desk-hook "Looking up the size of the phone"`.
+A step takes a few seconds, refreshes `t3_preview.html` from live `design.py`, and publishes nothing. `--say` tells the person about one decision or dimension. `--next` names what you do after this step; Studio's `Following Agent` banner shows it live. When you turn to something else, such as research, name it with `t3build doing builds/desk-hook "Looking up the size of the phone"`.
 
 Keep `design.py` in a state that runs, because a slider on the canvas runs it too.
 

@@ -516,81 +516,20 @@ class LivePhysicsEngine:
         _reply(handler, *self.command(payload))
 
 
-def _page(project: Path) -> bytes:
-    """Serve the canonical dark T3 Build Studio opened directly to the Try it tab."""
-    from .t3_preview import render_html
-
-    html_doc, _ = render_html(project, full_viewport=True, live_server=True, default_tab="try")
-    return html_doc.encode("utf-8")
-
-
 def serve_live_physics(project, port=0, assembled=True, friction=0.65, mode="auto", free_base=False) -> None:
-    project = Path(project).resolve()
-    live = Live(project)
-    live.root.mkdir(parents=True, exist_ok=True)
-    info_path = live.root / "physics_server.json"
-    stop_flag = live.root / "physics_stop"
-    remove(stop_flag)
-    engine = LivePhysicsEngine(project, mode=mode, assembled=assembled, friction=friction,
-                               free_base=free_base)
-    stop = engine._stop_server = threading.Event()
-    inline_html = None
-    try:
-        from .t3_preview import export_preview
+    """Serve live MuJoCo physics through the full canonical T3 Build Studio server opened to `Try it`."""
+    from .studio_server import serve_studio
 
-        inline_html = export_preview(project)["html"]
-    except Exception:
-        existing = project / "t3_preview.html"
-        if existing.is_file():
-            inline_html = str(existing)
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            pass
-
-        def do_GET(self):
-            path = self.path.partition("?")[0]
-            if path == "/ping":
-                _reply(self, 200, dict(app="open3dbuilds-live-physics", engine=engine._mj.__version__))
-            elif path == "/physics/info":
-                _reply(self, 200, engine.info())
-            elif path == "/live-status":
-                _reply(self, 200, dict(agent=dict(active=False), version=engine.scene.get("version") or "live"))
-            elif path in ("/stream", "/physics/stream"):
-                engine.serve_sse(self)
-            elif path == "/":
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(page)))
-                self.end_headers()
-                self.wfile.write(page)
-            else:
-                self.send_error(404)
-
-        def do_POST(self):
-            if self.path.partition("?")[0] not in ("/cmd", "/physics/cmd"):
-                self.send_error(404)
-                return
-            origin = self.headers.get("Origin")
-            if origin and origin != "http://" + self.headers.get("Host", ""):
-                self.send_error(403)
-                return
-            engine.serve_cmd(self)
-
-    try:
-        page = _page(project)
-        with ThreadingHTTPServer(("127.0.0.1", port), Handler) as httpd:
-            actual_port = httpd.server_port
-            write_private(info_path, dict(pid=os.getpid(), port=actual_port,
-                                          url=f"http://127.0.0.1:{actual_port}/",
-                                          engine=engine.info()["engine"],
-                                          inlineHtml=inline_html))
-            engine.start()
-            httpd.timeout = .2
-            while not stop.is_set() and not stop_flag.exists():
-                httpd.handle_request()
-    finally:
-        engine.close()
-        if (read_json(info_path) or {}).get("pid") == os.getpid():
-            remove(info_path)
-        remove(stop_flag)
+    serve_studio(
+        Path(project),
+        port=port,
+        default_tab="try",
+        mode=mode,
+        assembled=assembled,
+        friction=friction,
+        free_base=free_base,
+        info_name="physics_server.json",
+        stop_name="physics_stop",
+        app_name="open3dbuilds-live-physics",
+        eager_physics=True,
+    )

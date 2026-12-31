@@ -60,11 +60,11 @@ def _kit_name(title, version):
     return f"{stem}-{version}.zip"
 
 
-def create_engine(project: Path):
+def create_engine(project: Path, **kwargs):
     """Imported here so that the Studio also works without MuJoCo."""
     from .live_physics import LivePhysicsEngine
 
-    engine = LivePhysicsEngine(project)
+    engine = LivePhysicsEngine(project, **kwargs)
     try:
         engine.start()
     except Exception:
@@ -84,8 +84,9 @@ def _running_design(rev):
 class Pages:
     """The newest version and its rendered page."""
 
-    def __init__(self, project: Path):
+    def __init__(self, project: Path, *, default_tab: str | None = None):
         self.project = project
+        self.default_tab = default_tab
         self.lock = threading.Lock()
         self.key = None
         self.html = b""
@@ -111,7 +112,12 @@ class Pages:
             if key != self.key:
                 try:
                     with _running_design(key[0]):
-                        html, data = render_html(self.project, full_viewport=True, live_server=True)
+                        html, data = render_html(
+                            self.project,
+                            full_viewport=True,
+                            live_server=True,
+                            default_tab=self.default_tab,
+                        )
                 except (Exception, SystemExit):
                     # design.py is often half edited, and may end with SystemExit. The last good page is more useful than an error.
                     if not self.html:
@@ -125,8 +131,10 @@ class Pages:
 class Physics:
     """At most one engine. It runs on until the engine of a newer revision works, so a half edited design.py never stops it."""
 
-    def __init__(self, project: Path):
+    def __init__(self, project: Path, *, engine_kwargs: dict | None = None, stop_event=None):
         self.project = project
+        self.engine_kwargs = dict(engine_kwargs or {})
+        self.stop_event = stop_event
         self.lock = threading.Lock()  # guards the fields below and is never held while an engine is built
         self.building = threading.Lock()
         self.engine = None
@@ -154,7 +162,13 @@ class Physics:
                 return None
             try:
                 with _running_design(rev):
-                    fresh = create_engine(self.project)
+                    fresh = (
+                        create_engine(self.project, **self.engine_kwargs)
+                        if self.engine_kwargs
+                        else create_engine(self.project)
+                    )
+                    if self.stop_event is not None:
+                        fresh._stop_server = self.stop_event
             except (Exception, SystemExit) as exc:
                 reason = f"{type(exc).__name__}: {exc}"[:400]
                 with self.lock:
@@ -362,7 +376,8 @@ class Status:
         return out
 
 
-def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, tools: Tools):
+def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, tools: Tools,
+                 *, app_name: str = "open3dbuilds-studio", ping_extra=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             return
@@ -426,12 +441,15 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
                 except (Exception, SystemExit) as exc:
                     return self.refuse(500, f"{type(exc).__name__}: {exc}"[:400])
             if path == "/ping":
-                return self.reply(200, {"app": "open3dbuilds-studio", "title": pages.title})
+                payload = {"app": app_name, "title": pages.title}
+                if ping_extra:
+                    payload.update(ping_extra())
+                return self.reply(200, payload)
             if path == "/live-status":
                 return self.reply(200, status.read())
             if path == "/physics/info":
                 return self.reply(200, physics.info())
-            if path == "/physics/stream":
+            if path in ("/physics/stream", "/stream"):
                 return physics.stream(self, parse_qs(query).get("revision", [None])[0])
             if path.startswith("/download/"):
                 return self.download(path[len("/download/") :])
@@ -442,6 +460,7 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
             return self.refuse(404, "Unknown address")
 
         def do_POST(self):
+            path = self.path.partition("?")[0]
             if not self.local():
                 self.body()
                 return self.refuse(403, "Only available on this computer")
@@ -450,16 +469,16 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
             if origin is not None and origin != f"http://{self.headers.get('Host')}":
                 self.body()
                 return self.refuse(403, "Foreign origin")
-            if self.path == "/physics/cmd":
+            if path in ("/physics/cmd", "/cmd"):
                 engine, reason = physics.running()
                 if engine:
                     return engine.serve_cmd(self)
                 self.body()
                 return self.unavailable(reason)
-            if self.path in tools.actions:
-                return self.tool(self.path)
+            if path in tools.actions:
+                return self.tool(path)
             note = self.record()
-            if self.path != "/note":
+            if path != "/note":
                 return self.refuse(404, "Unknown address")
             return self.note(note)
 
@@ -554,7 +573,20 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
     return Handler
 
 
-def serve_studio(project: Path, port: int = 0):
+def serve_studio(
+    project: Path,
+    port: int = 0,
+    *,
+    default_tab: str | None = None,
+    mode: str = "auto",
+    assembled: bool = True,
+    friction: float = 0.65,
+    free_base: bool = False,
+    info_name: str = "studio_server.json",
+    stop_name: str = "studio_stop",
+    app_name: str = "open3dbuilds-studio",
+    eager_physics: bool = False,
+):
     if hasattr(signal, "SIGPIPE") and threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     project = Path(project).resolve()
@@ -562,36 +594,61 @@ def serve_studio(project: Path, port: int = 0):
     live.root.mkdir(parents=True, exist_ok=True)
     if not live.active:
         live.create()
-    info_path = live.root / "studio_server.json"
-    stop_flag = live.root / "studio_stop"
+    info_path = live.root / info_name
+    stop_flag = live.root / stop_name
     remove(stop_flag)
+    stop_event = threading.Event()
 
-    pages = Pages(project)
+    pages = Pages(project, default_tab=default_tab)
     pages.page()
     inline_html = None
     try:
         from .t3_preview import export_preview
 
-        inline_html = export_preview(project)["html"]
+        preview_path = project / "t3_preview.html"
+        latest = pages.latest()
+        latest_report = (latest / "files" / "report.json") if latest else None
+        if (
+            preview_path.is_file()
+            and latest_report is not None
+            and latest_report.is_file()
+            and preview_path.stat().st_mtime_ns >= latest_report.stat().st_mtime_ns
+        ):
+            inline_html = str(preview_path)
+        else:
+            inline_html = export_preview(project)["html"]
     except Exception:
         existing = project / "t3_preview.html"
         if existing.is_file():
             inline_html = str(existing)
-    physics = Physics(project)
+    engine_kwargs = {}
+    if mode != "auto" or not assembled or friction != 0.65 or free_base:
+        engine_kwargs = dict(mode=mode, assembled=assembled, friction=friction, free_base=free_base)
+    physics = Physics(project, engine_kwargs=engine_kwargs, stop_event=stop_event)
     status = Status(live)
     tools = Tools(project, live, built=physics.refresh)
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(live, pages, physics, status, tools))
+    engine_label = None
+    ping_extra = None
+    if eager_physics:
+        eng, reason = physics.get()
+        if not eng:
+            raise RuntimeError(reason or "Live MuJoCo physics engine could not start")
+        engine_label = eng.info().get("engine")
+        ping_extra = lambda: {"engine": eng._mj.__version__}
+
+    handler = make_handler(live, pages, physics, status, tools, app_name=app_name, ping_extra=ping_extra)
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
     actual_port = httpd.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
-    write_private(
-        info_path,
-        {"pid": os.getpid(), "port": actual_port, "url": url, "title": pages.title, "inlineHtml": inline_html},
-    )
+    meta = {"pid": os.getpid(), "port": actual_port, "url": url, "title": pages.title, "inlineHtml": inline_html}
+    if engine_label:
+        meta["engine"] = engine_label
+    write_private(info_path, meta)
 
     def watch():
-        while not stop_flag.exists():
-            time.sleep(0.2)
+        while not stop_event.is_set() and not stop_flag.exists():
+            time.sleep(0.1)
         httpd.shutdown()
 
     def follow():

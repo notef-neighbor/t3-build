@@ -135,12 +135,12 @@ def _extract_crease_edges(vertices: np.ndarray, faces: np.ndarray, angle_deg: fl
     return np.concatenate([v[idx[:, 0]], v[idx[:, 1]]], axis=1).astype(np.float32).ravel()
 
 
-def _pack_mesh_b64(vertices: np.ndarray, faces: np.ndarray, max_faces: int = 3200):
+def _pack_mesh_b64(vertices: np.ndarray, faces: np.ndarray, max_faces: int = 8000):
     """Pack vertices, indices, and crisp CAD crease edges in compact Base64 binary buffers."""
     v = np.asarray(vertices, dtype=np.float32)
     f = np.asarray(faces, dtype=np.uint32)
+    simplified = False
     if len(f) > max_faces:
-        simplified = False
         try:
             import trimesh
 
@@ -181,7 +181,7 @@ def _pack_mesh_b64(vertices: np.ndarray, faces: np.ndarray, max_faces: int = 320
             used, indices = np.unique(subset.ravel(), return_inverse=True)
             v = v[used]
             f = indices.reshape(-1, 3).astype(np.uint32)
-    edges = _extract_crease_edges(v, f, angle_deg=26.0)
+    edges = _extract_crease_edges(v, f, angle_deg=38.0 if simplified else 26.0)
     use_u16 = len(v) < 65535
     return {
         "vb": _b64(v.ravel(), "<f4"),
@@ -388,7 +388,7 @@ def _collect_scene_data(
                 "note": info.get("note", ""),
                 "ops": live_ops.get(info["id"], [])[-12:],
                 **rb,
-                **_pack_mesh_b64(mesh.vertices, mesh.faces, max_faces=3200),
+                **_pack_mesh_b64(mesh.vertices, mesh.faces),
             }
         )
 
@@ -685,6 +685,11 @@ def render_html(
         default_tab=default_tab,
     )
     raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
+    if not live_server:
+        # Offline/inline HTML embeds SVG previews as base64 in DATA.boardImages and never hits the local server.
+        # Escaping `/artifact/` prevents host inline renderers (such as T3 Code's html_render) from mistaking
+        # server URLs inside the JSON payload for missing local image paths.
+        raw = raw.replace('"/artifact/', r'"\u002fartifact\u002f')
     page = (
         _studio_template()
         .replace("@@HAND_MESH@@", (PANELS / "hand_mesh.json").read_text(encoding="utf-8").strip())

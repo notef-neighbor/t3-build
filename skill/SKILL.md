@@ -4,7 +4,7 @@ description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it
 license: Apache-2.0
 compatibility: "Python 3.9+ CLI and WebGL 2 browser (isolated Python 3.12 engine via uv for CadQuery, Manifold3D, gmsh + scikit-fem, MuJoCo 4.2; optional Sculta, ngspice, Rust t3-pcb, clang/rustc, and EasyEDA Pro bridge)."
 metadata:
-  version: "0.3.1-t3build"
+  version: "0.3.2"
 ---
 
 # T3 Build — Design it · Try it · Build it

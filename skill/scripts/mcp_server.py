@@ -6,8 +6,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from open3dbuilds import __version__ as _VERSION
+
 CLI = Path(__file__).resolve().parent / "cli.py"
-SERVER_INFO = {"name": "open3dbuilds", "version": "1.1.0"}
+SERVER_INFO = {"name": "open3dbuilds", "version": _VERSION}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [

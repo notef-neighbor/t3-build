@@ -22,6 +22,7 @@ from .live import Live, locked, patient, swap
 from .printers import updated
 
 ROOT = Path(__file__).resolve().parents[2]
+UNBUILT = "live"  # the version of a project without a build, and how its revisions begin
 
 
 def dumps(data, pretty=False):
@@ -87,6 +88,25 @@ def fingerprint(project):
         h.update(path.relative_to(project).as_posix().encode() + b"\0")
         h.update(hashlib.sha256(path.read_bytes()).digest())
     return h.hexdigest()
+
+
+_live_revisions = {}  # project -> (stamps of its sources, revision)
+
+
+def revision(project: Path) -> str:
+    """What the page and the physics engine show: the newest version, or before the first build the state of the sources."""
+    built = versions(project)
+    if built:
+        return built[-1].name
+    try:
+        stamps = [(str(f), s.st_mtime_ns, s.st_size) for f in source_files(project) for s in [f.stat()]]
+        known_stamps, found = _live_revisions.get(project, (None, None))
+        if stamps != known_stamps:
+            found = f"{UNBUILT}-{fingerprint(project)[:12]}"
+            _live_revisions[project] = stamps, found
+        return found
+    except (OSError, ValueError):
+        return UNBUILT  # design.py is missing, for a moment while an editor replaces it or for good
 
 
 def copy_source(project, folder):

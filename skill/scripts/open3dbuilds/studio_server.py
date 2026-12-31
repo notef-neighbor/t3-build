@@ -19,12 +19,12 @@ import time
 import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote
 
 from . import pcb_gen
 from .live import Live, read_json, remove, running, write_private
 from .pcb_gen import _PACK_INPUTS, ORDER_FILES
-from .pipeline import versions
+from .pipeline import UNBUILT, revision, versions
 from .studio_tools import Tools, artifact
 from .t3_preview import render_html
 
@@ -32,8 +32,8 @@ MAX_BODY = 64 * 1024
 MAX_DISCARD = 200 * 2**20
 DOING_SECONDS = 120  # a "doing" line counts as work in progress for this long
 LOCAL_HOST = re.compile(r"(127\.0\.0\.1|localhost|\[::1\])(:\d+)?")
-UNBUILT = "live"  # what the page shows as version before the first build
-# Everything besides the version that the page shows.
+BUILD_TRIES = 3  # engines built in a row for a design that changes meanwhile
+# Everything besides the revision that the page shows.
 PAGE_SOURCES = (
     "try_physics.json",
     "pcb_spec.json",
@@ -73,6 +73,14 @@ def create_engine(project: Path):
     return engine
 
 
+_design_lock = threading.Lock()
+
+
+def _running_design(rev):
+    """Before the first build, page and engine both run design.py, and neither runpy nor the CAD kernel is made for two at once."""
+    return _design_lock if rev.startswith(UNBUILT) else contextlib.nullcontext()
+
+
 class Pages:
     """The newest version and its rendered page."""
 
@@ -87,28 +95,23 @@ class Pages:
         found = versions(self.project)
         return found[-1] if found else None
 
-    def version(self) -> str:
-        latest = self.latest()
-        return latest.name if latest else UNBUILT
-
     def _key(self):
-        """What the page depends on. design.py counts only until there is a version."""
-        version = self.version()
-        sources = [*PAGE_SOURCES, *(["design.py"] if version == UNBUILT else [])]
+        """What the page depends on."""
         stamps = []
-        for name in sources:
+        for name in PAGE_SOURCES:
             try:
                 stamps.append((self.project / name).stat().st_mtime_ns)
             except OSError:
                 stamps.append(None)
-        return version, *stamps
+        return revision(self.project), *stamps
 
     def page(self) -> bytes:
         with self.lock:
             key = self._key()
             if key != self.key:
                 try:
-                    html, data = render_html(self.project, full_viewport=True, live_server=True)
+                    with _running_design(key[0]):
+                        html, data = render_html(self.project, full_viewport=True, live_server=True)
                 except (Exception, SystemExit):
                     # design.py is often half edited, and may end with SystemExit. The last good page is more useful than an error.
                     if not self.html:
@@ -120,67 +123,153 @@ class Pages:
 
 
 class Physics:
-    """At most one engine, and only for the version that is newest."""
+    """At most one engine. It runs on until the engine of a newer revision works, so a half edited design.py never stops it."""
 
-    def __init__(self, project: Path, version):
+    def __init__(self, project: Path):
         self.project = project
-        self.version = version
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()  # guards the fields below and is never held while an engine is built
+        self.building = threading.Lock()
         self.engine = None
-        self.built_for = None
         self.closed = False
+        self.viewers = 0
+        self._revision = None
+        self._failed_rev = None
+        self._stale_reason = None
 
-    def _version_key(self):
-        version = self.version()
-        if version != UNBUILT:
-            return version
-        try:
-            mtime = (self.project / "design.py").stat().st_mtime_ns
-        except OSError:
-            mtime = None
-        return version, mtime
+    def _version_key(self) -> str:
+        return revision(self.project)
+
+    def _settled(self, rev) -> bool:
+        """Whether there is nothing to build for this revision."""
+        with self.lock:
+            if self.engine and rev == self._revision:
+                self._failed_rev = self._stale_reason = None  # a broken edit was taken back
+            return self.closed or bool(self.engine) and rev in (self._revision, self._failed_rev)
+
+    def _build(self) -> str | None:
+        """Swaps in an engine of the current revision, or says why there is none."""
+        for _ in range(BUILD_TRIES):
+            rev = self._version_key()
+            if self._settled(rev):
+                return None
+            try:
+                with _running_design(rev):
+                    fresh = create_engine(self.project)
+            except (Exception, SystemExit) as exc:
+                reason = f"{type(exc).__name__}: {exc}"[:400]
+                with self.lock:
+                    if self.engine:
+                        self._failed_rev, self._stale_reason = rev, reason
+                return reason
+            if self._version_key() != rev:
+                self._end(fresh)  # it may contain either revision
+                continue
+            with self.lock:
+                if self.closed:
+                    old = fresh
+                else:
+                    old, self.engine, self._revision = self.engine, fresh, rev
+                    self._failed_rev = self._stale_reason = None
+            self._end(old)
+            return None
+        return "The design keeps changing"
 
     def get(self):
         """(engine, None) or (None, reason). Building one may take seconds; other requests wait for it."""
+        reason = None
+        if not self._settled(self._version_key()):
+            with self.building:
+                reason = self._build()
         with self.lock:
             if self.closed:
                 return None, "Studio is closing"
-            version = self._version_key()
-            if self.engine and self.built_for != version:
-                self._drop()
+            return (self.engine, None) if self.engine else (None, reason)
+
+    def running(self):
+        """Like get(), but never waits while there is an engine, so that a drag goes on during an edit."""
+        engine = self.engine
+        return (engine, None) if engine else self.get()
+
+    def _state(self) -> dict:
+        return {"revision": self._revision, "stale": bool(self._stale_reason), "staleReason": self._stale_reason}
+
+    def state(self) -> dict:
+        with self.lock:
+            return self._state()
+
+    def info(self) -> dict:
+        _, reason = self.get()
+        with self.lock:
             if not self.engine:
-                try:
-                    self.engine = create_engine(self.project)
-                except Exception as exc:
-                    return None, f"{type(exc).__name__}: {exc}"[:400]
-                self.built_for = version
-            return self.engine, None
+                return {"available": False, "reason": reason}
+            return {**self.engine.info(), **self._state()}
+
+    def stream(self, handler, asked=None):
+        """The states of the engine. `asked` is the revision that the page shows; it never gets the poses of another one."""
+        reason = None
+        if asked is None or asked != self.state()["revision"]:
+            reason = self.get()[1]
+        with self.lock:
+            engine, state = self.engine, self._state()
+            serve = engine and asked in (None, state["revision"])
+            if serve:
+                self.viewers += 1
+        if not engine:
+            return handler.unavailable(reason or "Studio is closing")
+        if not serve:
+            return handler.refuse(409, "The design changed. Reload the page")
+        out = handler.wfile
+        handler.wfile = EventStream(out, self.state, state["revision"])
+        try:
+            return engine.serve_sse(handler)
+        finally:
+            handler.wfile = out
+            with self.lock:
+                self.viewers -= 1
 
     def refresh(self):
-        """End the engine of an older version. Its streams end too, so open pages notice."""
-        with self.lock:
-            if self.engine and self.built_for != self._version_key():
-                self._drop()
+        """Replace the engine if it is outdated."""
+        if self.engine:
+            self.get()
 
     def close(self):
         with self.lock:
             self.closed = True
-            if self.engine:
-                self._drop()
+            engine, self.engine = self.engine, None
+        self._end(engine)
 
-    def _drop(self):
-        engine, self.engine = self.engine, None
-        # An engine that fails to close must not end the thread that watches for `studio --stop`.
+    @staticmethod
+    def _end(engine):
+        # An engine that fails to close must not end the thread that follows the sources.
         with contextlib.suppress(Exception):
-            engine.close()
+            if engine:
+                engine.close()
+
+
+class EventStream:
+    """The output of an engine's event stream. Adds an `info` event between two messages when the design broke or works again."""
+
+    def __init__(self, out, state, shown):
+        self.out, self.state = out, state
+        self.said = {"revision": shown, "stale": False, "staleReason": None}
+
+    def write(self, data):
+        if data.startswith((b"data:", b":")):  # not into the HTTP headers
+            state = self.state()
+            if state != self.said:
+                self.said = state
+                data = f"event: info\ndata: {json.dumps(state, ensure_ascii=False)}\n\n".encode() + data
+        return self.out.write(data)
+
+    def flush(self):
+        self.out.flush()
 
 
 class Status:
     """What the agent does at the moment, for `/live-status`."""
 
-    def __init__(self, live: Live, version):
+    def __init__(self, live: Live):
         self.live = live
-        self.version = version
         self.lock = threading.Lock()
         self.stamp = None
         self.log = {}
@@ -259,10 +348,12 @@ class Status:
     def read(self) -> dict:
         log = self._read_log()
         waiting = read_json(self.live.root / "listening.json") or {}
+        rev = revision(self.live.project)
         out = {
             "agent": self._agent(log),
             "listening": waiting.get("until", 0) > time.time() and running(waiting.get("pid")),
-            "version": self.version(),
+            "version": UNBUILT if rev.startswith(UNBUILT) else rev,
+            "revision": rev,
             "unreadNotes": log["unread"],
             "replies": log.get("replies") or [],
         }
@@ -326,7 +417,7 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
             return data if isinstance(data, dict) else None
 
         def do_GET(self):
-            path = self.path.split("?", 1)[0]
+            path, _, query = self.path.partition("?")
             if not self.local():
                 return self.refuse(403, "Only available on this computer")
             if path in ("/", "/index.html"):
@@ -339,11 +430,9 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
             if path == "/live-status":
                 return self.reply(200, status.read())
             if path == "/physics/info":
-                engine, reason = physics.get()
-                return self.reply(200, engine.info() if engine else {"available": False, "reason": reason})
+                return self.reply(200, physics.info())
             if path == "/physics/stream":
-                engine, reason = physics.get()
-                return engine.serve_sse(self) if engine else self.unavailable(reason)
+                return physics.stream(self, parse_qs(query).get("revision", [None])[0])
             if path.startswith("/download/"):
                 return self.download(path[len("/download/") :])
             if path in tools.reports:
@@ -362,7 +451,7 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
                 self.body()
                 return self.refuse(403, "Foreign origin")
             if self.path == "/physics/cmd":
-                engine, reason = physics.get()
+                engine, reason = physics.running()
                 if engine:
                     return engine.serve_cmd(self)
                 self.body()
@@ -475,8 +564,8 @@ def serve_studio(project: Path, port: int = 0):
 
     pages = Pages(project)
     pages.page()
-    physics = Physics(project, pages.version)
-    status = Status(live, pages.version)
+    physics = Physics(project)
+    status = Status(live)
     tools = Tools(project, live, built=physics.refresh)
 
     httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(live, pages, physics, status, tools))
@@ -489,11 +578,19 @@ def serve_studio(project: Path, port: int = 0):
 
     def watch():
         while not stop_flag.exists():
-            physics.refresh()
             time.sleep(0.2)
         httpd.shutdown()
 
-    threading.Thread(target=watch, daemon=True).start()
+    def follow():
+        while not physics.closed:
+            # Without a viewer the next request does it, so that not every save of a file runs the design.
+            if physics.viewers:
+                physics.refresh()
+            time.sleep(0.2)
+
+    # Two threads, because building an engine takes seconds and must not delay `studio --stop`.
+    for task in (watch, follow):
+        threading.Thread(target=task, daemon=True).start()
     try:
         httpd.serve_forever()
     finally:

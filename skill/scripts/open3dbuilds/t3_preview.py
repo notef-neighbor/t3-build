@@ -231,44 +231,11 @@ def _collect_live_ops(project: Path):
     return ops
 
 
-def _page_meshes(version: Path):
-    """Every part of a version, from the data inside its own page.
+def _page_language(project: Path, report_lang: str | None, texts) -> str:
+    """Resolve the page language through the single canonical `live.resolve_language()` helper."""
+    from .live import Live, resolve_language
 
-    `model.glb` and `parts/` are for manufacturing and leave the reference parts out.
-    """
-    import trimesh
-
-    page = version / "index.html"
-    raw = re.search(
-        rb'<script id="project" type="application/json">([^<]+)</script>',
-        page.read_bytes() if page.is_file() else b"",
-    )
-    if not raw:
-        return {}
-    return {
-        key: trimesh.Trimesh(
-            np.frombuffer(base64.b64decode(mesh["vertices"]), "<f4").reshape(-1, 3),
-            np.frombuffer(base64.b64decode(mesh["faces"]), "<u4").reshape(-1, 3),
-            process=False,
-        )
-        for key, mesh in json.loads(raw.group(1))["meshes"].items()
-    }
-
-
-def _page_language(project: Path, title: str, texts) -> str:
-    """The language of the session, then of the design. Kanji alone may also be Chinese, so they need kana elsewhere."""
-    from .live import CJK, KANA, Live, guess_language
-
-    session = Live(project).session() or {}
-    asked = session.get("lang")
-    if asked == "ja":
-        return "ja"
-    # Without `--lang` the session keeps a guess, which is "en" for kana. It is a wish only if its title would not give it.
-    opened = session.get("title")
-    if asked and opened and not KANA.search(opened) and asked != guess_language(opened):
-        return "en"
-    japanese = KANA.search(title) or (CJK.search(title) and KANA.search(" ".join(str(t) for t in texts if t)))
-    return "ja" if japanese else "en"
+    return resolve_language(explicit=report_lang, session=Live(project).language(), texts=texts)
 
 
 def _step_text(step) -> str:
@@ -322,57 +289,77 @@ def _collect_scene_data(
     version_name: str | None = None,
     extra_meshes: dict | None = None,
 ):
-    import trimesh
-
     from .exports import shopping_list
-    from .pipeline import versions
+    from .pipeline import revision
     from .pcb_gen import order_state
     from .printers import plate_hint
+    from .scene import load as load_scene
     from .studio_tools import board_summary, circuit_summary, firmware_summary, sculta_source
 
     project = Path(project).resolve()
-    vers = versions(project) if version_dir is None else []
+    # Before anything is read: after a change in between, the page counts as old and offers to reload.
+    shown_revision = revision(project)
+    loaded = load_scene(
+        project,
+        version_dir=version_dir,
+        version_name=version_name,
+        extra_meshes=extra_meshes,
+        include_reference_from_source=False,
+    )
+    ver = loaded["version_dir"]
+    report = loaded["report"]
     live_ops = _collect_live_ops(project)
     parts_data = []
     studies_data = []
-    title = project.name
-    summary = ""
-    size = [0.0, 0.0, 0.0]
-    checks = []
-    steps = []
-    supplies = []
-    notes = []
-    driver = None
-    machine_bed = [256.0, 256.0, 256.0]
-    machine_name = "Bambu Lab P1S"
-    resolved_version = "live"
-    downloads = []
-    print_warnings = []
-    print_hints = []
-    shopping_parts = None
-    params = {}
-
-    ver = Path(version_dir) if version_dir is not None else (vers[-1] if vers else None)
+    title = report.get("title", project.name)
+    summary = report.get("summary", "")
+    size = [round(float(x), 1) for x in report.get("size", [0, 0, 0])]
+    checks = report.get("checks", [])
+    steps = report.get("steps", [])
+    supplies = report.get("supplies", [])
+    notes = report.get("notes", [])
+    driver = report.get("driver")
+    params = report.get("params") or {}
+    print_warnings = [str(w) for w in report.get("printWarnings") or []]
+    print_hints = list(report.get("printHints") or [])
+    machine_bed = [float(x) for x in report["bed"]] if report.get("bed") else [256.0, 256.0, 256.0]
+    machine_name = (
+        report["machine"].get("name", "Bambu Lab P1S")
+        if isinstance(report.get("machine"), dict)
+        else "Bambu Lab P1S"
+    )
+    resolved_version = loaded["version"] or "live"
     if ver is not None:
-        resolved_version = version_name or ver.name
-        report = json.loads((ver / "files" / "report.json").read_text(encoding="utf-8"))
-        title = report.get("title", title)
-        summary = report.get("summary", "")
-        size = [round(float(x), 1) for x in report.get("size", [0, 0, 0])]
-        checks = report.get("checks", [])
-        steps = report.get("steps", [])
-        supplies = report.get("supplies", [])
-        notes = report.get("notes", [])
-        driver = report.get("driver")
-        params = report.get("params") or {}
-        print_warnings = [str(w) for w in report.get("printWarnings") or []]
-        print_hints = list(report.get("printHints") or [])
-        shopping_parts = report.get("parts", [])
-        if report.get("bed"):
-            machine_bed = [float(x) for x in report["bed"]]
-        if report.get("machine") and isinstance(report["machine"], dict):
-            machine_name = report["machine"].get("name", machine_name)
+        shown_revision = resolved_version
+    downloads = []
 
+    for info in loaded["parts"]:
+        mesh = info["mesh"]
+        density = float(info.get("density") or 1.24)
+        mass_g = info.get("solidGrams")
+        if mass_g is None:
+            mass_g = (float(info.get("volume", 0.0)) / 1000.0) * density
+        rb = _rigid_body_props(mesh, density)
+        parts_data.append(
+            {
+                "id": info["id"],
+                "label": info.get("label", info["id"]),
+                "color": info.get("color", "#247572"),
+                "process": info.get("process", "print"),
+                "material": info.get("material", "PLA"),
+                "mass_g": round(float(mass_g), 1),
+                "explode": [round(float(x), 1) for x in info.get("explode", [0, 0, 0])],
+                "motion": info.get("motion") or {},
+                "bed": info.get("bed"),
+                "placement": info.get("placement"),
+                "note": info.get("note", ""),
+                "ops": live_ops.get(info["id"], [])[-12:],
+                **rb,
+                **_pack_mesh_b64(mesh.vertices, mesh.faces, max_faces=3200),
+            }
+        )
+
+    if ver is not None:
         # Available downloadable files (ALL plates + purpose descriptions + JLCPCB pack if present)
         files_dir = ver / "files"
         plates_found = sorted(files_dir.glob("plate-*.3mf"))
@@ -413,56 +400,6 @@ def _collect_scene_data(
         ):
             if (files_dir / rel).is_file():
                 downloads.append({"path": f"files/{rel}", "url": f"/download/files/{rel}", "label": label, "group": group, "desc": desc})
-
-        glb = files_dir / "model.glb"
-        assembled_meshes = {}
-        if glb.is_file():
-            from .geometry import matrix
-
-            scene = trimesh.load(str(glb), force="scene")
-            rot_back = matrix((90, 0, 0))
-            for gname, geom in scene.geometry.items():
-                m = geom.copy()
-                m.apply_scale(1000.0)
-                m.apply_transform(rot_back)
-                assembled_meshes[gname] = m
-        if extra_meshes:
-            assembled_meshes = {**extra_meshes, **assembled_meshes}
-        if any(
-            p.get("process") == "reference" and p["id"] not in assembled_meshes for p in report.get("parts", [])
-        ):
-            assembled_meshes = {**_page_meshes(ver), **assembled_meshes}
-
-        for info in report.get("parts", []):
-            mesh = assembled_meshes.get(info["id"])
-            if mesh is None:
-                stl = files_dir / "parts" / f"{info['id']}.stl"
-                if not stl.is_file():
-                    continue
-                mesh = trimesh.load_mesh(str(stl), force="mesh")
-            density = float(info.get("density") or 1.24)
-            mass_g = info.get("solidGrams")
-            if mass_g is None:
-                mass_g = (float(info.get("volume", 0.0)) / 1000.0) * density
-            rb = _rigid_body_props(mesh, density)
-            parts_data.append(
-                {
-                    "id": info["id"],
-                    "label": info.get("label", info["id"]),
-                    "color": info.get("color", "#247572"),
-                    "process": info.get("process", "print"),
-                    "material": info.get("material", "PLA"),
-                    "mass_g": round(float(mass_g), 1),
-                    "explode": [round(float(x), 1) for x in info.get("explode", [0, 0, 0])],
-                    "motion": info.get("motion") or {},
-                    "bed": info.get("bed"),
-                    "placement": info.get("placement"),
-                    "note": info.get("note", ""),
-                    "ops": live_ops.get(info["id"], [])[-12:],
-                    **rb,
-                    **_pack_mesh_b64(mesh.vertices, mesh.faces, max_faces=3200),
-                }
-            )
 
         part_mat_map = {p["id"]: p["material"] for p in parts_data}
         part_label_map = {p["id"]: p["label"] for p in parts_data}
@@ -536,65 +473,11 @@ def _collect_scene_data(
                     "ec": int(len(edges) // 3),
                 }
             )
-    else:
-        import runpy
-
-        from .design import Design
-        from .geometry import prepare
-        from .pipeline import saved_settings
-
-        src = project / "design.py"
-        if not src.is_file():
-            if (project / "pcb_spec.json").is_file() or (project / "inputs" / "pcb_spec.json").is_file():
-                raise ValueError(
-                    f"No built version and no design.py in {project}. "
-                    "Run `t3build easyeda enclosure <project>` to create design.py from the existing board before opening Studio."
-                )
-            raise ValueError(f"No built version and no design.py in {project}")
-        d = Design(project, saved_settings(project), None)
-        runpy.run_path(str(src))["build"](d)
-        d.finish()
-        prepare(d)
-        title = d.title
-        summary = d.summary
-        driver = d.driver
-        params = d.params
-        steps = d.steps
-        supplies = d.supplies
-        notes = d.notes
-        print_warnings = [str(w) for w in getattr(d, "warnings", None) or []]
-        print_hints = list(getattr(d, "print_hints", None) or [])
-        boxes = np.array([p.mesh.bounds for p in d.parts.values() if p.process != "reference"])
-        if len(boxes):
-            size = [round(float(x), 1) for x in (boxes[:, 1].max(axis=0) - boxes[:, 0].min(axis=0))]
-        for p in d.parts.values():
-            density = float(p.density or 1.24)
-            mass_g = p.info.get("solidGrams")
-            if mass_g is None:
-                mass_g = (float(p.info.get("volume", 0.0)) / 1000.0) * density
-            rb = _rigid_body_props(p.mesh, density)
-            parts_data.append(
-                {
-                    "id": p.id,
-                    "label": p.label,
-                    "color": p.color,
-                    "process": p.process,
-                    "material": p.material,
-                    "mass_g": round(float(mass_g), 1),
-                    "explode": [round(float(x), 1) for x in p.explode],
-                    "motion": p.motion or {},
-                    "bed": p.info.get("bed"),
-                    "placement": p.info.get("placement"),
-                    "note": p.note,
-                    "ops": live_ops.get(p.id, [])[-12:],
-                    **rb,
-                    **_pack_mesh_b64(p.mesh.vertices, p.mesh.faces, max_faces=3200),
-                }
-            )
 
     lang = _page_language(
-        project, title,
-        [summary, *(p["label"] for p in parts_data), *(p.get("label") for p in params.values()),
+        project,
+        report.get("lang"),
+        [title, summary, *(p["label"] for p in parts_data), *(p.get("label") for p in params.values()),
          *(_step_text(s) for s in steps)],
     )
     pcb = board_summary(project)
@@ -609,6 +492,7 @@ def _collect_scene_data(
         "summary": summary,
         "projectId": hashlib.sha256(str(project.resolve()).encode("utf-8")).hexdigest()[:16],
         "version": resolved_version,
+        "revision": shown_revision,
         "size": size,
         "checks": checks,
         "steps": steps,
@@ -619,7 +503,7 @@ def _collect_scene_data(
         "downloads": downloads,
         "printWarnings": print_warnings,
         "printHints": print_hints,
-        "shopping": shopping_list(shopping_parts if shopping_parts is not None else parts_data, supplies),
+        "shopping": shopping_list(report.get("parts") or parts_data, supplies),
         "liveServer": live_server,
         "parts": parts_data,
         "studies": studies_data,
@@ -720,10 +604,10 @@ HTML_SHELL = """<!doctype html>
 
 <script id="scene-data" type="application/json">@@DATA@@</script>
 <script id="hand-mesh" type="application/json">@@HAND_MESH@@</script>
-<script>
+@@EXTRA_SCRIPTS@@<script>
 @@STUDIO_JS@@
 </script>
-@@EXTRA_SCRIPTS@@</body>
+</body>
 </html>
 """
 

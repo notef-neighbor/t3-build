@@ -19,7 +19,7 @@ sys.path.insert(0, str(SCRIPTS))
 import cli  # noqa: E402
 import engine  # noqa: E402
 import mcp_server  # noqa: E402
-from open3dbuilds import easyeda, sculta_bridge  # noqa: E402
+from open3dbuilds import easyeda, live, sculta_bridge  # noqa: E402
 
 NEW = {
     "easyeda": {"status", "pull", "import", "enclosure", "export_outline"},
@@ -119,12 +119,56 @@ class Tools(unittest.TestCase):
             self.assertLessEqual({f"open3dbuilds_{group}_{key}" for key in keys}, names)
 
 
+class Language(unittest.TestCase):
+    def test_resolution_priority(self):
+        for explicit, session, texts, expected in (
+            (" JA ", "en", ["齿轮"], "ja"),
+            ("zh", "ja", ["ふた"], "zh"),
+            ("en", "zh", ["ギア"], "en"),
+            ("invalid", " Zh ", ["ふた"], "zh"),
+            (None, "JA", ["Box"], "ja"),
+            (None, "en", ["歯車箱", "ギア"], "en"),
+            (None, None, ["歯車箱", "ギア"], "ja"),
+            ("fr", "unknown", [None, "ふた", "箱"], "ja"),
+            (None, None, ["齿轮箱"], "zh"),
+            (None, None, ["Gearbox", None], "en"),
+            (None, None, [], "en"),
+        ):
+            with self.subTest(explicit=explicit, session=session, texts=texts):
+                self.assertEqual(live.resolve_language(explicit, session, iter(texts)), expected)
+        self.assertEqual(live.resolve_language(), "en")
+        self.assertEqual(live.guess_language("歯車箱", "ふた"), "ja")
+
+
 class CommandLine(unittest.TestCase):
     def call(self, *argv):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = cli.main(list(argv))
         return code, out.getvalue()
+
+    def test_only_explicit_open_language_persists(self):
+        server = {"url": "http://127.0.0.1:1234/", "port": 1234, "pid": 1}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cli, "server", return_value=server), \
+                mock.patch.object(cli.environment, "begin", return_value=False):
+            session = live.Live(tmp)
+            args = ("open", tmp, "--no-browser", "--title", "歯車箱")
+            self.assertEqual(self.call(*args)[0], 0)
+            self.assertIsNone(session.language())
+            self.assertEqual(self.call("plan", tmp, "--title", "歯車箱", "--part", "lid=ふた")[0], 0)
+            self.assertIsNone(session.session().get("lang"))
+            plan = next(session.events("plan"))
+            texts = [session.session()["title"], plan["parts"][0]["label"]]
+            self.assertEqual(live.resolve_language(session=session.language(), texts=texts), "ja")
+
+            self.assertEqual(self.call(*args, "--lang", "ZH")[0], 0)
+            self.assertEqual(self.call(*args)[0], 0)
+            self.assertEqual(session.language(), "zh")
+            self.assertEqual(live.resolve_language(session=session.language(), texts=texts), "zh")
+            self.assertEqual(self.call(*args, "--lang", "ja")[0], 0)
+            self.assertEqual(session.language(), "ja")
+            self.assertEqual(self.call(*args, "--fresh")[0], 0)
+            self.assertIsNone(session.language())
 
     def test_sculta_needs_no_engine(self):
         with mock.patch.object(cli.environment, "wait", side_effect=AssertionError("asked for the engine")):

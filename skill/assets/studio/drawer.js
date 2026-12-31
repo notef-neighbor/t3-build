@@ -77,6 +77,14 @@ function closeMenus() {
   for (const id of open) setMenu(id, false);
   return document.getElementById(MENUS[open[0]]);
 }
+// The list floats inside the panel, which ends above the bar at the bottom. What does not fit scrolls within the list.
+function fitDownloadMenu(menu, button) {
+  const box = menu.closest('.drawer-scroll');
+  box.scrollTop += button.getBoundingClientRect().top - box.getBoundingClientRect().top - 6;
+  // The panel may still be shrinking to its place above the bar, so the bar counts too.
+  const floor = Math.min(box.getBoundingClientRect().bottom, document.getElementById('dock-wrap').getBoundingClientRect().top - 8);
+  menu.style.maxHeight = Math.max(120, floor - menu.getBoundingClientRect().top - 8) + 'px';
+}
 // Opens a menu under its button, inside the box that it is placed in.
 function anchorMenu(menu, button) {
   const box = menu.offsetParent?.getBoundingClientRect();
@@ -312,7 +320,9 @@ function switchTab(id) {
   // Top-right toolbar adapts per tab (Claude 3D Builds exact behavior)
   const tr = document.getElementById('stage-tr');
   if (id === 'try') {
-    tr.innerHTML = (DATA.liveServer ? '<button class="icbtn" id="try-engine"></button><span class="sep"></span>' : '')
+    tr.innerHTML = (DATA.liveServer ? '<button class="icbtn" id="try-engine"></button>'
+      : `<span class="engine-pill" id="try-offline" title="${T('ブラウザ内の簡易計算です。Studio（t3build studio）では MuJoCo で動きます', 'A simple approximation in this page. Studio (t3build studio) runs MuJoCo')}">${T('オフライン物理（近似）', 'Offline JS · approx')}</span>`)
+      + '<span class="sep"></span>'
       + `<button class="icbtn" id="btn-try-resetview" title="Reset camera view">Reset view</button>`
       + `<button class="icbtn ${handOn?'active':''}" id="btn-try-hand" title="Show 3D hand on desk">✋ Hand</button>`
       + `<button class="icbtn ${tryRotateMode?'active':''}" id="btn-try-rot">↻ Rotate</button>`;
@@ -489,8 +499,8 @@ function renderDrawer() {
         }).join('') + (DATA.liveServer
           ? ''
           : hasOfflineKit
-            ? `<div class="caption" style="padding:4px 8px;margin:0">${T('Complete Kit (ZIP) はオフラインでもそのまま保存できます。個別ファイルは <code>t3build studio</code> で開いてください。', 'Complete Kit (ZIP) downloads directly offline. Run <code>t3build studio</code> for individual files.')}</div>`
-            : '<div class="caption" style="padding:4px 8px;margin:0">Run <code>t3build studio</code> to enable direct file downloads.</div>')
+            ? `<div class="caption dl-hint">${T('Complete Kit (ZIP) はオフラインでもそのまま保存できます。個別ファイルは <code>t3build studio</code> で開いてください。', 'Complete Kit (ZIP) downloads directly offline. Run <code>t3build studio</code> for individual files.')}</div>`
+            : '<div class="caption dl-hint">Run <code>t3build studio</code> to enable direct file downloads.</div>')
       : `<div class="caption" style="padding:6px 8px;margin:0">Build once (<code>t3build build</code>) to generate ${hasBed ? '3MF' : 'DXF'}, STEP &amp; kit files.</div>`;
 
     const buyItems = DATA.shopping || [];
@@ -569,7 +579,7 @@ function renderDrawer() {
       const menu = document.getElementById('dl-menu'), show = !menuOpen('dl-menu');
       setMenu('dl-menu', show);
       if (!show) return;
-      if (canvas.clientWidth <= 560) e.currentTarget.scrollIntoView({ block: 'start' }); else menu.scrollIntoView({ block: 'nearest' });
+      if (canvas.clientWidth <= 560) e.currentTarget.scrollIntoView({ block: 'start' }); else fitDownloadMenu(menu, e.currentTarget);
     });
     document.getElementById('dl-offline-kit')?.addEventListener('click', () => {
       const elArch = document.getElementById('archive');

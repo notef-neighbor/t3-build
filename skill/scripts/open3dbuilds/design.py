@@ -10,7 +10,7 @@ import cadquery as cq
 import numpy as np
 import trimesh
 
-from .live import guess_language
+from .live import Live, resolve_language
 
 
 def scalar(x, key="number"):
@@ -151,6 +151,8 @@ class Design:
         self.preview = preview
         self.sketched = {e.get("part"): None for e in settings.get("sketches", [])}
         self.lang = None
+        # During publication root is the source snapshot. The recorder owns the project session.
+        self._session_lang = (recorder.live if recorder else Live(root)).language()
         self.title, self.summary = "Untitled", ""
         self.bed = None
         self.gap = 5.0
@@ -170,9 +172,7 @@ class Design:
 
     @property
     def language(self):
-        """The language the design is written in, unless d.lang says otherwise."""
-        if self.lang:
-            return self.lang
+        """Reconsider the text as parts and assembly steps are added."""
         texts = [
             self.title,
             self.summary,
@@ -180,10 +180,15 @@ class Design:
             *(p.get("label", "") for p in self.params.values()),
             *(s.get("text", "") if isinstance(s, dict) else str(s) for s in self.steps),
         ]
-        return guess_language(*texts)
+        return resolve_language(self.lang, self._session_lang, texts)
 
-    def t(self, zh, en):
-        return zh if self.language == "zh" else en
+    def t(self, zh, en, ja=None):
+        lang = self.language
+        if lang == "zh":
+            return zh
+        if lang == "ja" and ja is not None:
+            return ja
+        return en
 
     def param(self, key, default, low, high, *, label=None, unit="mm", step=0.1, integer=False):
         uid(key)

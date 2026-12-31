@@ -13,6 +13,7 @@ import json
 import math
 import os
 import queue
+import runpy
 import shutil
 import subprocess
 import sys
@@ -361,7 +362,7 @@ class StatusTest(StudioCase):
     IDLE = {"active": False, "kind": None, "label": None, "since": None}
 
     def test_run_start_and_end(self):
-        self.assertEqual(self.status(), {"agent": self.IDLE, "listening": False, "version": "v001", "unreadNotes": 0, "replies": []})
+        self.assertEqual(self.status(), {"agent": self.IDLE, "listening": False, "version": "v001", "revision": "v001", "unreadNotes": 0, "replies": []})
         self.live.emit("say", text="Adding the lid")
         self.live.emit("run.start", run="a1", kind="step", by="agent", pid=os.getpid())
         agent = self.status()["agent"]
@@ -477,6 +478,187 @@ class PhysicsTest(StudioCase):
             self.assertEqual(self.ask("POST", "/physics/cmd", '{"cmd":"flick"}')[0], 503)
             self.assertEqual(self.ask("GET", "/")[0], 200)
         self.assertTrue(self.json("GET", "/physics/info")[1]["available"])
+
+
+LAMP = """
+import cadquery as cq
+ANGLE = 28
+def build(d):
+    def block(x, y, z, at):
+        return cq.Workplane("XY", origin=at).box(x, y, z)
+    d.title = "Lamp"
+    d.part("base", block(40, 40, 10, (0, 0, 5)))
+    d.part("arm", block(8, 8, 120, (0, 30, 72)))
+    d.drive("Tilt", ANGLE, unit="°")
+    d.move("arm", axis=(0, 1, 0), pivot=(0, 30, 12), degrees=ANGLE)
+    d.step("Attach the arm", "base", "arm")
+"""
+
+
+class LampEngine(FakeEngine):
+    """Reads the angle like the real engine: by running design.py, which fails while the file is broken."""
+
+    def __init__(self, project):
+        angle = runpy.run_path(str(project / "design.py"))["ANGLE"]
+        (project / "versions").mkdir(exist_ok=True)
+        (project / "versions" / "none").mkdir(exist_ok=True)
+        super().__init__(project)
+        self.angle = angle
+
+
+def make_lamp(project):
+    engine = LampEngine(project)
+    engine.start()
+    return engine
+
+
+class RevisionTest(unittest.TestCase):
+    def test_sources_name_the_revision_until_there_is_a_version(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder)
+            self.assertEqual(pipeline.revision(project), "live")
+            (project / "design.py").write_text("ANGLE = 28")
+            first = pipeline.revision(project)
+            self.assertEqual(first, "live-" + pipeline.fingerprint(project)[:12])
+            with mock.patch.object(pipeline, "fingerprint", side_effect=AssertionError("read again")):
+                self.assertEqual(pipeline.revision(project), first)
+            (project / "design.py").write_text("ANGLE = 52")
+            second = pipeline.revision(project)
+            (project / "inputs").mkdir()
+            (project / "inputs" / "size.txt").write_text("4")
+            self.assertEqual(len({first, second, pipeline.revision(project)}), 3)
+            (project / "inputs" / "size.txt").unlink()
+            (project / "design.py").write_text("ANGLE = 28")
+            self.assertEqual(pipeline.revision(project), first)
+            for name in ("v002", "v010", "v001"):
+                publish(project, name)
+            self.assertEqual(pipeline.revision(project), "v010")
+
+
+class LampCase(StudioCase):
+    """A project without a version, whose design.py somebody is editing."""
+
+    engine = staticmethod(make_lamp)
+
+    def prepare(self):
+        self.edit()
+
+    def edit(self, angle=28, end=""):
+        fresh = self.project / "design.tmp"
+        fresh.write_text(LAMP.replace("ANGLE = 28", f"ANGLE = {angle}") + end, "utf-8")
+        fresh.replace(self.project / "design.py")
+        return pipeline.revision(self.project)
+
+    def info(self):
+        code, info = self.json("GET", "/physics/info")
+        self.assertEqual((code, info["available"]), (200, True), info)
+        return info
+
+
+class LivePhysicsRevisionTest(LampCase):
+    def stream(self, query=""):
+        link = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(link.close)
+        link.request("GET", "/physics/stream" + query)
+        return link.getresponse()
+
+    def event(self, stream):
+        """The next `info` event, or None at the end of the stream."""
+        while line := stream.readline():
+            if line == b"event: info\n":
+                return json.loads(stream.readline()[6:])
+        return None
+
+    def page_revision(self):
+        html = self.ask("GET", "/")[1].decode()
+        return json.loads(html.split('<script id="scene-data" type="application/json">')[1].split("</script>")[0])["revision"]
+
+    def test_everybody_names_the_same_revision(self):
+        seen = lambda: [self.page_revision(), self.status()["revision"], self.info()["revision"],
+                        studio_server.Pages(self.project)._key()[0], studio_server.Physics(self.project)._version_key()]  # fmt: skip
+        first = pipeline.revision(self.project)
+        self.assertEqual(seen(), [first] * 5)
+        self.assertEqual(self.status()["version"], "live")
+        second = self.edit(52)
+        self.assertNotEqual(first, second)
+        self.assertEqual(seen(), [second] * 5)
+        publish(self.project, "v001")
+        self.assertEqual(seen(), ["v001"] * 5)
+        self.assertEqual(self.status()["version"], "v001")
+
+    def test_broken_edit_keeps_the_engine(self):
+        first = self.info()
+        self.assertEqual((first["stale"], first["staleReason"]), (False, None))
+        stream = self.stream("?revision=" + first["revision"])
+        old = FakeEngine.made[0]
+        with mock.patch.object(studio_server, "create_engine", side_effect=make_lamp) as created:
+            broken = self.edit(52, "def oops(:\n")
+            told = self.event(stream)
+            self.assertEqual((told["stale"], told["revision"]), (True, first["revision"]))
+            self.assertIn("SyntaxError", told["staleReason"])
+            for _ in range(5):
+                info = self.info()
+                self.assertEqual((info["stale"], info["revision"]), (True, first["revision"]))
+                self.assertIn("SyntaxError", info["staleReason"])
+                self.assertEqual(self.ask("POST", "/physics/cmd", '{"cmd":"flick","dir":1}')[0], 200)
+                time.sleep(0.1)
+            again = self.stream()
+            self.assertEqual((again.status, self.event(again)["stale"]), (200, True))
+            self.assertEqual(self.status()["revision"], broken)
+            self.assertEqual(self.ask("GET", "/")[0], 200)
+            self.assertEqual(created.call_count, 1, "a broken revision is tried once")
+            self.assertFalse(old.closed)
+
+            self.edit(52, "raise SystemExit(3)\n")
+            self.assertIn("SystemExit", self.event(stream)["staleReason"])
+            self.assertEqual(created.call_count, 2)
+
+            fixed = self.edit(52)
+            info = self.info()
+            self.assertEqual((info["stale"], info["staleReason"], info["revision"]), (False, None, fixed))
+        self.assertEqual([e.angle for e in FakeEngine.made], [28, 52])
+        wait_for(lambda: old.closed, what="old engine closed")
+        while stream.readline():
+            pass
+        self.assertEqual(self.stream("?revision=" + first["revision"]).status, 409)
+        self.assertEqual(self.stream("?revision=" + fixed).status, 200)
+
+    def test_edit_that_is_taken_back_needs_no_new_engine(self):
+        first = self.info()
+        stream = self.stream()
+        self.edit(28, "def oops(:\n")
+        self.assertTrue(self.event(stream)["stale"])
+        self.edit(28)
+        self.assertEqual(self.event(stream), {"revision": first["revision"], "stale": False, "staleReason": None})
+        self.assertEqual(len(FakeEngine.made), 1)
+
+    def test_engine_of_a_design_that_changed_meanwhile_is_not_used(self):
+        def slow(project):
+            engine = make_lamp(project)
+            if len(FakeEngine.made) == 1:
+                self.edit(52)
+            return engine
+
+        with mock.patch.object(studio_server, "create_engine", slow):
+            info = self.info()
+        self.assertEqual(info["revision"], pipeline.revision(self.project))
+        self.assertEqual([(e.angle, e.closed) for e in FakeEngine.made], [(28, True), (52, False)])
+
+    def test_running_engine_answers_while_the_next_one_is_built(self):
+        self.info()
+        watching = self.stream()
+        go = threading.Event()
+        self.addCleanup(go.set)
+        with mock.patch.object(studio_server, "create_engine", side_effect=lambda project: go.wait(20) and make_lamp(project)) as created:
+            self.edit(52)
+            wait_for(lambda: created.called, what="new engine")
+            began = time.monotonic()
+            self.assertEqual(self.ask("POST", "/physics/cmd", '{"cmd":"flick","dir":1}')[0], 200)
+            self.assertLess(time.monotonic() - began, 1)
+            self.assertFalse(FakeEngine.made[0].closed)
+            go.set()
+            wait_for(lambda: FakeEngine.made[0].closed, what="swap")
+        watching.close()
 
 
 class MissingModuleTest(StudioCase):
@@ -2380,6 +2562,162 @@ class RealEngineTest(BrowserCase):
         page.wait("mj.state.grabN > 0 && Math.abs(mj.state.phase) > 0.01")
         page("mouse", do="up", args=[])
         page.wait("mj.state.grabN === 0 && !mj.state.tether")
+
+
+class LampPageTest(LampCase, BrowserCase):
+    """The page while design.py goes from 28° over a broken state to 52°, with the real engine."""
+
+    engine = None
+    RELOAD = "document.getElementById('btn-reload').checkVisibility()"
+    TOAST = "document.getElementById('toast').textContent"
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import mujoco  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"No live physics: {exc}") from None
+        super().setUpClass()
+
+    def test_repaired_design_never_moves_the_old_parts(self):
+        page = self.page
+        self.open("try")
+        page.wait("mj.on", 60000)
+        old = page.js("DATA.revision")
+        # Every state that reaches the page, with the revision its stream belongs to.
+        page.js("""(() => { window.live = []; let state = mj.state;
+          Object.defineProperty(mj, 'state', { get: () => state, set: s => { state = s; if (s) live.push(mj.info.revision); } }); })()""")
+        page.js("(() => { document.getElementById('np-input').value = 'thicker arm'; setPins([{ n: 1, id: null, part: 'arm', label: 'Arm', point: [0, 30, 60], text: 'a' }]); })()")
+        self.assertFalse(page.js(self.RELOAD))
+
+        self.edit(52, "def oops(:\n")
+        page.wait("mj.info.stale", 15000)
+        self.assertIn("SyntaxError", page.js(self.TOAST))
+        self.assertIn("SyntaxError", page.js("document.getElementById('try-engine').title"))
+        page.wait(self.RELOAD, 4000)
+        time.sleep(3.5)  # longer than the page waits for a silent engine
+        self.assertTrue(page.js("mj.on && mj.info.stale"))
+
+        fixed = self.edit(52)
+        page.wait("!mj.on && !mj.connecting && mj.info.revision !== PAGE_REVISION", 30000)
+        self.assertTrue(page.js(self.RELOAD))
+        self.assertIn("Reload", page.js(self.TOAST))
+        page("click", sel="#try-engine")
+        page.wait("mj.want && !mj.connecting")
+        page("click", sel="#try-engine")
+        time.sleep(1)
+        self.assertFalse(page.js("mj.on"))
+        self.assertTrue(page.js(self.RELOAD))
+        self.assertEqual(page.js("[...new Set(live)]"), [old])
+        self.assertEqual(page.js("DATA.parts.find(p => p.id === 'arm').motion.degrees"), 28)
+
+        page("click", sel="#btn-reload")
+        page.wait(f"DATA.revision === {json.dumps(fixed)} && mj.on", 30000)
+        self.assertEqual(page.js("[DATA.parts.find(p => p.id === 'arm').motion.degrees, mj.info.stale, mj.info.revision]"), [52, False, fixed])
+        self.assertEqual(page.js("[document.getElementById('np-input').value, pins.list.length]"), ["thicker arm", 1])
+        self.assertFalse(page.js(self.RELOAD))
+
+    def test_manual_switch_after_an_edit(self):
+        page = self.page
+        self.open("editor")
+        page.js("mj.want = false")
+        page("click", sel="[data-tab=try]")
+        self.edit(52)
+        page("click", sel="#try-engine")
+        page.wait("mj.info && !mj.connecting", 60000)
+        self.assertEqual(page.js("[mj.on, mj.es, mj.state]"), [False, None, None])
+        self.assertTrue(page.js(self.RELOAD))
+        self.assertIn("Design changed", page.js("document.getElementById('btn-reload').textContent"))
+        self.assertFalse([r for r in self.page("requests") if "/physics/stream" in r])
+
+
+class LampFrameTest(LampCase, BrowserCase):
+    """An arm that leans far over to the side, on a narrow screen."""
+
+    def prepare(self):
+        self.edit(80)
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.page, "size", width=1100, height=720)
+        self.file = Path(export_preview(self.project)["html"]).as_uri() + "?tab=try"
+
+    def outside(self):
+        """How far the arm leaves the free part of the stage on its way, in px."""
+        return self.page.js("""(() => { const { left, top, right, bottom } = freeArea(), w = canvas.clientWidth, h = canvas.clientHeight;
+          const vp = M4.mul(M4.persp(FOV, w / h, 0.5, 9999), M4.lookAt(getEye(), cam.target, [0,0,1])), p = DATA.parts.find(p => p.id === 'arm');
+          let out = 0;
+          for (const t of [0, 0.25, 0.5, 0.75, 1]) { mech.t = t; const m = partMatrix(p);
+            for (let i = 0; i < p.v.length; i += 3) { const [x, y] = project2D(vp, matPt(m, [p.v[i], p.v[i+1], p.v[i+2]]), w, h);
+              out = Math.max(out, left - x, x - right, top - y, y - bottom); } }
+          mech.t = 0; return out; })()""")
+
+    def test_whole_turn_is_in_view(self):
+        page = self.page
+        for width, height in ((390, 844), (360, 640), (720, 540)):
+            with self.subTest(width):
+                page("size", width=width, height=height)
+                page("goto", url=self.file)
+                self.assertLess(self.outside(), 1.5)
+                page.js("(() => { mech.t = 0.5; cam.dist *= 0.4; })()")
+                page("click", sel="#btn-try-resetview")
+                self.assertLess(self.outside(), 1.5)
+
+    def test_own_view_is_kept(self):
+        page = self.page
+        page("size", width=390, height=844)
+        page("goto", url=self.file)
+        view = "[cam.yaw, cam.pitch, cam.dist, ...cam.target]"
+        page.js("(() => { cam.yaw = 1; cam.pitch = 0.3; cam.dist *= 0.7; })()")
+        before = page.js(view)
+        page.js("(() => { mech.t = 1; })()")
+        page("size", width=370, height=844)
+        time.sleep(0.3)
+        self.assertEqual(page.js(view), before)
+
+    def test_offline_physics_is_named(self):
+        page = self.page
+        page("size", width=390, height=844)
+        page("goto", url=self.file)
+        seen = "(() => { const e = document.getElementById('try-offline'), r = document.getElementById('stage-tr').getBoundingClientRect(); return [e.tagName, e.textContent, e.checkVisibility(), r.left >= 0 && r.right <= innerWidth]; })()"
+        self.assertEqual(page.js(seen), ["SPAN", "Offline JS · approx", True, True])
+        self.live.emit("session.start", lang="ja")
+        design = self.project / "design.py"
+        design.write_text(design.read_text("utf-8").replace('"Lamp"', '"ランプ"'), "utf-8")
+        page("goto", url=Path(export_preview(self.project)["html"]).as_uri() + "?tab=try")
+        self.assertEqual(page.js(seen), ["SPAN", "オフライン物理（近似）", True, True])
+        with mock.patch.object(studio_server, "create_engine", side_effect=ImportError("no mujoco")):
+            self.open("try")
+            self.assertTrue(page.js("Boolean(document.getElementById('try-engine')) && !document.getElementById('try-offline')"))
+
+
+class DownloadMenuTest(BrowserCase):
+    def test_list_ends_above_the_bar(self):
+        page = self.page
+        self.addCleanup(page, "size", width=1100, height=720)
+        for name in ("plate-01.3mf", "plate-02.3mf", "assembly.step", "model.stl", "bom.csv"):
+            (self.project / "versions/v001/files" / name).write_bytes(b"x")
+        offline = Path(export_preview(self.project)["html"]).as_uri() + "?tab=build"
+        for width, height in ((600, 540), (720, 540), (820, 540), (1000, 600), (1100, 720)):
+            for url in (offline, f"{self.url}?tab=build"):
+                with self.subTest((width, url[:4])):
+                    page("size", width=width, height=height)
+                    page("goto", url=url)
+                    if not page.js("drawerOpen"):
+                        page("click", sel="#btn-drawer")
+                    page("click", sel="#btn-dl-menu")
+                    time.sleep(0.25)  # the panel moves for 0.18 s
+                    menu, dock, panel = page.js("['dl-menu', 'dock-wrap', 'drawer'].map(id => { const r = document.getElementById(id).getBoundingClientRect(); return [r.top, r.bottom]; })")
+                    self.assertGreaterEqual(menu[0], panel[0])
+                    self.assertLessEqual(menu[1], dock[0] - 6)
+                    self.assertLessEqual(panel[1], dock[0] - 4)
+                    on_top = "(q => { const r = q.getBoundingClientRect(); return q.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); })"
+                    self.assertTrue(page.js(f"{on_top}(document.getElementById('btn-dl-menu'))"))
+                    if url == offline:
+                        self.assertTrue(page.js(f"{on_top}(document.querySelector('.dl-hint'))"))
+                    page.js("document.getElementById('dl-menu').scrollTop = 9999")
+                    last = "[...document.querySelectorAll('#dl-menu .dl-item')].at(-1)"
+                    self.assertTrue(page.js(f"{on_top}({last})"))
 
 
 if __name__ == "__main__":

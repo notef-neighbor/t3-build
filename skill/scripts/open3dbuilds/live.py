@@ -15,7 +15,7 @@ from pathlib import Path
 
 FORMAT = 1
 MESH_NAME = re.compile(r"[0-9a-f]{20}")
-CJK = re.compile(r"[\u3400-\u9fff]")
+CJK = re.compile(r"[\u4e00-\u9fff]")
 KANA = re.compile(r"[\u3040-\u30ff]")
 
 
@@ -299,12 +299,22 @@ def present(note):
     return {k: note[k] for k in keep if note.get(k) not in (None, "")}
 
 
-def guess_language(*texts):
-    """The interface follows the language the design is written in (avoid mis-detecting Japanese as zh)."""
-    joined = " ".join(t or "" for t in texts)
+def resolve_language(explicit=None, session=None, texts=()) -> str:
+    """Prefer a design override, then an explicit open --lang, then all available labels."""
+    for value in (explicit, session):
+        if isinstance(value, str):
+            lang = value.strip().lower()
+            if lang in ("ja", "zh", "en"):
+                return lang
+    joined = " ".join(str(t) for t in texts if t)
     if KANA.search(joined):
-        return "en"
+        return "ja"
     return "zh" if CJK.search(joined) else "en"
+
+
+def guess_language(*texts):
+    """Compatibility entry point for callers with only text to go on."""
+    return resolve_language(texts=texts)
 
 
 def releases(project):

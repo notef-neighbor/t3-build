@@ -31,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from open3dbuilds import environment  # noqa: E402
-from open3dbuilds.live import Live, guess_language, read_json, running  # noqa: E402
+from open3dbuilds.live import Live, read_json, running  # noqa: E402
 
 ENGINE = HERE / "engine.py"
 EXAMPLES = HERE.parent / "assets" / "examples"
@@ -151,7 +151,7 @@ def open_canvas(args, live):
     created = live.create(
         fresh=args.fresh,
         title=args.title,
-        lang=args.lang or (guess_language(args.title) if args.title else None),
+        lang=args.lang,
     )
     if args.foreground:
         from open3dbuilds.server import serve
@@ -482,7 +482,7 @@ def parse(argv):
 
     c = command("open", "Open the canvas in the browser. Creates the project folder if needed")
     c.add_argument("--title")
-    c.add_argument("--lang", choices=("ja", "zh", "en"), help="Interface language, guessed from the title")
+    c.add_argument("--lang", type=str.lower, choices=("ja", "zh", "en"), help="Override automatic language detection")
     c.add_argument("--fresh", action="store_true", help="Clear the canvas. Keeps design.py and versions")
     c.add_argument("--no-browser", action="store_true")
     c.add_argument("--port", type=int, default=0)
@@ -778,9 +778,6 @@ def main(argv):
             if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,60}", key):
                 raise ValueError(f"Use --part id=Label with a short ASCII id, not {item!r}")
             parts.append({"id": key, "label": label or key})
-        lang = live.language() or guess_language(args.title, args.summary, *(p["label"] for p in parts))
-        if not live.language():
-            live.emit("session", id=live.session()["id"], lang=lang)
         data = {"title": args.title, "summary": args.summary, "size": args.size, "parts": parts or None}
         live.emit("plan", **{k: v for k, v in data.items() if v is not None})
         respond(live, {"planned": len(parts)})

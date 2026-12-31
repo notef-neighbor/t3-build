@@ -120,8 +120,33 @@ const SILENCE_MS = 3000;     // without a state message for this long the page g
 const GRAB_REPEAT_MS = 250;  // the engine lets go after 2 s without grab_move; at most 500
 const mj = {
   on: false, connecting: false, want: true, gen: 0, info: null, es: null, state: null, lastMsg: 0,
-  queue: [], sending: false, grab: null, grabTimer: 0,
+  queue: [], sending: false, grab: null, grabTimer: 0, saidStale: '',
 };
+const PAGE_REVISION = DATA.revision || DATA.version;
+const isOtherRevision = revision => Boolean(revision) && revision !== PAGE_REVISION;
+const NOTICE_MS = 6000; // an error of the design takes longer to read than other messages
+async function askPhysics() {
+  try { return await (await fetch('/physics/info', { cache: 'no-store' })).json(); }
+  catch { return { available: false, reason: 'Cannot connect to Studio server' }; }
+}
+// The engine runs another design than the one on this page, so its poses do not fit these parts.
+function leaveOtherRevision(info) {
+  stopPhysics();
+  mj.info = info;
+  renderEngineToggle();
+  offerReload(info.revision);
+  showToast(info.stale
+    ? T(`デザインにエラーがあります。直すとライブ物理に戻れます: ${info.staleReason}`, `The design has an error. Live physics returns once it is fixed: ${info.staleReason}`)
+    : T('デザインが変わりました。ライブ物理を使うには再読み込みしてください（メモとピンは残ります）', 'The design changed. Reload to use live physics (notes and pins are kept)'), NOTICE_MS);
+}
+// A broken edit leaves the engine on the last design that worked, which is the one on this page. Said once per error.
+function sayStale(info) {
+  Object.assign(mj.info, { stale: info.stale, staleReason: info.staleReason });
+  const reason = info.stale ? info.staleReason : '';
+  if (reason && reason !== mj.saidStale) showToast(T(`変更にエラーがあるため、前のデザインで動かしています: ${reason}`, `Your edit has an error and is not applied yet. Physics runs the previous design: ${reason}`), NOTICE_MS);
+  mj.saidStale = reason;
+  renderEngineToggle();
+}
 function sendCmd(payload) {
   if (!mj.on) return;
   const last = mj.queue[mj.queue.length - 1];
@@ -161,9 +186,7 @@ async function startPhysics(asked = false) {
   const gen = ++mj.gen;
   mj.connecting = true; mj.queue = []; mj.sending = false;
   renderEngineToggle();
-  let info;
-  try { info = await (await fetch('/physics/info', { cache: 'no-store' })).json(); }
-  catch { info = { available: false, reason: 'Cannot connect to Studio server' }; }
+  const info = await askPhysics();
   if (gen !== mj.gen) return;
   mj.info = info;
   if (!info.available) {
@@ -172,8 +195,16 @@ async function startPhysics(asked = false) {
     if (asked) showToast(`MuJoCo unavailable: ${info.reason || 'unknown error'}`);
     return;
   }
+  if (isOtherRevision(info.revision)) return leaveOtherRevision(info);
+  sayStale(info);
   mj.lastMsg = performance.now();
-  const es = mj.es = new EventSource('/physics/stream');
+  // The server refuses the stream when its engine changed since the answer above.
+  const es = mj.es = new EventSource('/physics/stream' + (info.revision ? `?revision=${encodeURIComponent(info.revision)}` : ''));
+  es.addEventListener('info', e => {
+    if (gen !== mj.gen) return;
+    const now = JSON.parse(e.data);
+    if (isOtherRevision(now.revision)) leaveOtherRevision({ ...mj.info, ...now }); else sayStale(now);
+  });
   es.onmessage = e => {
     if (gen !== mj.gen) return;
     let state;
@@ -187,7 +218,13 @@ async function startPhysics(asked = false) {
     }
   };
   // The browser reconnects by itself unless the server refused the stream.
-  es.onerror = () => { if (gen === mj.gen && es.readyState === EventSource.CLOSED) stopPhysics('MuJoCo stopped — switched to Offline JS'); };
+  es.onerror = async () => {
+    if (gen !== mj.gen) return;
+    const refused = es.readyState === EventSource.CLOSED, now = await askPhysics();
+    if (gen !== mj.gen) return;
+    if (isOtherRevision(now.revision)) leaveOtherRevision(now);
+    else if (refused) stopPhysics('MuJoCo stopped — switched to Offline JS');
+  };
 }
 function stopPhysics(message = '') {
   if (mj.grab) postCmd({ cmd: 'grab_end' }).catch(() => {});
@@ -223,9 +260,11 @@ function renderEngineToggle() {
   b.textContent = mj.on ? engineName() : 'Offline JS';
   b.classList.toggle('active', mj.on);
   b.classList.toggle('connecting', mj.connecting);
+  b.classList.toggle('stale', mj.on && Boolean(mj.info.stale));
   b.setAttribute('aria-pressed', String(mj.on));
-  b.title = mj.on ? 'Click to switch to Offline JS'
+  b.title = mj.on ? (mj.info.stale ? T(`前のデザインで動作中: ${mj.info.staleReason}`, `Runs the previous design: ${mj.info.staleReason}`) : 'Click to switch to Offline JS')
     : mj.connecting ? 'Starting MuJoCo…'
+    : isOtherRevision(mj.info?.revision) ? T('デザインが変わりました。再読み込みしてください', 'The design changed. Reload the page')
     : mj.info && !mj.info.available ? `MuJoCo unavailable: ${mj.info.reason || ''}` : 'Click to switch to MuJoCo';
 }
 const tryIsMech = () => mj.on ? mj.state.mode === 'mechanism' : hasMech;

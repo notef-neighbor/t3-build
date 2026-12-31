@@ -105,16 +105,30 @@ function shownBodies() {
   if (st) return [[st.v, rest]];
   if (activeTab === 'build') return buildMode === 'bed' ? printParts.map(p => [p.v, bedMatrix(p)]) : assembledBodies();
   const bodies = DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).map(p => [p.v, partMatrix(p)]);
-  if (activeTab === 'try') for (const p of DATA.parts) if (slideLen(p.motion) > 0)
-    bodies.push([p.v, M4.mul(M4.translate(0, 0, deskShift), motionTransform(p.motion, 1))]);
-  return bodies;
+  return activeTab === 'try' ? [...bodies, ...sweptBodies()] : bodies;
+}
+const SWEEP_STEP = 30; // degrees between two poses of a turning part. Up to 45 is fine, less only costs time
+// Where the drive takes the parts: both ends of a slide, and a turning part also on the way between them.
+function sweptBodies() {
+  const rest = M4.translate(0, 0, deskShift), at = (v, p, t) => [v, M4.mul(rest, motionTransform(p.motion, t))];
+  return DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).flatMap(p => {
+    const m = p.motion, turn = Math.abs(m?.degrees || 0);
+    const ends = slideLen(m) > 0 ? [at(p.v, p, 0), at(p.v, p, 1)] : [];
+    if (!turn && !m?.frames) return ends;
+    // After one full turn the poses repeat. A path has its own poses, a turn gets enough of them for its middle and its end.
+    const span = Math.min(1, 360 / turn), n = Math.max(2, 2 * Math.ceil(Math.min(turn, 360) / SWEEP_STEP / 2));
+    const times = m.frames ? m.frames.map(f => f[0]) : Array.from({ length: n + 1 }, (_, i) => span * i / n);
+    // The hull has at most 48 points, so that many poses stay cheap.
+    const hull = p.hull.map((x, i) => x + p.com[i % 3]);
+    return [...ends, ...times.map(t => at(hull, p, t))];
+  });
 }
 // Moves the model out from under the side panel, the bottom sheet and the bars. Zooms out only, never in.
 function frameAroundPanel(only = null) {
   const area = freeArea(), { left, top, right, bottom } = area, cssW = canvas.clientWidth, cssH = canvas.clientHeight;
   framed = { cam: camKey(), area: JSON.stringify(area), width: cssW };
-  const slides = activeTab === 'try' && DATA.parts.some(p => slideLen(p.motion) > 0);
-  if ((activeTab === 'try' && !slides && !only) || right - left < 120 || bottom - top < 60) return;
+  const slides = DATA.parts.some(p => slideLen(p.motion) > 0), still = activeTab === 'try' && !slides && !only;
+  if ((still && !hasMech) || right - left < 120 || bottom - top < 60) return;
   // On a wide stage setView() composes the printer and the workbench beside the panel.
   if (activeTab === 'build' && cssW >= WIDE_STAGE) return;
   const bodies = only || shownBodies();
@@ -130,6 +144,11 @@ function frameAroundPanel(only = null) {
     }
     return x1 < x0 ? null : { x0, y0, x1, y1 };
   };
+  // Try it has its own view of a model that only turns. It changes when a part would leave the stage.
+  if (still) {
+    const b = box();
+    if (!b || (b.x0 >= left && b.x1 <= right && b.y0 >= top && b.y1 <= bottom)) return;
+  }
   for (let k = 0; k < 4; k++) {
     let b = box();
     if (!b) break; // Nothing to look at. The camera stays where setView() put it.
@@ -159,7 +178,7 @@ function resetTryView() {
   if (![...lo, ...hi].every(Number.isFinite) || [0,1,2].every(k => Math.abs(lo[k] - lo0[k]) < STAYED_MM && Math.abs(hi[k] - hi0[k]) < STAYED_MM)) return setView('iso');
   const size = Math.max(radius, V3.len(V3.sub(hi, lo)) * 0.62); // as `radius` is made from the model
   setView('iso', V3.scale(V3.add(lo, hi), 0.5), size * 2.55);
-  frameAroundPanel(bodies);
+  frameAroundPanel(tryIsMech() ? [...bodies, ...sweptBodies()] : bodies);
 }
 // Runs in every frame: after setView(), and when the panel or the stage changed its size.
 // A camera that somebody moved only follows when `asked`.
@@ -274,11 +293,11 @@ function angleInPlane(pt, pv, ax) {
   return Math.atan2(V3.dot(d,v), V3.dot(d,u));
 }
 
-function showToast(msg) {
+function showToast(msg, ms = 2600) {
   const el = document.getElementById('toast');
   el.textContent = msg; el.style.display = 'block';
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => { el.style.display = 'none'; }, 2600);
+  showToast._t = setTimeout(() => { el.style.display = 'none'; }, ms);
 }
 
 // Pin-to-Edit popover & Freehand Sketch Stroke (P1.10)

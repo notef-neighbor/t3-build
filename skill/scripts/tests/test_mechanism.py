@@ -18,7 +18,9 @@ import trimesh
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-from open3dbuilds import geometry, live_physics, physics
+from open3dbuilds import geometry, live, live_physics, physics, pipeline, scene as scene_loader
+from open3dbuilds.design import Design
+from open3dbuilds.recorder import Recorder
 
 EXAMPLES = SCRIPTS.parent / "assets/examples"
 STATE_KEYS = set("v seq t mode paused driving poses joints phase rpm torqueNm grabN contactN "
@@ -67,6 +69,125 @@ class TemporaryProject(unittest.TestCase):
         self.assertEqual(result["frames_count"], len(payload["frames"]))
         self.assertNotIn("frames", result)
         return payload
+
+    def assert_physics_parity(self, loaded):
+        result = physics.load_scene(self.project)
+        self.assertEqual(set(result), {"title", "parts", "driver", "steps", "version"})
+        for key in ("title", "driver", "steps", "version"):
+            self.assertEqual(result[key], loaded[key])
+        self.assertEqual(len(result["parts"]), len(loaded["parts"]))
+        for part, expected in zip(result["parts"], loaded["parts"]):
+            self.assertEqual(set(part), {"id", "label", "color", "process", "density", "explode", "motion", "mesh"})
+            for key in part.keys() - {"mesh"}:
+                self.assertEqual(part[key], expected[key])
+            np.testing.assert_allclose(part["mesh"].vertices, expected["mesh"].vertices)
+            np.testing.assert_array_equal(part["mesh"].faces, expected["mesh"].faces)
+
+
+
+class Scenes(TemporaryProject):
+    def test_live_settings_and_driver(self):
+        self.design(SMALL + '    d.spin(impulse=0.001, damping=0.002)\n')
+        (self.project / "settings.json").write_text('{"colors":{"wheel":"#abcdef"}}')
+        loaded = scene_loader.load(self.project)
+        self.assertIsNone(loaded["version"])
+        self.assertIsNone(loaded["version_dir"])
+        self.assertEqual(loaded["parts"][1]["color"], "#abcdef")
+        self.assertGreater(loaded["driver"]["spin"]["inertia"], 0)
+        self.assertEqual(loaded["report"]["size"], [30, 30, 10])
+        self.assert_physics_parity(loaded)
+        preview = scene_loader.load(self.project, include_reference_from_source=False)
+        self.assertNotIn("spin", preview["driver"])
+        self.assertEqual(preview["parts"][1]["motion"], loaded["parts"][1]["motion"])
+
+    def test_built_reference_snapshot_and_preview(self):
+        self.design("""
+import cadquery as cq
+def build(d):
+    d.title = "Case"
+    width = d.param("width", 8, 5, 16)
+    d.part("base", cq.Workplane("XY").box(30, 20, 4))
+    d.part("pcb", cq.Workplane("XY", origin=(0, 0, 8)).box(width, 6, 1), process="reference")
+""")
+        pipeline.build(self.project, {"params": {"width": 12}})
+        ver = self.project / "versions/v001"
+        files = ver / "files"
+        self.design("raise AssertionError('working copy must not run')")
+        (files / "source/settings.json").write_text('{"params":{"width":5}}')
+        # Keep the published page at 12 mm while the snapshot is rebuilt at 14 mm.
+        report_path = files / "report.json"
+        report = json.loads(report_path.read_text())
+        report["settings"]["params"]["width"] = 14
+        report_path.write_text(json.dumps(report))
+        loaded = scene_loader.load(self.project)
+        self.assertEqual(loaded["version"], "v001")
+        self.assertEqual(loaded["report"], report)
+        self.assertEqual([p["id"] for p in loaded["parts"]], ["base", "pcb"])
+        np.testing.assert_allclose(loaded["parts"][1]["mesh"].extents, [14, 6, 1])
+        self.assert_physics_parity(loaded)
+
+        (files / "source/design.py").write_text("raise AssertionError('preview must not run source')")
+        preview = scene_loader.load(self.project, include_reference_from_source=False)
+        self.assertEqual(preview["version_dir"], ver)
+        self.assertEqual([p["id"] for p in preview["parts"]], ["base", "pcb"])
+        self.assertEqual(preview["report"]["size"], [30, 20, 4])
+        np.testing.assert_allclose(preview["parts"][0]["mesh"].bounds, loaded["parts"][0]["mesh"].bounds, atol=1e-5)
+        np.testing.assert_allclose(preview["parts"][1]["mesh"].extents, [12, 6, 1])
+
+        extra = trimesh.creation.box([2, 3, 4])
+        staged = scene_loader.load(self.project, version_dir=ver, version_name="v099",
+                            extra_meshes={"base": extra, "pcb": extra}, include_reference_from_source=False)
+        self.assertEqual(staged["version"], "v099")
+        self.assertIs(staged["parts"][1]["mesh"], extra)
+        np.testing.assert_allclose(staged["parts"][0]["mesh"].extents, [30, 20, 4], atol=1e-5)
+
+    def test_preview_stl_and_missing_parts(self):
+        ver = self.project / "staging"
+        parts = ver / "files/parts"
+        parts.mkdir(parents=True)
+        report = {"parts": [{"id": "a"}, {"id": "b", "process": "reference"}]}
+        (ver / "files/report.json").write_text(json.dumps(report))
+        trimesh.creation.box([4, 6, 8]).export(str(parts / "a.stl"))
+        loaded = scene_loader.load(self.project, version_dir=ver, include_reference_from_source=False)
+        self.assertEqual([p["id"] for p in loaded["parts"]], ["a"])
+        self.assertEqual(loaded["parts"][0]["density"], 1.24)
+        np.testing.assert_allclose(loaded["parts"][0]["mesh"].extents, [4, 6, 8])
+
+    def test_board_without_design(self):
+        for folder in (self.project, self.project / "inputs"):
+            folder.mkdir(exist_ok=True)
+            spec = folder / "pcb_spec.json"
+            spec.write_text("{}")
+            with self.subTest(folder=folder), self.assertRaisesRegex(ValueError, "t3build easyeda enclosure"):
+                scene_loader.load(self.project)
+            spec.unlink()
+
+    def test_design_translation(self):
+        d = Design(self.project, {})
+        for lang, two, three in (("ja", "gear", "ギア"), ("zh", "齿轮", "齿轮"), ("en", "gear", "gear")):
+            with self.subTest(lang=lang):
+                d.lang = lang
+                self.assertEqual(d.t("齿轮", "gear"), two)
+                self.assertEqual(d.t("齿轮", "gear", "ギア"), three)
+        d.lang = " JA "
+        self.assertEqual(d.t("齿轮", "gear", ja=""), "")
+
+    def test_design_language_as_parts_arrive(self):
+        d = Design(self.project, {})
+        d.title = "歯車箱"
+        self.assertEqual(d.language, "zh")
+        d.part("gear", trimesh.creation.box(), label="ギア")
+        self.assertEqual(d.language, "ja")
+        session = live.Live(self.project)
+        session.create(lang="en")
+        d = Design(self.project, {})
+        d.title = "ギア"
+        self.assertEqual(d.language, "en")
+        d.lang = "zh"
+        self.assertEqual(d.language, "zh")
+        snapshot = Design(self.project / "versions/staging/files/source", {}, Recorder(session))
+        snapshot.title = "ギア"
+        self.assertEqual(snapshot.language, "en")
 
 
 class Mechanisms(TemporaryProject):
@@ -221,6 +342,7 @@ class Mechanisms(TemporaryProject):
         glb.export(str(files / "model.glb"))
         (files / "report.json").write_text(json.dumps(report))
         self.design("raise AssertionError('must use built version')")
+        self.assert_physics_parity(scene_loader.load(self.project))
         built = physics.load_scene(self.project)
         self.assertEqual(built["version"], "v010")
         self.assertEqual(built["driver"], scene["driver"])

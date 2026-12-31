@@ -63,74 +63,18 @@ def _write_replay(path, payload):
         raise
 
 
-def _latest_version(project: Path):
-    from .pipeline import versions
-
-    found = versions(project)
-    return found[-1] if found else None
-
-
-def _load_assembled_meshes_from_glb(glb_path: Path):
-    """Load parts from model.glb and convert glTF (Y-up meters) back to CAD (Z-up mm)."""
-    import trimesh
-
-    from .geometry import matrix
-
-    scene = trimesh.load(str(glb_path), force="scene")
-    out = {}
-    rot_back = matrix((90, 0, 0))
-    for name, geom in scene.geometry.items():
-        m = geom.copy()
-        m.apply_scale(1000.0)
-        m.apply_transform(rot_back)
-        out[name] = m
-    return out
-
-
 PAYLOAD_REF_RE = re.compile(r"^(pcb$|comp_|port_|cut_)")
 
 
 def load_scene(project: Path) -> dict:
     """Read a single revision, including motions in assembly coordinates."""
-    project = Path(project)
-    ver = _latest_version(project)
-    if ver:
-        files = ver / "files"
-        report = json.loads((files / "report.json").read_text(encoding="utf-8"))
-        # Manufacturing GLBs omit references. Use their matching source snapshot.
-        if (files / "model.glb").is_file():
-            meshes = _load_assembled_meshes_from_glb(files / "model.glb")
-            if report["parts"] and all(p["id"] in meshes for p in report["parts"]):
-                parts = [dict(id=p["id"], label=p.get("label", p["id"]),
-                              color=p.get("color", "#247572"), process=p.get("process", "print"),
-                              density=float(p.get("density") or 1.24), explode=p.get("explode", [0]*3),
-                              motion=p.get("motion") or {}, mesh=meshes[p["id"]])
-                         for p in report["parts"]]
-                return dict(title=report.get("title", project.name), parts=parts,
-                            driver=report.get("driver") or None, steps=report.get("steps", []),
-                            version=ver.name)
-        if (files / "source/design.py").is_file():
-            project = files / "source"
+    from . import scene
 
-    import runpy
-    from .design import Design
-    from .geometry import prepare, spin_model
-    from .pipeline import saved_settings
-
-    src = project / "design.py"
-    if not src.is_file():
-        raise ValueError(f"No complete built version or design.py in {project}")
-    d = Design(project, report["settings"] if ver and "settings" in report else saved_settings(project))
-    runpy.run_path(str(src))["build"](d)
-    d.finish()
-    prepare(d)
-    if d.driver:
-        d.driver["spin"] = spin_model(d)
-    parts = [dict(id=p.id, label=p.label, color=p.color, process=p.process,
-                  density=float(p.density or 1.24), explode=list(p.explode),
-                  mesh=p.mesh, motion=p.motion) for p in d.parts.values()]
-    return dict(title=d.title, parts=parts, driver=d.driver or None, steps=d.steps,
-                version=ver.name if ver else None)
+    loaded = scene.load(project)
+    fields = ("id", "label", "color", "process", "density", "explode", "motion", "mesh")
+    parts = [{key: part[key] for key in fields} for part in loaded["parts"]]
+    return dict(title=loaded["title"], parts=parts, driver=loaded["driver"],
+                steps=loaded["steps"], version=loaded["version"])
 
 
 def _load_parts(project):

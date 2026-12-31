@@ -32,10 +32,14 @@ function showStatus(status) {
     }
   }
   // Never reload by itself: someone may be measuring or writing a note.
-  const reload = document.getElementById('btn-reload'), newer = Boolean(status.version) && status.version !== DATA.version;
+  offerReload(status.revision || status.version);
+}
+// Shows the button when the project is at another revision than this page. Before the first build a revision has no name.
+function offerReload(revision) {
+  const reload = document.getElementById('btn-reload'), newer = isOtherRevision(revision);
   reload.hidden = !newer;
-  stage.classList.toggle('has-reload', newer);
-  if (newer) reload.textContent = `${status.version} ready · Reload`;
+  document.getElementById('stage').classList.toggle('has-reload', newer);
+  if (newer) reload.textContent = /^v\d+$/.test(revision) ? `${revision} ready · Reload` : T('デザインが変わりました · 再読み込み', 'Design changed · Reload');
 }
 async function pollStatus() {
   clearTimeout(follow.timer);

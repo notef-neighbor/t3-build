@@ -140,17 +140,47 @@ def _pack_mesh_b64(vertices: np.ndarray, faces: np.ndarray, max_faces: int = 320
     v = np.asarray(vertices, dtype=np.float32)
     f = np.asarray(faces, dtype=np.uint32)
     if len(f) > max_faces:
+        simplified = False
         try:
             import trimesh
 
             m = trimesh.Trimesh(vertices=v, faces=f, process=False)
             if hasattr(m, "simplify_quadric_decimation"):
                 s = m.simplify_quadric_decimation(face_count=max_faces)
-                if len(s.faces) > 0:
+                if 0 < len(s.faces) <= max_faces:
                     v = np.asarray(s.vertices, dtype=np.float32)
                     f = np.asarray(s.faces, dtype=np.uint32)
+                    simplified = True
         except Exception:
             pass
+        if not simplified:
+            try:
+                from .geometry import as_manifold
+
+                solid = as_manifold(v, f)
+                lo, hi = 0.0, float(np.ptp(v, axis=0).max())
+                best = None
+                for _ in range(14):
+                    tol = (lo + hi) / 2
+                    candidate = solid.simplify(tol)
+                    if candidate.num_tri() > max_faces:
+                        lo = tol
+                    else:
+                        hi = tol
+                        if not candidate.is_empty():
+                            best = candidate
+                if best is not None:
+                    mesh_out = best.to_mesh()
+                    v = np.asarray(mesh_out.vert_properties[:, :3], dtype=np.float32)
+                    f = np.asarray(mesh_out.tri_verts, dtype=np.uint32)
+                    simplified = True
+            except Exception:
+                pass
+        if not simplified:
+            subset = f[np.linspace(0, len(f) - 1, max_faces, dtype=int)]
+            used, indices = np.unique(subset.ravel(), return_inverse=True)
+            v = v[used]
+            f = indices.reshape(-1, 3).astype(np.uint32)
     edges = _extract_crease_edges(v, f, angle_deg=26.0)
     use_u16 = len(v) < 65535
     return {
@@ -289,6 +319,7 @@ def _collect_scene_data(
     version_name: str | None = None,
     extra_meshes: dict | None = None,
     force_source: bool = False,
+    default_tab: str | None = None,
 ):
     from .exports import shopping_list
     from .pipeline import revision
@@ -517,6 +548,7 @@ def _collect_scene_data(
         "sculta": sculta_source(project),
         "circuit": circuit,
         "firmware": firmware_summary(project),
+        **({"defaultTab": default_tab} if default_tab else {}),
     }
 
 
@@ -640,6 +672,7 @@ def render_html(
     extra_meshes: dict | None = None,
     extra_scripts: str = "",
     force_source: bool = False,
+    default_tab: str | None = None,
 ):
     project = Path(project).resolve()
     data = _collect_scene_data(
@@ -649,6 +682,7 @@ def render_html(
         version_name=version_name,
         extra_meshes=extra_meshes,
         force_source=force_source,
+        default_tab=default_tab,
     )
     raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
     page = (

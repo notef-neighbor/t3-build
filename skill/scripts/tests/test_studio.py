@@ -1415,18 +1415,21 @@ class PageTest(BrowserCase):
 
     def test_reset_view_finds_parts_that_moved(self):
         page = self.page
+        in_view = """(() => { const { left, top, right, bottom } = freeArea(), w = canvas.clientWidth, h = canvas.clientHeight;
+          const vp = M4.mul(M4.persp(FOV, w / h, 0.5, 9999), M4.lookAt(getEye(), cam.target, [0,0,1]));
+          const at = DATA.parts.filter(p => partStyle(p)).flatMap(p => p.bounds.map(b => project2D(vp, matPt(partMatrix(p), b), w, h)));
+          return at.every(p => p && p[0] >= left && p[0] <= right && p[1] >= top && p[1] <= bottom); })()"""
         self.open("editor")
         page.js("mj.want = false")
         page("click", sel="[data-tab=try]")
+        page.js("cam.target = [999, 999, 999]; cam.goal = null;")
         page("click", sel="#btn-try-resetview")
-        self.assertEqual(page.js("cam.target.map(x => Math.round(x * 10))"), page.js("center.map(x => Math.round(x * 10))"))
+        page.wait(in_view)
+        self.assertLess(page.js("Math.hypot(cam.target[0] - center[0], cam.target[1] - center[1], cam.target[2] - center[2])"), 80)
         page.js("(() => { for (const p of DATA.parts) p.motion = { slide: [400, 250, 0] }; mech.t = 1; mech.vel = 0; mech.auto = false; })()")
         page("click", sel="#btn-try-resetview")
-        box = page.js("""(() => { const { left, top, right, bottom } = freeArea(), w = canvas.clientWidth, h = canvas.clientHeight;
-          const vp = M4.mul(M4.persp(FOV, w / h, 0.5, 9999), M4.lookAt(getEye(), cam.target, [0,0,1]));
-          const at = DATA.parts.filter(p => partStyle(p)).flatMap(p => p.bounds.map(b => project2D(vp, matPt(partMatrix(p), b), w, h)));
-          return at.every(p => p && p[0] >= left && p[0] <= right && p[1] >= top && p[1] <= bottom); })()""")
-        self.assertTrue(box)
+        page.wait(in_view)
+        self.assertTrue(page.js(in_view))
 
     def test_reference_layers(self):
         page = self.page

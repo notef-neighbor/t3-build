@@ -147,6 +147,70 @@ def answers(info):
         return False
 
 
+def _daemon_info(live, filename):
+    info = read_json(live.root / filename) or {}
+    return info if info.get("pid") and running(info["pid"]) else None
+
+
+def _start_daemon(
+    live,
+    cmd,
+    *,
+    log_name,
+    probe,
+    err_prefix,
+    err_suffix="",
+    python=None,
+    timeout=15,
+    poll=0.08,
+    match_pid=False,
+):
+    """Spawn a detached local HTTP server and wait until its info file reports a live PID."""
+    live.root.mkdir(parents=True, exist_ok=True)
+    log = live.root / log_name
+    with open(str(log), "wb") as stream:
+        if python is None:
+            child = environment.detached(cmd, stream)
+        else:
+            options = {"creationflags": 0x00000208} if os.name == "nt" else {"start_new_session": True}
+            child = subprocess.Popen(
+                [python, *cmd],
+                stdin=subprocess.DEVNULL,
+                stdout=stream,
+                stderr=stream,
+                close_fds=True,
+                **options,
+            )
+    deadline = time.time() + timeout
+    while time.time() < deadline and child.poll() is None:
+        info = probe(live)
+        if info and (not match_pid or info["pid"] == child.pid or os.name == "nt"):
+            return info
+        time.sleep(poll)
+    reason = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+    raise ValueError(err_prefix + (f": {reason[-1]}" if reason else "") + err_suffix)
+
+
+def _stop_daemon(live, probe, stop_name, key):
+    info = probe(live)
+    if not info:
+        return {key: "was not open"}
+    (live.root / stop_name).touch()
+    deadline = time.time() + 6
+    while running(info["pid"]) and time.time() < deadline:
+        time.sleep(0.1)
+    return {key: "still closing" if running(info["pid"]) else "closed"}
+
+
+def _open_browser(url, allow):
+    if not allow:
+        return False
+    try:
+        return bool(webbrowser.open(url))
+    except webbrowser.Error:
+        return False
+
+
 def open_canvas(args, live):
     created = live.create(
         fresh=args.fresh,
@@ -164,33 +228,23 @@ def open_canvas(args, live):
         close_canvas(live)
         info = None
     if not info:
-        log = live.root / "server.log"
-        command = [str(HERE / "cli.py"), "serve", str(live.project), "--port", str(args.port)]
-        with open(str(log), "wb") as stream:
-            child = environment.detached(command, stream)
-        deadline = time.time() + 12
-        while time.time() < deadline and child.poll() is None:
-            info = server(live)
-            # The Python of a virtual environment on Windows starts another one, with its own number.
-            if info and (info["pid"] == child.pid or os.name == "nt"):
-                break
-            time.sleep(0.05)
-        else:
-            reason = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
-            raise ValueError(
-                "The canvas server could not start"
-                + (f": {reason[-1]}" if reason else "")
-                + ". If this shell is sandboxed, run the open command outside the sandbox. "
+        info = _start_daemon(
+            live,
+            [str(HERE / "cli.py"), "serve", str(live.project), "--port", str(args.port)],
+            log_name="server.log",
+            probe=server,
+            err_prefix="The canvas server could not start",
+            err_suffix=(
+                ". If this shell is sandboxed, run the open command outside the sandbox. "
                 "All other commands work without a network connection"
-            )
+            ),
+            timeout=12,
+            poll=0.05,
+            match_pid=True,
+        )
     installing = environment.begin(live.project)
     watching = viewers(live)
-    opened = False
-    if not args.no_browser and not watching:
-        try:
-            opened = webbrowser.open(info["url"])
-        except webbrowser.Error:
-            opened = False
+    opened = _open_browser(info["url"], not args.no_browser and not watching)
     return {
         "canvas": info["url"],
         "port": info["port"],
@@ -207,19 +261,11 @@ def open_canvas(args, live):
 
 
 def close_canvas(live):
-    info = server(live)
-    if not info:
-        return {"canvas": "was not open"}
-    (live.root / "stop").touch()
-    deadline = time.time() + 6
-    while running(info["pid"]) and time.time() < deadline:
-        time.sleep(0.1)
-    return {"canvas": "still closing" if running(info["pid"]) else "closed"}
+    return _stop_daemon(live, server, "stop", "canvas")
 
 
 def physics_server(live):
-    info = read_json(live.root / "physics_server.json") or {}
-    return info if info.get("pid") and running(info["pid"]) else None
+    return _daemon_info(live, "physics_server.json")
 
 
 def physics_info(info):
@@ -239,45 +285,27 @@ def open_live_physics(args, live):
         close_live_physics(live)
         info = None
     if not info:
-        live.root.mkdir(parents=True, exist_ok=True)
-        python = environment.wait(live.project, False)
-        log = live.root / "physics_server.log"
-        cmd = [str(ENGINE), "serve-physics", str(live.project), "--port", str(args.port)]
-        cmd += ["--mode", args.mode]
+        cmd = [str(ENGINE), "serve-physics", str(live.project), "--port", str(args.port), "--mode", args.mode]
         if args.assembled:
             cmd.append("--assembled")
         if args.free_base:
             cmd.append("--free-base")
-        with open(str(log), "wb") as stream:
-            options = {"start_new_session": True}
-            if os.name == "nt":
-                options = {"creationflags": 0x00000208}
-            child = subprocess.Popen(
-                [python, *cmd],
-                stdin=subprocess.DEVNULL,
-                stdout=stream,
-                stderr=stream,
-                close_fds=True,
-                **options,
-            )
-        deadline = time.time() + 15
-        while time.time() < deadline and child.poll() is None:
-            info = physics_server(live)
-            if info:
-                break
-            time.sleep(0.08)
-        else:
-            reason = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
-            raise ValueError(
-                "Live MuJoCo physics server could not start" + (f": {reason[-1]}" if reason else "")
-            )
+        info = _start_daemon(
+            live,
+            cmd,
+            python=environment.wait(live.project, False),
+            log_name="physics_server.log",
+            probe=physics_server,
+            err_prefix="Live MuJoCo physics server could not start",
+        )
         state = physics_info(info)
-    opened = False
-    if not args.no_browser:
-        try:
-            opened = webbrowser.open(info["url"])
-        except webbrowser.Error:
-            opened = False
+    opened = _open_browser(info["url"], not args.no_browser)
+    inline_html = info.get("inlineHtml") or (
+        str(live.project / "t3_preview.html") if (live.project / "t3_preview.html").is_file() else None
+    )
+    show = [{"tool": "preview_open", "url": info["url"], "keepOpen": True}]
+    if inline_html:
+        show.append({"tool": "html_render", "file": inline_html})
     return {
         "ok": True,
         "engine": f"{info.get('engine', 'MuJoCo')} (live interactive)",
@@ -286,28 +314,22 @@ def open_live_physics(args, live):
         "port": info["port"],
         "pid": info["pid"],
         "project": str(live.project),
+        "inlineHtml": inline_html,
+        "show": show,
         "browser": "opened" if opened else "open in T3 Preview with preview_open(url)",
         "nextAction": (
-            "Show the 3D Studio GUI now: call T3 Code preview_open with this url (leave the tab open for the user), "
-            "and also run `t3build preview-html` + html_preview + html_render to show the interactive 3D card in chat."
+            "Execute every item in `show` now: open `url` in T3 Code sidebar via preview_open (leave tab open), "
+            "AND render `inlineHtml` inline in chat via html_preview + html_render (visible on mobile & desktop)."
         ),
     }
 
 
 def close_live_physics(live):
-    info = physics_server(live)
-    if not info:
-        return {"livePhysics": "was not open"}
-    (live.root / "physics_stop").touch()
-    deadline = time.time() + 6
-    while running(info["pid"]) and time.time() < deadline:
-        time.sleep(0.1)
-    return {"livePhysics": "still closing" if running(info["pid"]) else "closed"}
+    return _stop_daemon(live, physics_server, "physics_stop", "livePhysics")
 
 
 def studio_server(live):
-    info = read_json(live.root / "studio_server.json") or {}
-    return info if info.get("pid") and running(info["pid"]) else None
+    return _daemon_info(live, "studio_server.json")
 
 
 def open_studio(args, live):
@@ -316,37 +338,15 @@ def open_studio(args, live):
         close_studio(live)
         info = None
     if not info:
-        live.root.mkdir(parents=True, exist_ok=True)
-        python = environment.wait(live.project, False)
-        log = live.root / "studio_server.log"
-        cmd = [str(ENGINE), "serve-studio", str(live.project), "--port", str(args.port)]
-        with open(str(log), "wb") as stream:
-            options = {"start_new_session": True}
-            if os.name == "nt":
-                options = {"creationflags": 0x00000208}
-            child = subprocess.Popen(
-                [python, *cmd],
-                stdin=subprocess.DEVNULL,
-                stdout=stream,
-                stderr=stream,
-                close_fds=True,
-                **options,
-            )
-        deadline = time.time() + 15
-        while time.time() < deadline and child.poll() is None:
-            info = studio_server(live)
-            if info:
-                break
-            time.sleep(0.08)
-        else:
-            reason = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
-            raise ValueError("Studio server could not start" + (f": {reason[-1]}" if reason else ""))
-    opened = False
-    if not args.no_browser:
-        try:
-            opened = webbrowser.open(info["url"])
-        except webbrowser.Error:
-            opened = False
+        info = _start_daemon(
+            live,
+            [str(ENGINE), "serve-studio", str(live.project), "--port", str(args.port)],
+            python=environment.wait(live.project, False),
+            log_name="studio_server.log",
+            probe=studio_server,
+            err_prefix="Studio server could not start",
+        )
+    opened = _open_browser(info["url"], not args.no_browser)
     inline_html = info.get("inlineHtml")
     if not inline_html:
         candidate = live.project / "t3_preview.html"
@@ -372,14 +372,7 @@ def open_studio(args, live):
 
 
 def close_studio(live):
-    info = studio_server(live)
-    if not info:
-        return {"studio": "was not open"}
-    (live.root / "studio_stop").touch()
-    deadline = time.time() + 6
-    while running(info["pid"]) and time.time() < deadline:
-        time.sleep(0.1)
-    return {"studio": "still closing" if running(info["pid"]) else "closed"}
+    return _stop_daemon(live, studio_server, "studio_stop", "studio")
 
 
 def look(live, view, part, plates, everything=False):

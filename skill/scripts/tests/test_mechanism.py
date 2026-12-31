@@ -413,16 +413,18 @@ class Mechanisms(TemporaryProject):
 
 class Live(TemporaryProject):
     def test_mesh_budget(self):
+        import base64
+        from open3dbuilds import t3_preview
+
         mesh = trimesh.creation.icosphere(subdivisions=5)
-        v, f = live_physics._decimate_if_needed(mesh.vertices, mesh.faces)
-        packed = live_physics._pack_mesh(v, f)
-        self.assertEqual(set(packed), {"v", "f"})
-        self.assertIsInstance(packed["v"][0], float)
-        self.assertIsInstance(packed["f"][0], int)
-        self.assertGreater(len(packed["f"]), 0)
-        self.assertLessEqual(len(packed["f"]), 3500 * 3)
-        self.assertLess(max(packed["f"]), len(packed["v"]) // 3)
         self.assertGreater(len(mesh.faces), 3500)
+        packed = t3_preview._pack_mesh_b64(mesh.vertices, mesh.faces, max_faces=3500)
+        verts = np.frombuffer(base64.b64decode(packed["vb"]), dtype="<f4").reshape(-1, 3)
+        idx_dtype = "<u2" if packed["fi"] == 2 else "<u4"
+        faces = np.frombuffer(base64.b64decode(packed["fb"]), dtype=idx_dtype).reshape(-1, 3)
+        self.assertGreater(len(faces), 0)
+        self.assertLessEqual(len(faces), 3500)
+        self.assertLess(int(faces.max()), len(verts))
 
     def test_free_auto_and_payload(self):
         self.design(PAYLOAD)
@@ -594,7 +596,10 @@ class Live(TemporaryProject):
                 finally:
                     conn.close()
 
-            self.assertIn(b"b-drive", request("GET", "/"))
+            page = request("GET", "/")
+            self.assertIn(b"T3 Build", page)
+            self.assertIn(b'"defaultTab":"try"', page)
+            self.assertEqual(request("GET", "/live-status")["agent"]["active"], False)
             self.assertEqual(request("GET", "/ping")["engine"], "4.2.0")
             self.assertEqual(request("GET", "/physics/info")["mode"], "mechanism")
             for raw in (b"{", b"null", b'{"cmd":"tilt","degrees":1e309}', b" "*65537):

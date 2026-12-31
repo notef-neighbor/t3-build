@@ -1,5 +1,5 @@
-// Start on Editor (or Try it when opened directly with ?tab=try)
-const askedTab = new URLSearchParams(location.search).get('tab');
+// Start on Editor (or Try it when opened directly with ?tab=try or DATA.defaultTab)
+const askedTab = new URLSearchParams(location.search).get('tab') || DATA.defaultTab;
 switchTab(['try', 'build', 'pcb', 'circuit', 'firmware', 'sculta', ...(DATA.studies || []).map(s => s.id)].includes(askedTab) ? askedTab : 'editor');
 restorePage();
 paintPins();

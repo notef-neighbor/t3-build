@@ -121,6 +121,16 @@ class Tools(unittest.TestCase):
         for group, keys in NEW.items():
             self.assertLessEqual({f"t3build_{group}_{key}" for key in keys}, names)
 
+    def test_versions_stay_in_sync(self):
+        import re
+        from open3dbuilds import __version__
+
+        skill_md = (SCRIPTS.parent / "SKILL.md").read_text(encoding="utf-8")
+        m = re.search(r'(?m)^\s*version:\s*"([^"]+)"', skill_md)
+        self.assertIsNotNone(m)
+        self.assertEqual(mcp_server.SERVER_INFO["version"], __version__)
+        self.assertEqual(m.group(1), __version__)
+
 
 class Language(unittest.TestCase):
     def test_resolution_priority(self):

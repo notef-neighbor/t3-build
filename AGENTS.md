@@ -8,7 +8,7 @@ Run `t3build doctor` first.
 - Always refer to the tool as **T3 Build** (`t3build`).
 
 ## 2. First-60-Second Interactive 3D Rule (Always Dark T3 Build Studio — Mobile & Desktop!)
-**NEVER spend 3–5 minutes reading internal `.py` source files before showing the user a 3D model, and NEVER open the legacy white `canvas` URL from `t3build open` in `preview_open`.** On mobile / phone screens, `preview_open` is hidden behind a small tab pill — **only `html_render` shows an interactive 3D card directly in chat!**
+**NEVER spend 3–5 minutes reading internal `.py` source files before showing the user a 3D model.** On mobile / phone screens, `preview_open` is hidden behind a small tab pill — **only `html_render` shows an interactive 3D card directly in chat!**
 1. Read only the top 1-Screen Quickstart of [`skill/SKILL.md`](skill/SKILL.md).
 2. Write a clean first-draft `design.py` quickly and run:
    ```bash

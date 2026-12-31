@@ -9,10 +9,10 @@ settings.json      printer, parameters set by hand, colors
 index.html         studio page of the last version, works offline
 kit.zip            all files of the last version
 versions/v001/     every published version with index.html, kit.zip and files/
-.live/             what the canvas shows. Can be deleted, the design stays
+.live/             session, notes and pictures. Can be deleted, the design stays
 ```
 
-`files/` holds `assembly.step`, `parts/` (STEP and STL, SVG, DXF or PDF), `plate-01.3mf`, `model.glb` (meters, Y up), `bom.csv`, `make.md`, `report.json` and `source/`.
+`files/` holds `assembly.step`, `parts/` (STEP and STL, SVG, DXF or PDF), `plate-01.3mf`, `model.glb` (meters, Y up), `scene.npz` (all parts, references too, in mm. Physics and the studio read it), `bom.csv`, `make.md`, `report.json` and `source/`.
 
 ## Continue a project
 

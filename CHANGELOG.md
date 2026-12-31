@@ -5,6 +5,46 @@ Versioning follows `MAJOR.MINOR.PATCH` and stays in lockstep across `VERSION`, `
 
 ---
 
+## [0.6.0] - 2027-01-01
+
+True $E=mc^2$ subtractive architecture overhaul — **Universal Robotics & Articulated Mechanisms ("Body")**, **Direct-Manipulation 0.13 ms Interactive 3D FEA**, **Pure-Rust 3D Compute Kernel (`t3_kernel.wasm` + Native)**, **Upgraded Realistic 4-Grip 3D Hand**, **Single Command & Scene Truth**, and **Dead Legacy Canvas Removal (−8,332 LOC)**.
+
+![3D Hand Realism Upgrade — Before (top) vs v0.6.0 Procedural Skin Shader & True 17-Bone Skeleton (bottom)](docs/media/v060-hand-before-after.png)
+
+### Added
+- **Universal Articulated Robotics & Mechanism Core (`scripts/open3dbuilds/robot.py`, `design.py`, `physics.py`, `live_physics.py`)**:
+  - Added the 6-word declarative robotics API on `Design` in CAD assembly coordinates (mm, degrees, grams): `d.base(part, free=...)`, `d.joint(name, parent, child, kind="hinge"|"slide"|"ball"|"fixed", axis=..., at=..., limits=..., motor=..., damping=..., frictionloss=..., armature=...)`, `d.fix(a, b)`, `d.couple(child, parent, ratio=...)`, `d.pose(name, **joints)`, and `d.sensor(name, part, kind=..., at=...)`, plus `d.part(..., mass=..., collide="hull"|"sdf"|"box"|"capsule"|"none")` and `d.stress(..., fix_label=..., load_label=...)`.
+  - Unified legacy `d.move`/`d.drive` mechanisms, free-body tests, and multi-DOF robot graphs into ONE canonical Assembly Graph compiler emitting a single **`robot.xml` (MJCF)** source of truth (zero-rotation assembly subtraction transforms, union-find `fix` contraction, automatic `<connect>` closed-loop closure for 4-bar linkages, actionable `d.fix(...)` / `mass=` validation errors, and exact CAD `<inertial>`).
+  - Added **`t3build robot export <project> [--out DIR] [--target warp|mjx-jax]`** and 37th MCP tool **`t3build_robot_export`**, exporting `robot.xml`, `meshes/*.stl`, derived `robot.urdf`, and `contract.json` (`t3build-robot-v1`, `bodyHash`, `interfaceHash`, `losses`, `parity`) with automated MuJoCo 4.2 L1 MJCF↔URDF parity verification (21-DOF humanoid verified: `t=0` `2.27e-13 mm`, FK `3.6e-16 m`, mass matrix `2.2e-15`, 10 s standing max tilt `0.63°`, 30 N push recovery `1.47°` → upright in `2.4 s`; 4-bar linkage error `0.022 mm`).
+  - Added Studio hierarchical **Joint Tree (`assets/studio/joints.js`)** with left/right symmetric pair grouping (`*_l`/`*_r`, folding 21 joints into 12 tidy rows), descendant 3D highlighting, pose buttons, joint sliders, live `Try it` controller modes (`Hold pose` / `Limp` / `Manual`), operational-space effective mass `(J M⁻¹ Jᵀ)⁻¹` mouse grab, and a 48,000-triangle whole-scene display budget (21-DOF humanoid `t3_preview.html` is `532 KB` with `0 vh` units).
+- **Direct-Manipulation Exact Quadratic 3D FEA (`stress.py`, `studio_server.py`, `assets/studio/strength.js`)**:
+  - Solves 3 orthogonal unit-load basis vectors per load `Site` in a single matrix factorization (cutting full design-time FEA build from `8.1 s → 3.9 s`), packing 6 quadratic coefficients per element ($\sigma_{\text{vM}}^2 = \mathbf{f}^\top \mathbf{Q} \mathbf{f}$) so **both load magnitude AND 3D load direction evaluate EXACTLY (`0.0010%` error) in `0.13 ms` in Pure-Rust WASM** — working 100% offline in `t3_preview.html` with interactive cross-section cutaway and zero `"Rough estimate"` delay!
+  - Automatically discovers the **weakest load direction** (principal eigenvector of $\mathbf{Q}$ across all elements) with a 1-click jump button.
+  - Added cached pre-factorized **`POST /fea/move-site`** (`30–120 ms`) for dragging the 3D force arrow to a new surface location in live Studio, dashed white 3D fixed-face outlines, human-language callout pills, and honest yield-onset load wording (`Starts to yield ~X kg (estimate)` / `約 X kg で変形し始める（目安）`, marking unknown materials honestly as `notEvaluated` instead of assuming `42 MPa`).
+- **Pure-Rust 3D Compute Kernel (`scripts/t3_kernel/`, `assets/studio/t3_kernel.wasm`, `assets/studio/kernel.js`) & Upgraded 4-Grip 3D Hand**:
+  - Compiled one zero-dependency Pure-Rust crate to BOTH browser WASM (`105.1 KB` gzip+base64) and Python-callable native `.dylib` (`< 1e-6` delta), replacing heavy JS math for room/sight grids, hand grasp planning, BVH ray-picking (`~5 ms → 0.02 ms`, 3,200/3,200 exact match), surface snapping, free-fall stepping, vertex packing, and FEA quadratic/cutaway evaluation.
+  - Upgraded the 3D Hand (`assets/studio/hand*.js`, shrunk `752 → 398 LOC`) with a 48-line procedural realistic skin shader (knuckle creases, skin grain, joint warmth, finger shadowing), true 17-bone rigid-length skeleton (`< 0.001%` length drift vs 6.9% shrinkage), per-finger contact closure, and **4 grip archetypes** (`pinch`, `wrap`, `press`, `palm`).
+  - Added gzip compression for embedded scene/FEA/WASM/JS payloads, shrinking offline `t3_preview.html` by **11%–36%** even with `t3_kernel.wasm` and interactive FEA embedded!
+- **Unified Single-Truth Architecture & Dead Weight Removal (Phases 0 & 1)**:
+  - Deleted legacy white canvas (`scripts/open3dbuilds/server.py`, `assets/canvas/`, `assets/viewer/` — **−7,938 LOC**), upgraded `t3build look` to render 1400×1000 PNGs cleanly without a browser, moved `d.param(...)` sliders into Studio Editor, and unified `live-physics` as a thin alias to `studio --tab try`.
+  - Consolidated all CLI, MCP (37 tools), and Studio HTTP parameter schemas & defaults into ONE stdlib-only **`scripts/commands.py`** registry (`mcp_server.py` `1,014 → 114 LOC`, zero `add_argument` outside `commands.py`, Python 3.9.6 stdlib-only startup).
+  - Consolidated all built part meshes (including `reference` parts) into **`files/scene.npz`** per version (cutting PCB-bearing design physics load from `3.3 s / 1.2 s` down to **`~2 ms`** with zero `design.py` re-execution), moved bilingual (`ja`/`en`) `Answer` scope/warnings to Python, and introduced `Body` / `Site` / `Relation` in `scene.py`.
+  - Fixed **#51 P2-1**: Running `physics` on an older built version while `design.py` has unbuilt edits emits an explicit bilingual `unbuiltEdits: true` warning, and Studio `/live-status` distinguishes unbuilt edits (`run build first`) from stale physics (`run physics again`).
+
+### Changed & Compatibility Notes
+- **Accurate Concave Free-Body Mass**: Free-body physics (`drop`, `push`, `stability`) now uses exact CAD `<inertial>` mass instead of convex-hull volume (e.g., `slide` `162 g` instead of old overcounted `917 g`; `spindle` `179 g` instead of `340 g`; `gears` `115 g` instead of `177 g`). Stability/push outcomes on concave parts now reflect true physical mass.
+- **Unified Canonical Defaults (`scripts/commands.py`)**: Friction unified to `0.6` across batch physics and live `Try it` (was `0.65` in `Try it`), `circuit simulate` duration unified to `12 ms`, `pcb generate` preserves imported boards when template is omitted, and `circuit gadget` is now exposed on CLI.
+- **CLI & Legacy Cleanups**: Removed dead `replay` command and white-canvas flags (`--by`, `--from-stdin`); `t3build setup` no longer takes a project argument; CLI argument errors now exit with code `1`; `circuit`/`pcb`/`firmware` errors return structured `{"ok": false, "error": ...}`; `straddlesTarget` replaced by `verdict: "review"`.
+
+### Verification
+- Full single-process Python test suite: **661 tests** (659 PASS, 2 skip, 0 fail; +174 new tests)
+- Rust `t3_kernel` suite (`build.sh --test`): **30/30 PASS** (WASM byte-identical to source)
+- Rust `t3-pcb` suite (`cargo test`): **26/26 PASS**
+- Playwright Desktop (1100px) & Mobile (390px) across FEA, Hand, and 21-DOF Humanoid Studio: **0 console errors, 0 `vh` CSS units**; T3 Code `html_preview` verified with WASM + gzip
+- `node --check` (16/16 JS), Python 3.9.6 & 3.12 `py_compile -W error::SyntaxWarning`, `t3build doctor` (`0.6.0`), 37 MCP tools, 0 leaks, 0 B skill diff
+
+---
+
 ## [0.5.2] - 2026-12-31
 
 Semi-automatic, privacy-first GitHub Issue reporting for AI agents and users (`t3build report` / `t3build_report`) with strict local-path & secret redaction, offline diagnostics, and explicit human confirmation before submission.

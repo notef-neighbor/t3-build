@@ -3,6 +3,7 @@
 Serves `t3_preview.render_html(project, full_viewport=True, live_server=True)` of the newest version,
 Pin-to-Edit `POST /note` into `<project>/.live/events.jsonl`, manufacturing downloads, `/live-status`
 for the Following Agent banner, and `/physics/*` backed by one lazily created MuJoCo engine.
+`/fea/move-site` solves a strength study again with its load at another place, see `stress`.
 `/easyeda/*`, `/sculta/*` and `/artifact/*` belong to the PCB and Sculta tabs, see `studio_tools`.
 """
 
@@ -21,10 +22,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote
 
-from . import pcb_gen
+from . import pcb_gen, stress
 from .live import Live, read_json, remove, running, write_private
 from .pcb_gen import _PACK_INPUTS, ORDER_FILES
-from .pipeline import UNBUILT, revision, versions
+from .pipeline import UNBUILT, merge, revision, saved_settings, source_files, unbuilt_source_edits, versions
 from .studio_tools import Tools, artifact
 from .t3_preview import render_html
 
@@ -35,6 +36,7 @@ LOCAL_HOST = re.compile(r"(127\.0\.0\.1|localhost|\[::1\])(:\d+)?")
 BUILD_TRIES = 3  # engines built in a row for a design that changes meanwhile
 # Everything besides the revision that the page shows.
 PAGE_SOURCES = (
+    "settings.json",
     "try_physics.json",
     "external_trajectory.json",
     "pcb_spec.json",
@@ -85,13 +87,13 @@ def _running_design(rev):
 class Pages:
     """The newest version and its rendered page."""
 
-    def __init__(self, project: Path, *, default_tab: str | None = None):
+    def __init__(self, project: Path):
         self.project = project
-        self.default_tab = default_tab
         self.lock = threading.Lock()
         self.key = None
         self.html = b""
         self.title = project.name
+        self.params = []
 
     def latest(self) -> Path | None:
         found = versions(self.project)
@@ -113,18 +115,13 @@ class Pages:
             if key != self.key:
                 try:
                     with _running_design(key[0]):
-                        html, data = render_html(
-                            self.project,
-                            full_viewport=True,
-                            live_server=True,
-                            default_tab=self.default_tab,
-                        )
+                        html, data = render_html(self.project, full_viewport=True, live_server=True)
                 except (Exception, SystemExit):
                     # design.py is often half edited, and may end with SystemExit. The last good page is more useful than an error.
                     if not self.html:
                         raise
                 else:
-                    self.html, self.title = html.encode("utf-8"), data["title"]
+                    self.html, self.title, self.params = html.encode("utf-8"), data["title"], data["params"]
                 self.key = key
             return self.html
 
@@ -163,11 +160,7 @@ class Physics:
                 return None
             try:
                 with _running_design(rev):
-                    fresh = (
-                        create_engine(self.project, **self.engine_kwargs)
-                        if self.engine_kwargs
-                        else create_engine(self.project)
-                    )
+                    fresh = create_engine(self.project, **self.engine_kwargs)
                     if self.stop_event is not None:
                         fresh._stop_server = self.stop_event
             except (Exception, SystemExit) as exc:
@@ -288,6 +281,7 @@ class Status:
         self.lock = threading.Lock()
         self.stamp = None
         self.log = {}
+        self.edits = (None, False)  # stamps of the sources, whether they changed since the newest version
         self._update: dict | None = None
         threading.Thread(target=self._probe_update, daemon=True).start()
 
@@ -300,6 +294,18 @@ class Status:
                 self._update = info
         except Exception:
             pass
+
+    def _unbuilt(self) -> bool:
+        """`unbuilt_source_edits`, which reads every source, only after one of them changed. The page asks every 1.5 s."""
+        project = self.live.project
+        try:
+            stamps = [revision(project), *((str(f), s.st_mtime_ns, s.st_size) for f in
+                      (*source_files(project), project / "settings.json") if f.is_file() for s in [f.stat()])]
+        except (OSError, ValueError):
+            return self.edits[1]  # design.py is missing, for a moment while an editor replaces it
+        if stamps != self.edits[0]:
+            self.edits = stamps, unbuilt_source_edits(project)
+        return self.edits[1]
 
     def _read_log(self) -> dict:
         try:
@@ -372,13 +378,14 @@ class Status:
             "unreadNotes": log["unread"],
             "replies": log.get("replies") or [],
         }
+        if self._unbuilt():
+            out["unbuiltEdits"] = True
         if self._update and self._update.get("available"):
             out["update"] = self._update
         return out
 
 
-def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, tools: Tools,
-                 *, app_name: str = "open3dbuilds-studio", ping_extra=None):
+def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, tools: Tools):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             return
@@ -442,10 +449,7 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
                 except (Exception, SystemExit) as exc:
                     return self.refuse(500, f"{type(exc).__name__}: {exc}"[:400])
             if path == "/ping":
-                payload = {"app": app_name, "title": pages.title}
-                if ping_extra:
-                    payload.update(ping_extra())
-                return self.reply(200, payload)
+                return self.reply(200, {"app": "open3dbuilds-studio", "title": pages.title})
             if path == "/live-status":
                 return self.reply(200, status.read())
             if path == "/physics/info":
@@ -479,6 +483,10 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
             if path in tools.actions:
                 return self.tool(path)
             note = self.record()
+            if path == "/param":
+                return self.param(note or {})
+            if path == "/fea/move-site":
+                return self.move_site(note)
             if path != "/note":
                 return self.refuse(404, "Unknown address")
             return self.note(note)
@@ -546,6 +554,43 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
             policy = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"
             return self.reply(200, target.read_bytes(), mime, Content_Security_Policy=policy)
 
+        def param(self, data):
+            """A slider of the Editor. The value is saved like one of `step --set`, and the agent gets a note."""
+            key, value = data.get("key"), data.get("value")
+            spec = next((p for p in pages.params if p["key"] == key), None)
+            if not spec or type(value) not in (int, float) or not spec["min"] <= value <= spec["max"]:
+                return self.refuse(400, "Unknown parameter or a value outside its limits")
+            if spec["integer"]:
+                value = round(value)
+            # A run that is still going writes the settings it began with, so the slider waits for its end.
+            with live.exclusive("user"):
+                settings = merge(saved_settings(live.project), {"params": {key: value}})
+                settings.setdefault("pinned", sorted(settings["params"]))
+                write_private(live.project / "settings.json", settings)
+            # A slider that moves again before the agent looked updates its note.
+            known = next((n for n in live.inbox() if n.get("key") == key), {})
+            nid, was = known.get("id") or "n_" + secrets.token_hex(3), known.get("was", spec["value"])
+            live.emit("note", id=nid, kind="param", key=key, label=spec["label"], value=value, was=was)
+            spec["value"] = value
+            return self.reply(200, {"ok": True, "id": nid, "value": value})
+
+        def move_site(self, data):
+            """The load arrow of a strength study was dropped somewhere else. `revision` is what the page shows."""
+            if data is None:
+                return self.refuse(400, "Expected a JSON object of at most 64 KB")
+            if data.get("revision") not in (None, revision(live.project)):
+                return self.refuse(409, "The design changed. Reload the page")
+            try:
+                moved = stress.move_load_site(live.project, data.get("study"), data.get("loadOriginMm"),
+                                              data.get("loadDir"), data.get("loadN"))  # fmt: skip
+            except stress.StudyNotFound as exc:
+                return self.refuse(404, str(exc))
+            except ValueError as exc:
+                return self.refuse(400, str(exc))
+            except Exception as exc:
+                return self.refuse(500, f"{type(exc).__name__}: {exc}"[:400])
+            return self.reply(200, {"ok": True, **moved})
+
         def note(self, note):
             if note is None:
                 return self.refuse(400, "Expected a JSON object of at most 64 KB")
@@ -574,20 +619,8 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
     return Handler
 
 
-def serve_studio(
-    project: Path,
-    port: int = 0,
-    *,
-    default_tab: str | None = None,
-    mode: str = "auto",
-    assembled: bool = True,
-    friction: float = 0.65,
-    free_base: bool = False,
-    info_name: str = "studio_server.json",
-    stop_name: str = "studio_stop",
-    app_name: str = "open3dbuilds-studio",
-    eager_physics: bool = False,
-):
+def serve_studio(project: Path, port: int = 0, **engine_kwargs):
+    """`engine_kwargs` go to LivePhysicsEngine."""
     if hasattr(signal, "SIGPIPE") and threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     project = Path(project).resolve()
@@ -595,12 +628,12 @@ def serve_studio(
     live.root.mkdir(parents=True, exist_ok=True)
     if not live.active:
         live.create()
-    info_path = live.root / info_name
-    stop_flag = live.root / stop_name
+    info_path = live.root / "studio_server.json"
+    stop_flag = live.root / "studio_stop"
     remove(stop_flag)
     stop_event = threading.Event()
 
-    pages = Pages(project, default_tab=default_tab)
+    pages = Pages(project)
     pages.page()
     inline_html = None
     try:
@@ -622,29 +655,16 @@ def serve_studio(
         existing = project / "t3_preview.html"
         if existing.is_file():
             inline_html = str(existing)
-    engine_kwargs = {}
-    if mode != "auto" or not assembled or friction != 0.65 or free_base:
-        engine_kwargs = dict(mode=mode, assembled=assembled, friction=friction, free_base=free_base)
     physics = Physics(project, engine_kwargs=engine_kwargs, stop_event=stop_event)
     status = Status(live)
     tools = Tools(project, live, built=physics.refresh)
 
-    engine_label = None
-    ping_extra = None
-    if eager_physics:
-        eng, reason = physics.get()
-        if not eng:
-            raise RuntimeError(reason or "Live MuJoCo physics engine could not start")
-        engine_label = eng.info().get("engine")
-        ping_extra = lambda: {"engine": eng._mj.__version__}
-
-    handler = make_handler(live, pages, physics, status, tools, app_name=app_name, ping_extra=ping_extra)
+    handler = make_handler(live, pages, physics, status, tools)
     httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
     actual_port = httpd.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
-    meta = {"pid": os.getpid(), "port": actual_port, "url": url, "title": pages.title, "inlineHtml": inline_html}
-    if engine_label:
-        meta["engine"] = engine_label
+    meta = {"pid": os.getpid(), "port": actual_port, "url": url, "title": pages.title, "inlineHtml": inline_html,
+            "assembled": engine_kwargs.get("assembled", True)}  # fmt: skip
     write_private(info_path, meta)
 
     def watch():

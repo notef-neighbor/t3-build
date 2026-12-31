@@ -21,11 +21,9 @@ import time
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from . import circuit, easyeda, pcb_gen, pipeline, sculta_bridge
-try:
-    from . import firmware as firmware_mod
-except ImportError:
-    firmware_mod = None
+import commands
+
+from . import circuit, easyeda, firmware as firmware_mod, pcb_gen, pipeline, sculta_bridge
 
 ENGINE = Path(__file__).resolve().parents[1] / "engine.py"
 MAX_UPLOAD = 25 * 2**20  # bytes of a board file, before Base64
@@ -133,8 +131,6 @@ def circuit_summary(project: Path) -> dict:
 
 def firmware_summary(project: Path) -> dict:
     """Compiled C/Arduino HIL firmware status, code draft, and last framebuffer state."""
-    if firmware_mod is None:
-        return {"ok": True, "available": False, "compiled": False, "code": ""}
     try:
         return firmware_mod.status(project)
     except Exception as exc:
@@ -228,13 +224,12 @@ def text(data, key, limit=200):
     return value
 
 
-def number(data, key, default=None):
-    value = data.get(key)
-    if value is None:
-        return default
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise Refused(f"{key} must be a number")
-    return value
+def options(words, data, *without):
+    """The checked arguments of a command in the table, with its defaults."""
+    try:
+        return commands.BY_WORDS[words].read(data, *without)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
 
 
 def upload(data):
@@ -385,17 +380,18 @@ class Tools:
 
     def pull(self, data):
         enclosure, force, build = flag(data, "enclosure"), flag(data, "force"), flag(data, "build")
-        answer = easyeda.pull(self.project, window=text(data, "window"), scaffold=enclosure)
+        window = options("easyeda pull", data)["window"]
+        answer = easyeda.pull(self.project, window=window, scaffold=enclosure)
         return self._with_board(answer, enclosure, force, build)
 
     def import_board(self, data):
         name, content = upload(data)
         enclosure, force, build = flag(data, "enclosure"), flag(data, "force"), flag(data, "build")
-        board, thickness = text(data, "board"), number(data, "thickness")
+        given = options("easyeda import", data, "enclosure")
         with tempfile.TemporaryDirectory(prefix="open3dbuilds-board-") as folder:
             file = Path(folder) / name
             file.write_bytes(content)
-            answer = easyeda.import_pcb(self.project, file, board=board, thickness=thickness)
+            answer = easyeda.import_pcb(self.project, file, **given)
         return self._with_board(answer, enclosure, force, build)
 
     def _spec(self):
@@ -416,8 +412,8 @@ class Tools:
         plugs = {c["ref"]: c for c in spec["connectors"]}
         border = easyeda._flatten(spec["board"]["outline"])
         for ref in heights:
-            height, part = number(heights, ref), parts[ref]
-            if height is None:
+            height, part = heights[ref], parts[ref]
+            if isinstance(height, bool) or not isinstance(height, (int, float)) or not math.isfinite(height):
                 raise Refused(f"{ref} must be a number")
             changed = {**part, "height": float(height), "heightSource": "user"}
             # Everything the import derived from the height follows it. A value set by hand stays.
@@ -437,23 +433,17 @@ class Tools:
         return self._finish(answer, rebuild)
 
     def enclosure(self, data):
-        lid, force, build = text(data, "lid") or "auto", flag(data, "force"), flag(data, "build")
+        given, build = options("easyeda enclosure", data), flag(data, "build")
         self._spec()
         design = design_text(self.project)
-        if design is not None and not force and not untouched(design):
+        if design is not None and not given["force"] and not untouched(design):
             asked = self._own_design("the case")
             return {**asked, "ok": False, "error": asked["hint"]}
-        answer = easyeda.scaffold_enclosure(self.project, lid=lid, force=design is not None)
+        answer = easyeda.scaffold_enclosure(self.project, lid=given["lid"], force=design is not None)
         return self._finish(answer, build)
 
     def export_outline(self, data):
-        answer = easyeda.export_outline(
-            self.project,
-            part=text(data, "part"),
-            push=flag(data, "push"),
-            replace=flag(data, "replace"),
-            window=text(data, "window"),
-        )
+        answer = easyeda.export_outline(self.project, **options("easyeda export-outline", data))
         links = {k: entry(self.project, Path(v)) for k, v in answer["files"].items()}
         return {**answer, "urls": {k: v["url"] for k, v in links.items()}, "links": list(links.values())}
 
@@ -471,8 +461,8 @@ class Tools:
         }
 
     def sculta_eval(self, data):
-        code, title = text(data, "code", MAX_CODE), text(data, "title")
-        scale, force, build = number(data, "scale", 1.0), flag(data, "force"), flag(data, "build", True)
+        code, build = text(data, "code", MAX_CODE), flag(data, "build", True)
+        given = options("sculta eval", data, "code")
         if not code or not code.strip():
             raise Refused("The script is empty")
         inputs = self.project / "inputs"
@@ -480,11 +470,9 @@ class Tools:
             raise Refused("inputs/ cannot be a symlink", 422)
         # Saved first, so that a script with a mistake in it is not lost.
         easyeda._write(inputs / "sculta_source.sculta", code)
-        title = title or sculta_manifest(self.project).get("title")
-        design = design_text(self.project)
-        answer = sculta_bridge.eval_to_project(
-            self.project, code=code, title=title, scale=scale, force=force or untouched(design)
-        )
+        given["title"] = given["title"] or sculta_manifest(self.project).get("title")
+        given["force"] = given["force"] or untouched(design_text(self.project))
+        answer = sculta_bridge.eval_to_project(self.project, code=code, **given)
         if not reads(design_text(self.project), "sculta_model"):
             answer.update(self._own_design("the Sculta model"))
         answer["previewUrl"] = "/artifact/" + PREVIEW
@@ -494,22 +482,18 @@ class Tools:
         return {**answer, **entry(self.project, self.project / name)}
 
     def sculta_render(self, data):
-        size, view = number(data, "size", 1024), text(data, "view") or "quad"
-        return self._drawn(
-            sculta_bridge.render_quad(self.project, out=self.project / QUAD, size=size, view=view), QUAD
-        )
+        given = options("sculta render", data)
+        return self._drawn(sculta_bridge.render_quad(self.project, out=self.project / QUAD, **given), QUAD)
 
     def sculta_draw(self, data):
-        out = self.project / BLUEPRINT
-        return self._drawn(sculta_bridge.draw_blueprint(self.project, out=out, part=text(data, "part")), BLUEPRINT)
+        given = options("sculta draw", data)
+        return self._drawn(sculta_bridge.draw_blueprint(self.project, out=self.project / BLUEPRINT, **given), BLUEPRINT)
 
     def sculta_convert(self, data):
-        formats = data.get("formats")
-        if not isinstance(formats, list) or not all(isinstance(f, str) for f in formats):
-            raise Refused('Expected formats like ["usdz", "obj"]')
+        given = options("sculta convert", data)
         folder = self.project / "exports"
         before = stamps(folder)
-        answer = sculta_bridge.convert_model(self.project, formats=formats, part=text(data, "part"))
+        answer = sculta_bridge.convert_model(self.project, **given)
         for info in answer["files"].values():
             info["url"] = entry(self.project, Path(info["path"]))["url"]
         # OBJ and glTF come with side files that belong to the download.
@@ -522,122 +506,65 @@ class Tools:
         return circuit.status(self.project)
 
     def circuit_simulate(self, data):
-        return circuit.simulate_motor_driver(
-            self.project,
-            preset=text(data, "preset") or "n20_6v",
-            supply_v=number(data, "supplyV"),
-            pwm_duty=number(data, "pwmDuty", 75.0),
-            pwm_freq_hz=number(data, "pwmFreqHz", 2000.0),
-            load_torque_mnm=number(data, "loadTorqueMnm", 18.0),
-            current_limit_ma=number(data, "currentLimitMa", 1500.0),
-            flyback_diode=flag(data, "flybackDiode", True),
-            duration_ms=number(data, "durationMs", 3.0),
-        )
+        return circuit.simulate_motor_driver(self.project, **options("circuit simulate", data))
 
     def circuit_from_pcb(self, data):
-        return circuit.simulate_pcb_power_tree(
-            self.project,
-            supply_v=number(data, "supplyV"),
-            load_duty=number(data, "loadDuty", circuit.NOMINAL_DUTY),
-        )
+        return circuit.simulate_pcb_power_tree(self.project, **options("circuit from-pcb", data))
 
     def circuit_netlist(self, data):
         code = text(data, "netlist", circuit.MAX_NETLIST_CHARS)
         if not code:
             raise Refused("Netlist is empty")
-        probes = data.get("probes")
-        if probes is not None and (not isinstance(probes, list) or not all(isinstance(p, str) for p in probes)):
-            raise Refused("probes must be a list of strings")
-        return circuit.simulate_custom_netlist(self.project, code, probes=probes)
+        return circuit.simulate_custom_netlist(self.project, code, **options("circuit netlist", data))
 
     def circuit_gadget(self, data):
-        fn = getattr(circuit, "simulate_gadget_electrical", None)
-        if fn is None:
-            raise Refused("Gadget electrical simulator is not available yet", 503)
-        return fn(
-            self.project,
-            supply_v=number(data, "supplyV", 5.0),
-            backlight_pct=number(data, "backlightPct", 60.0),
-            led_on=flag(data, "ledOn", True),
-            led_r_ohm=number(data, "ledROhm", 330.0),
-            wifi_tx=flag(data, "wifiTx", False),
-            speaker_pct=number(data, "speakerPct", 0.0),
-            motor_duty_pct=number(data, "motorDutyPct", 0.0),
-            btn_pressed=flag(data, "btnPressed", False),
-        )
+        return circuit.simulate_gadget_electrical(self.project, **options("circuit gadget", data))
 
     # Firmware HIL (Real clang-compiled C/Arduino + Live ngspice electrical feedback) ---------
 
-    def _elec_from_gpio(self, gpio: dict | None, led_r_ohm: float = 330.0) -> dict | None:
-        fn = getattr(circuit, "simulate_gadget_electrical", None)
-        if fn is None or not circuit.find_ngspice() or not isinstance(gpio, dict):
+    def _elec_from_gpio(self, gpio, data) -> dict | None:
+        if not circuit.find_ngspice() or not isinstance(gpio, dict):
             return None
         led = gpio.get("led") or [0, 0, 0]
-        led_on = any(int(c) > 20 for c in led) if isinstance(led, list) else bool(led)
-        btn_pressed = any(gpio.get(k) == 0 for k in ("btn_a", "btn_b", "btn_action"))
+        on = any(int(c) > 20 for c in led) if isinstance(led, list) else bool(led)
+        pressed = any(gpio.get(k) == 0 for k in firmware_mod.BUTTONS)
+        seen = {
+            **{k: gpio.get(k) for k in ("backlightPct", "speakerPct")},
+            "motorDutyPct": gpio.get("motorPwmPct"),
+            "wifiTx": bool(gpio.get("wifiTx")),
+            "ledROhm": data.get("ledROhm"),
+            "ledOn": on,
+            "btnPressed": pressed,
+        }
         try:
-            return fn(
-                self.project,
-                supply_v=5.0,
-                backlight_pct=float(gpio.get("backlightPct", 60.0)),
-                led_on=led_on,
-                led_r_ohm=float(led_r_ohm),
-                wifi_tx=bool(gpio.get("wifiTx", False)),
-                speaker_pct=float(gpio.get("speakerPct", 0.0)),
-                motor_duty_pct=float(gpio.get("motorPwmPct", 0.0)),
-                btn_pressed=btn_pressed,
-            )
+            return self.circuit_gadget(seen)
         except Exception as exc:
             return {"ok": False, "error": explain(exc)}
 
     def firmware_status(self):
-        if firmware_mod is None:
-            return {"ok": True, "available": False, "compiled": False, "code": ""}
         return firmware_mod.status(self.project)
 
     def firmware_flash(self, data):
-        if firmware_mod is None:
-            raise Refused("Firmware HIL engine is not installed", 503)
-        code = text(data, "code", MAX_CODE)
-        language = text(data, "language") or "auto"
-        res = firmware_mod.flash(self.project, code=code, language=language)
+        res = firmware_mod.flash(self.project, code=text(data, "code", MAX_CODE), **options("firmware flash", data))
         if not res.get("ok"):
             return res
         st = res.get("state") or {}
-        elec = self._elec_from_gpio(st.get("gpio"), number(data, "ledROhm", 330.0))
+        elec = self._elec_from_gpio(st.get("gpio"), data)
         if elec:
             res["electrical"] = elec
         return res
 
     def firmware_step(self, data):
-        if firmware_mod is None:
-            raise Refused("Firmware HIL engine is not installed", 503)
         buttons = data.get("buttons") if isinstance(data.get("buttons"), dict) else None
         touch = data.get("touch") if isinstance(data.get("touch"), dict) else None
-        enc = int(number(data, "encoderDelta", 0) or 0)
-        dt_ms = int(number(data, "dtMs", 60) or 60)
-        reset = flag(data, "reset", False)
         run_elec = flag(data, "checkElectrical", True)
-        led_r = float(number(data, "ledROhm", 330.0) or 330.0)
-        v3v3 = float(number(data, "v3v3", 3.28) or 3.28)
-        total_ma = float(number(data, "totalMa", 95.0) or 95.0)
-        brownout = flag(data, "brownout", False)
-        st = firmware_mod.step(
-            self.project,
-            buttons=buttons,
-            touch=touch,
-            encoder_delta=enc,
-            dt_ms=dt_ms,
-            reset=reset,
-            v3v3=v3v3,
-            total_ma=total_ma,
-            brownout=brownout,
-        )
+        given = options("firmware step", data, "buttons", "touch", "ticks")
+        st = firmware_mod.step(self.project, buttons=buttons, touch=touch, **given)
         if run_elec and st.get("ok"):
-            elec = self._elec_from_gpio(st.get("gpio"), led_r)
+            elec = self._elec_from_gpio(st.get("gpio"), data)
             if elec:
                 st["electrical"] = elec
-                if elec.get("brownout") and not brownout:
+                if elec.get("brownout") and not given["brownout"]:
                     # Inject real ngspice brownout straight back into the MCU firmware!
                     m = elec.get("metrics") or {}
                     st2 = firmware_mod.step(
@@ -657,7 +584,7 @@ class Tools:
                         "t": round(time.time(), 3),
                     }
                     return st2
-            elif getattr(circuit, "find_ngspice", None) and not circuit.find_ngspice():
+            elif not circuit.find_ngspice():
                 st["electricalStatus"] = "uncalculated"
         return st
 
@@ -667,24 +594,14 @@ class Tools:
         return pcb_gen.mfg_summary(self.project)
 
     def pcb_generate(self, data):
-        template = text(data, "template") or "pwm_motor_controller"
+        given, build = options("pcb generate", data, "force_enclosure"), flag(data, "build")
         spec = data.get("spec")
         if spec is not None and not isinstance(spec, dict):
             raise Refused("spec must be a JSON object")
-        enclosure = flag(data, "enclosure", True)
-        simulate = flag(data, "simulate", True)
-        force = flag(data, "force", False)
-        build = flag(data, "build", False)
-        design = design_text(self.project)
-        allow_overwrite = force or design is None or untouched(design)
-        res = pcb_gen.generate_pcb(
-            self.project,
-            template=template,
-            spec=spec,
-            enclosure=enclosure and allow_overwrite,
-            simulate=simulate,
-            force_enclosure=allow_overwrite and design is not None,
-        )
+        enclosure, design = given["enclosure"], design_text(self.project)
+        allow_overwrite = flag(data, "force") or design is None or untouched(design)
+        given.update(enclosure=enclosure and allow_overwrite, force_enclosure=allow_overwrite and design is not None)
+        res = pcb_gen.generate_pcb(self.project, spec=spec, **given)
         res["mfg"] = pcb_gen.mfg_summary(self.project)
         res["summary"] = board_summary(self.project)
         if enclosure and not allow_overwrite:

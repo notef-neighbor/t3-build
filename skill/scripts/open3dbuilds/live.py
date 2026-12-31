@@ -1,8 +1,8 @@
 """The live session of one project: an append-only event log plus content-addressed meshes.
 
-Everything the canvas shows comes from files in PROJECT/.live, so the agent's commands never need a
-network connection to it, a restarted canvas picks up where it stopped, and any tool can join in by
-appending a line. Standard library only, Python 3.9 or later. See docs/protocol.md.
+The Studio reads PROJECT/.live and writes notes into it, so the agent's commands never need a network
+connection to it, a restarted Studio picks up where it stopped, and any tool can join in by appending
+a line. Standard library only, Python 3.9 or later.
 """
 
 import json
@@ -174,7 +174,7 @@ class Live:
     def language(self, default=None):
         return (self.session() or {}).get("lang") or default
 
-    # Feedback from the person at the canvas -------------------------------------------------
+    # Feedback from the person at the Studio -------------------------------------------------
 
     def inbox(self, everything=False):
         """Messages in order. Unread ones unless everything is requested."""
@@ -193,14 +193,14 @@ class Live:
         return [n for n in found.values() if everything or n["status"] == "new"]
 
     def collect(self):
-        """Hand unread messages to the agent and tell the canvas they arrived."""
+        """Hand unread messages to the agent and tell the Studio they arrived."""
         notes = self.inbox()
         if notes:
             self.emit("note.read", ids=[n["id"] for n in notes])
         return [present(n) for n in notes]
 
     def wait(self, seconds):
-        """Block until someone writes on the canvas. The canvas shows that the agent is listening."""
+        """Block until someone writes in the Studio. The Studio shows that the agent is listening."""
         deadline = time.time() + seconds
         with marked(self.root / "listening.json", until=deadline):
             size = -1
@@ -217,7 +217,7 @@ class Live:
 
     @contextmanager
     def busy(self, kind):
-        """Let the canvas tell that a command runs which draws nothing there."""
+        """Let the Studio tell which command runs."""
         if not self.active:
             yield
             return
@@ -227,29 +227,19 @@ class Live:
     # One design run at a time ---------------------------------------------------------------
 
     def heal(self):
-        """Close a run whose process was killed, so that the canvas does not wait forever."""
+        """Close a run whose process was killed, so that the Studio does not wait forever."""
         opened = None
         for event in self.events("run.start", "run.end"):
             opened = event if event["type"] == "run.start" else None
         if opened and not running(opened.get("pid")):
             self.emit("run.end", run=opened["run"], ok=False, interrupted=True)
 
-    def let_through(self, wait=45):
-        """Slider moves that wait for their turn go first, or the agent would use the values from before."""
-        deadline = time.monotonic() + wait
-        while (self.root / "pending").exists() and time.monotonic() < deadline:
-            if not running((read_json(self.root / "server.json") or {}).get("pid")):
-                return
-            time.sleep(0.05)
-
     @contextmanager
     def exclusive(self, by="agent"):
-        """Serialize runs started by the agent and by the canvas. Those of the canvas wait in the background."""
+        """Serialize runs of the agent and changes from the Studio. Those of the Studio may wait longer."""
         if not self.active:
             yield
             return
-        if by == "agent":
-            self.let_through()
         wait = 45 if by == "agent" else 900
         with locked(self.root / "run.lock", wait, "Another run is still working on this project"):
             yield
@@ -315,14 +305,3 @@ def resolve_language(explicit=None, session=None, texts=()) -> str:
 def guess_language(*texts):
     """Compatibility entry point for callers with only text to go on."""
     return resolve_language(texts=texts)
-
-
-def releases(project):
-    """Published versions, oldest first."""
-    root = Path(project) / "versions"
-    found = [
-        p
-        for p in (root.glob("v*") if root.is_dir() else ())
-        if re.fullmatch(r"v\d{3,}", p.name) and (p / "files/report.json").is_file()
-    ]
-    return sorted(found, key=lambda p: int(p.name[1:]))

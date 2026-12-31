@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-from .live import Live, locked, read_json, running, write_private
+from .live import locked, read_json, running, write_private
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 CORE = SCRIPTS / "requirements.txt"
@@ -74,13 +74,13 @@ def call(command):
     return done.stdout
 
 
-def install(studies=False, tell=lambda name: None):
+def install(studies=False):
     """Create or complete the environment. An interrupted run is repaired by the next one."""
     try:
         cache().mkdir(parents=True, exist_ok=True)
         with locked(cache() / "setup.lock", 1800, "Another setup is still running"):
             python = ready(studies)
-            return python or create(studies, tell)
+            return python or create(studies)
     except PermissionError as exc:
         raise ValueError(
             f"The CAD engine could not be installed: {exc}. {HELP.format(cache())}"
@@ -99,7 +99,7 @@ def _is_apple_silicon() -> bool:
         return False
 
 
-def create(studies, tell):
+def create(studies):
     home = folder()
     state = read_json(home / "ready.json")
     python = home / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -110,7 +110,6 @@ def create(studies, tell):
             "The CAD engine needs uv or Python 3.12. Install uv from https://docs.astral.sh/uv/ and run "
             "this again"
         )
-    tell("download")
     if not state or not python.exists():
         state = {}
         if home.exists():
@@ -132,7 +131,6 @@ def create(studies, tell):
         if wanted:
             call([*base, "--require-hashes", "-r", str(file)])
     # The first start is slow on macOS and Windows, where the system checks every new library.
-    tell("check")
     call([str(python), str(SCRIPTS / "engine.py"), "warm"])
     if studies:
         state["studies"] = digest(STUDIES)
@@ -144,36 +142,25 @@ def create(studies, tell):
     return str(python)
 
 
-# In the background, so that the canvas can open and the design can be written meanwhile -----------
+# In the background, so that the design can be written meanwhile -----------
 
 
-def setup(project=None, studies=False):
-    """What the setup command does. With a project, its canvas shows the progress."""
-    live = Live(project) if project else None
-
-    def tell(name, **data):
-        if live:
-            live.emit("engine", name=name, **data)
-
+def setup(studies=False):
+    """What the setup command does."""
     began = time.time()
     if ready(studies):
         return {"engine": "ready", "python": ready(studies)}
-    try:
-        python = install(studies, tell)
-    except ValueError as exc:
-        tell("failed", message=str(exc))
-        raise
-    tell("ready", seconds=round(time.time() - began))
+    python = install(studies)
     return {"engine": "ready", "python": python, "seconds": round(time.time() - began)}
 
 
-def begin(project, studies=False):
+def begin(studies=False):
     """Start the setup on its own, unless it is done or running. Survives the end of this command."""
     if ready(studies) or busy():
         return None
     try:
         cache().mkdir(parents=True, exist_ok=True)
-        arguments = ["setup", *(["--studies"] if studies else []), *([str(project)] if project else [])]
+        arguments = ["setup", *(["--studies"] if studies else [])]
         with open(str(cache() / "setup.log"), "wb") as log:
             return detached([str(SCRIPTS / "cli.py"), *arguments], log)
     except OSError as exc:
@@ -189,7 +176,7 @@ def busy():
         return False
 
 
-def wait(project, studies=False, patience=90):
+def wait(studies=False, patience=90):
     """The interpreter, once it is there. Gives up before the time limit agents set for a command."""
     deadline = time.time() + patience
     child, tried = None, False
@@ -204,7 +191,7 @@ def wait(project, studies=False, patience=90):
                 log[-900:].replace("t3build: ", "").replace("open3dbuilds: ", "") or "The CAD engine could not be installed"
             )
         if not alive:
-            child, tried = begin(project, studies), True
+            child, tried = begin(studies), True
             print("Installing the CAD engine. This happens once.", file=sys.stderr)
         if time.time() > deadline:
             raise ValueError(

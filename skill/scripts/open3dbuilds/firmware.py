@@ -422,14 +422,14 @@ def status(project: Path | None = None) -> dict:
     return result
 
 
-def flash(project: Path, *, code: str | None = None, file: Path | None = None, language: str | None = None) -> dict:
+def flash(project: Path, *, code: str | None = None, file: Path | None = None, language: str = "auto") -> dict:
     """Save, compile and start the firmware (C/Arduino via clang or Rust via rustc)."""
     project = Path(project).resolve()
     if not project.is_dir():
         raise ValueError(f"No such project: {project}")
     if file is not None:
         code = Path(file).read_text(encoding="utf-8")
-    if (language or "auto").strip().lower() == "auto" and not (code or "").strip() and file is None:
+    if language.strip().lower() == "auto" and not (code or "").strip() and file is None:
         stamp_lang = _stamp(project).get("language")
         if stamp_lang in ("c", "rust"):
             lang = stamp_lang
@@ -519,60 +519,37 @@ def _close_all():
         close(Path(project))
 
 
-def main(argv: list[str]) -> dict:
-    """CLI entrypoint for `t3build firmware ...`."""
-    import argparse
-
-    parser = argparse.ArgumentParser(prog="t3build firmware", description="Compile and step real firmware")
-    sub = parser.add_subparsers(dest="sub", required=True)
-    p_status = sub.add_parser("status", help="Compiler, saved code and whether it is flashed")
-    p_status.add_argument("project", type=Path, nargs="?")
-    p_flash = sub.add_parser("flash", help="Compile inputs/firmware.c or firmware.rs (or --file) and start it")
-    p_flash.add_argument("project", type=Path)
-    p_flash.add_argument("--file", type=Path, help="A .c, .ino, or .rs file. Replaces inputs/firmware.<ext>")
-    p_flash.add_argument("--lang", choices=("auto", "c", "rust"), default="auto", help="Firmware language")
-    p_step = sub.add_parser("step", help="Boot the flashed firmware, then run ticks with the given input")
-    p_step.add_argument("project", type=Path)
-    p_step.add_argument("--btn", action="append", default=[], choices=BUTTONS, help="Held down, repeatable")
-    p_step.add_argument("--touch", type=float, nargs=2, metavar=("X", "Y"), help="0-239 and 0-159")
-    p_step.add_argument("--encoder", type=int, default=0, help="Detents of the dial, on the first tick")
-    p_step.add_argument("--ticks", type=int, default=1)
-    p_step.add_argument("--dt-ms", type=float, default=60)
-    p_step.add_argument("--v3v3", type=float, default=3.28)
-    p_step.add_argument("--total-ma", type=float, default=95.0)
-    p_step.add_argument("--brownout", action="store_true")
-    p_step.add_argument("--reset", action="store_true")
-    p_step.add_argument("--png", type=Path, help="Save the screen here instead of printing it")
-    args = parser.parse_args(argv)
-
-    if args.sub == "status":
-        return status(args.project)
+def flash_once(project: Path, **options) -> dict:
+    """`flash` for a process that ends afterwards."""
     try:
-        if args.sub == "flash":
-            return flash(args.project, file=args.file, language=args.lang)
+        return flash(project, **options)
+    finally:
+        close(project)
+
+
+def run_ticks(project: Path, *, buttons=None, touch=None, encoder_delta=0, ticks=1, reset=False, png: Path | None = None, **held) -> dict:
+    """Boot the flashed firmware and hold the given input for some ticks."""
+    try:
         # Every command starts a new process, so the first tick after boot has no input.
-        result = step(args.project, dt_ms=0)
+        result = step(project, dt_ms=0)
         serial = result.get("serial", [])
-        for i in range(max(1, min(args.ticks, 10000))):
+        for i in range(max(1, min(ticks, 10000))):
             if not result["ok"]:
                 break
             result = step(
-                args.project,
-                buttons=dict.fromkeys(args.btn, 1),
-                touch={"x": args.touch[0], "y": args.touch[1], "down": 1} if args.touch else None,
-                encoder_delta=args.encoder if i == 0 else 0,
-                dt_ms=args.dt_ms,
-                reset=args.reset and i == 0,
-                v3v3=args.v3v3,
-                total_ma=args.total_ma,
-                brownout=args.brownout,
+                project,
+                buttons=dict.fromkeys(buttons or (), 1),
+                touch={"x": touch[0], "y": touch[1], "down": 1} if touch else None,
+                encoder_delta=encoder_delta if i == 0 else 0,
+                reset=reset and i == 0,
+                **held,
             )
             serial += result.get("serial", [])
         if result["ok"]:
             result["serial"] = serial[-200:]
-            if args.png:
-                args.png.write_bytes(base64.b64decode(result.pop("screenPng").partition(",")[2]))
-                result["screenFile"] = str(args.png.resolve())
+            if png:
+                png.write_bytes(base64.b64decode(result.pop("screenPng").partition(",")[2]))
+                result["screenFile"] = str(png.resolve())
         return result
     finally:
-        close(args.project)
+        close(project)

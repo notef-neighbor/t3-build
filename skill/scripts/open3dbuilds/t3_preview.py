@@ -13,8 +13,10 @@ Tabs & UX:
   and holds what the mouse grabs. With the Studio server the parts follow the real MuJoCo engine
   (`/physics/*`); otherwise, or when it stops answering, an offline JS approximation runs in the page.
   `#try-engine` switches between the two.
-- Stress FEA tabs: Von Mises heatmap + 3D Peak callout + Results card (Safety factor, margin bar,
-  Find weak point camera jump, Exaggerate bending toggle, Details).
+- A robot has a joint tree with sliders and poses in both. Only MuJoCo moves it in Try it, the page alone shows poses.
+- Stress FEA tabs: Von Mises heatmap + a force arrow and a load slider that solve every size and direction
+  of the load at once in the page (`T3Kernel`), also without a server. The Studio moves the load to another
+  place with `POST /fea/move-site`. Section view of the inside, weakest direction, margin and reset.
 - Build it: Print bed (exact 3MF plate layout with a layer illustration) or Assembly (parts of each
   step move in) + numbered assembly steps + file download links. A project without printed parts has
   no Print bed; its first phase lists the cut parts with their DXF, SVG and PDF.
@@ -24,48 +26,52 @@ Tabs & UX:
 
 The panels of the last two and the hand are in `assets/studio/`, the server side is `studio_tools.py`.
 
-Pages rendered without `live_server` never make a network request.
+Pages rendered without `live_server` never make a network request. Meshes, scripts and the 3D kernel are in
+the page as gzip. `BOOT_JS` unpacks them and holds the `load` event back until the page is ready to use.
 """
 
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import html as html_lib
 import json
 import math
 import re
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
 from . import __version__
-from .pipeline import fingerprint, revision, saved_settings, versions
+from .pipeline import fingerprint, revision, saved_settings, unbuilt_source_edits, versions
+from .robot import robot_tree_summary
+from .scene import Body, load as load_scene
+from .stress import VERDICTS, pack_basis, pack_mesh, strength
 from .trajectory import load_trajectory
 
-HAND_JS = ("hand_draw.js", "hand_space.js", "hand_plan.js", "hand.js")  # in the order they need each other
-STUDIO_JS_BEFORE_HAND = ("core.js", "stage.js", "try.js", "build_bed.js")
-STUDIO_JS_AFTER_HAND = ("input.js", "drawer.js", "frame.js")
+HAND_JS = ("kernel.js", "hand_draw.js", "hand_space.js", "hand_plan.js", "hand.js")  # in the order they need each other
+STUDIO_JS_BEFORE_HAND = ("core.js", "stage.js", "joints.js", "try.js", "build_bed.js")
+STUDIO_JS_AFTER_HAND = ("strength.js", "input.js", "drawer.js", "frame.js")
 STUDIO_JS_BOOT = ("boot.js",)
 PANELS = Path(__file__).resolve().parents[2] / "assets" / "studio"
 
-# Typical tensile/flexural yield strength (MPa) used for early safety-factor estimates
-YIELD_MPA = {
-    "PLA": 45.0,
-    "PETG": 42.0,
-    "ABS": 38.0,
-    "ASA": 40.0,
-    "NYLON": 55.0,
-    "PA12": 48.0,
-    "TPU": 20.0,
-    "BIRCH PLYWOOD": 40.0,
-    "PLYWOOD": 35.0,
-    "ALUMINUM": 240.0,
-    "STEEL": 250.0,
-}
-
 MAX_INLINE_SVG = 300_000
+
+# Triangles that the page draws. The whole scene shares one budget, so that a robot of 60 parts stays as light to send and
+# to turn as a box of 6. 48,000 keeps phones smooth and the page below 1 MB; half to double of it is sensible.
+SCENE_FACES = 48_000
+PART_FACES = 8_000  # the most that one part gets: more is not visible at the size of the stage
+PART_FACES_FLOOR = 600  # below it round parts look broken. Only a scene of more than 80 detailed parts goes under it
+
+# What a page needs to know about the load, the support and the weakest direction of a study, see `stress.assess`.
+LOAD_CASE = (
+    "appliedLoadN", "appliedLoadKg", "peakPct", "yieldLoadKg", "yieldText", "weakestDir", "weakestPeakMpaPerN", "weakestRatio",
+    "weakestYieldLoadKg", "weakestNotice", "loadOriginMm", "loadDir", "loadOutlineMm", "loadLabel", "fixOriginMm", "fixOutlineMm",
+    "fixLabel", "disclaimer", "notEvaluated", "warnings",
+)  # fmt: skip
 
 
 def _count(number: int, noun: str) -> str:
@@ -139,7 +145,21 @@ def _extract_crease_edges(vertices: np.ndarray, faces: np.ndarray, angle_deg: fl
     return np.concatenate([v[idx[:, 0]], v[idx[:, 1]]], axis=1).astype(np.float32).ravel()
 
 
-def _pack_mesh_b64(vertices: np.ndarray, faces: np.ndarray, max_faces: int = 8000):
+def _display_budgets(counts: list[int]) -> list[int]:
+    """How many triangles each part may show. What small parts leave over goes to the detailed ones, in proportion."""
+    need = [min(n, PART_FACES) for n in counts]
+    if sum(need) <= SCENE_FACES:
+        return need
+    floor = min(PART_FACES_FLOOR, SCENE_FACES // len(need))
+    at = lambda scale: [min(most, max(floor, int(scale * n))) for most, n in zip(need, counts)]
+    lo, hi = 0.0, 1.0
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if sum(at(mid)) <= SCENE_FACES else (lo, mid)
+    return at(lo)
+
+
+def _pack_mesh_b64(vertices: np.ndarray, faces: np.ndarray, max_faces: int = PART_FACES):
     """Pack vertices, indices, and crisp CAD crease edges in compact Base64 binary buffers."""
     v = np.asarray(vertices, dtype=np.float32)
     f = np.asarray(faces, dtype=np.uint32)
@@ -196,32 +216,13 @@ def _pack_mesh_b64(vertices: np.ndarray, faces: np.ndarray, max_faces: int = 800
     }
 
 
-def _rigid_body_props(mesh, density_g_cm3: float):
-    try:
-        com = np.asarray(mesh.center_mass if mesh.is_volume else mesh.centroid, dtype=float)
-    except Exception:
-        com = np.asarray(mesh.bounds.mean(axis=0), dtype=float)
-    vol_mm3 = abs(float(mesh.volume)) if mesh.is_volume else float(np.prod(mesh.extents) * 0.5)
-    mass_g = max((vol_mm3 / 1000.0) * float(density_g_cm3 or 1.24), 0.1)
+def _rigid_body_props(part):
+    """What the offline simulation of the page needs. It is a coarse one, so nothing may be too light or too thin for it."""
+    body = Body.of(part)
+    mesh, com = body.shape, body.com
     ext = np.maximum(np.asarray(mesh.extents, dtype=float), 1.0)
-    box_i = [
-        mass_g * (ext[1] ** 2 + ext[2] ** 2) / 12.0,
-        mass_g * (ext[0] ** 2 + ext[2] ** 2) / 12.0,
-        mass_g * (ext[0] ** 2 + ext[1] ** 2) / 12.0,
-    ]
-    try:
-        if mesh.is_volume:
-            rho = float(density_g_cm3 or 1.24) / 1000.0
-            idiag = np.diag(np.asarray(mesh.moment_inertia, dtype=float)) * rho
-            inertia = (
-                [float(max(val, 0.25 * b)) for val, b in zip(idiag, box_i)]
-                if np.all(np.isfinite(idiag)) and np.all(idiag > 1e-3)
-                else box_i
-            )
-        else:
-            inertia = box_i
-    except Exception:
-        inertia = box_i
+    slab = max(body.mass, 0.1) * ((ext**2).sum() - ext**2) / 12
+    inertia = np.maximum(np.diag(body.inertia), 0.25 * slab)
 
     try:
         hull_v = np.asarray(mesh.convex_hull.vertices, dtype=float) - com
@@ -270,6 +271,17 @@ def _page_language(project: Path, report_lang: str | None, texts) -> str:
     from .live import Live, resolve_language
 
     return resolve_language(explicit=report_lang, session=Live(project).language(), texts=texts)
+
+
+def _sliders(params: dict, settings: dict) -> list[dict]:
+    """The parameters of the shown design. A value set by hand since then is already the current one."""
+    by_hand = settings.get("params", {})
+    pinned = set(settings.get("pinned", by_hand)) & by_hand.keys()
+    keep = ("label", "unit", "min", "max", "step", "integer")
+    return [
+        {"key": key, **{name: spec[name] for name in keep}, "value": by_hand[key] if key in pinned else spec["value"]}
+        for key, spec in params.items()
+    ]
 
 
 def _step_text(step) -> str:
@@ -347,251 +359,176 @@ def _board_counts(project: Path) -> dict | None:
     return {key: len(re.findall(rf'"type"\s*:\s*"{kind}"', text)) for key, kind in (("traces", "pcb_trace"), ("vias", "pcb_via"))}
 
 
-def _collect_scene_data(
-    project: Path,
-    live_server: bool = False,
-    *,
-    version_dir: Path | None = None,
-    version_name: str | None = None,
-    extra_meshes: dict | None = None,
-    force_source: bool = False,
-    default_tab: str | None = None,
-):
+def _rounded(values, digits=2):
+    return [round(float(x), digits) for x in values]
+
+
+def _shown_part(info: dict, ops: list, max_faces: int = PART_FACES) -> dict:
+    mesh, grams = info["mesh"], info.get("solidGrams")
+    if grams is None:
+        grams = float(info.get("volume", 0.0)) / 1000 * info["density"]
+    return {
+        **{key: info[key] for key in ("id", "label", "color", "process", "material", "motion")},
+        **{key: info.get(key) for key in ("bed", "placement")},
+        "mass_g": round(float(grams), 1),
+        "explode": _rounded(info["explode"], 1),
+        "note": info.get("note", ""),
+        "ops": ops[-12:],
+        **_rigid_body_props(info),
+        **_pack_mesh_b64(mesh.vertices, mesh.faces, max_faces),
+    }
+
+
+def _robot_tree(scene: dict) -> dict | None:
+    """The joints of a robot. A draft whose joints do not fit together yet is still shown, without them."""
+    try:
+        return robot_tree_summary(scene)
+    except ValueError:
+        return None
+
+
+def _shown_study(index: int, study: dict, field: Path, part: dict) -> dict:
+    """A strength study. With its `basis` the page computes every load by itself, one of an older release has one fixed field."""
+    with np.load(str(field)) as data:
+        npz = {key: data[key] for key in data.files}
+    stress = np.asarray(npz["stress"], np.float32)
+    used, inv = np.unique(npz["faces"].ravel(), return_inverse=True)
+    vertices, faces = np.asarray(npz["vertices"], np.float32)[used], inv.reshape(-1, 3).astype(np.uint32)
+    edges = _extract_crease_edges(vertices, faces, angle_deg=30.0)
+    judged = strength(part["material"], study["peak"], study["p95"])
+    if "q" in npz and "loadOriginMm" in study:
+        lists = {"mesh": pack_mesh(npz), "basis": pack_basis(npz["q"], npz["unitDisp"]), **{key: study.get(key) for key in LOAD_CASE}}
+    else:
+        use_u16 = len(vertices) < 65535
+        lists = {
+            "vb": _b64(vertices.ravel(), "<f4"),
+            "db": _b64(npz["disp"][used].ravel(), "<f4"),
+            "fb": _b64(faces.ravel(), "<u2" if use_u16 else "<u4"),
+            "fi": 2 if use_u16 else 4,
+            "sb": _b64(stress.ravel(), "<f4"),
+        }
+    return {
+        "id": f"study-{index}",
+        "label": study.get("label", f"Stress {index}"),
+        "partId": part["id"],
+        "partLabel": part["label"],
+        "material": part["material"],
+        **judged,
+        "ja": {**(study.get("ja") or {}), **judged["ja"]},
+        "peak": round(study["peak"], 2),
+        "surfacePeak": round(float(stress.max()), 2),
+        "p95": round(study["p95"], 2),
+        "fixedFace": study.get("fixed", ""),
+        "loadedFace": study.get("loaded", ""),
+        "displacement": round(study.get("displacement", 0.0), 3),
+        "force": _rounded(study.get("force", [0, 0, 0])),
+        "young": round(study.get("young", 0)),
+        "poisson": round(study.get("poisson", 0.35), 2),
+        "elements": study.get("elements", 0),
+        "peakPt": _rounded(vertices[faces[int(stress.argmax())]].mean(axis=0)),
+        **{key: _rounded(npz[key]) if key in npz else None for key in ("fixedCenter", "loadCenter")},
+        **lists,
+        "eb": _b64(edges, "<f4"),
+        "ec": int(len(edges) // 3),
+    }
+
+
+def _downloads(version: Path, report: dict, hint: str) -> list[dict]:
+    """The published files: print plates, the kit, cut parts, CAD and documents."""
+    files, found = version / "files", []
+
+    def add(path, label, group, desc):
+        found.append({"path": path, "url": f"/download/{path}", "label": label, "group": group, "desc": desc})
+
+    plates = sorted(files.glob("plate-*.3mf"))
+    for i, plate in enumerate(plates, 1):
+        add(f"files/{plate.name}", f"Print Plate {i} (3MF)" if len(plates) > 1 else "3MF Print Plate", "print", hint)
+    cut_files = _cut_downloads(files, report.get("parts", []))
+    if (version / "kit.zip").is_file():
+        counts = ((len(plates), "plate"), (len([*files.glob("parts/*.stl")]), "STL"), (len({d["part"] for d in cut_files}), "cut part"))
+        add("kit.zip", "Complete Kit (ZIP)", "print", ", ".join([*(_count(n, noun) for n, noun in counts if n), "STEP, BOM & guide"]))
+    found += cut_files
+    for name, label, group, desc in (
+        ("assembly.step", "CAD Assembly (STEP)", "cad", "Exact B-Rep solids for Fusion, FreeCAD & SolidWorks"),
+        ("model.glb", "3D Mesh (GLB)", "cad", "Web, Blender & AR viewer mesh"),
+        ("make.md", "Build Guide (Markdown)", "docs", "Printable assembly instructions & checklists"),
+        ("bom.csv", "Parts & Shopping List (CSV)", "docs", "Quantities, materials & hardware table"),
+    ):
+        if (files / name).is_file():
+            add(f"files/{name}", label, group, desc)
+    return found
+
+
+def _collect_scene_data(project: Path, live_server: bool = False, **source):
+    """Everything the page shows. `source` goes to `scene.load`: which version, or design.py as it is now."""
     from .exports import shopping_list
     from .pcb_gen import order_state
     from .printers import plate_hint
-    from .scene import load as load_scene
     from .studio_tools import board_summary, circuit_summary, firmware_summary, sculta_source
 
     project = Path(project).resolve()
     # Before anything is read: after a change in between, the page counts as old and offers to reload.
     shown_revision = revision(project)
-    loaded = load_scene(
-        project,
-        version_dir=version_dir,
-        version_name=version_name,
-        extra_meshes=extra_meshes,
-        include_reference_from_source=False,
-        force_source=force_source,
-    )
-    ver = loaded["version_dir"]
-    report = loaded["report"]
+    loaded = load_scene(project, physics=False, **source)
+    ver, report, params = loaded["version_dir"], loaded["report"], loaded["report"].get("params") or {}
     live_ops = _collect_live_ops(project)
-    parts_data = []
-    studies_data = []
-    title = report.get("title", project.name)
-    summary = report.get("summary", "")
-    size = [round(float(x), 1) for x in report.get("size", [0, 0, 0])]
-    checks = report.get("checks", [])
-    steps = report.get("steps", [])
-    supplies = report.get("supplies", [])
-    notes = report.get("notes", [])
-    driver = report.get("driver")
-    params = report.get("params") or {}
     print_warnings = [str(w) for w in report.get("printWarnings") or []]
     print_hints = list(report.get("printHints") or [])
-    machine_bed = [float(x) for x in report["bed"]] if report.get("bed") else [256.0, 256.0, 256.0]
-    machine_name = (
-        report["machine"].get("name", "Bambu Lab P1S")
-        if isinstance(report.get("machine"), dict)
-        else "Bambu Lab P1S"
-    )
-    resolved_version = loaded["version"] or "live"
-    if ver is not None:
-        shown_revision = resolved_version
-    shown_design = _shown_design(project, shown_revision, force_source)
+    shown_revision = loaded["version"] or shown_revision
+    shown_design = _shown_design(project, shown_revision, source.get("force_source", False))
     last_phys = _last_physics(project / "try_physics.json")
     ext_traj = load_trajectory(project)
-    downloads = []
-
-    for info in loaded["parts"]:
-        mesh = info["mesh"]
-        density = float(info.get("density") or 1.24)
-        mass_g = info.get("solidGrams")
-        if mass_g is None:
-            mass_g = (float(info.get("volume", 0.0)) / 1000.0) * density
-        rb = _rigid_body_props(mesh, density)
-        parts_data.append(
-            {
-                "id": info["id"],
-                "label": info.get("label", info["id"]),
-                "color": info.get("color", "#247572"),
-                "process": info.get("process", "print"),
-                "material": info.get("material", "PLA"),
-                "mass_g": round(float(mass_g), 1),
-                "explode": [round(float(x), 1) for x in info.get("explode", [0, 0, 0])],
-                "motion": info.get("motion") or {},
-                "bed": info.get("bed"),
-                "placement": info.get("placement"),
-                "note": info.get("note", ""),
-                "ops": live_ops.get(info["id"], [])[-12:],
-                **rb,
-                **_pack_mesh_b64(mesh.vertices, mesh.faces),
-            }
-        )
-
+    budgets = _display_budgets([len(info["mesh"].faces) for info in loaded["parts"]])
+    parts = {info["id"]: _shown_part(info, live_ops.get(info["id"], []), most) for info, most in zip(loaded["parts"], budgets)}
+    studies, downloads = [], []
     if ver is not None:
-        # Available downloadable files (ALL plates + purpose descriptions + JLCPCB pack if present)
-        files_dir = ver / "files"
-        plates_found = sorted(files_dir.glob("plate-*.3mf"))
-        stl_parts = sorted((files_dir / "parts").glob("*.stl")) if (files_dir / "parts").is_dir() else []
-        for idx_p, pf in enumerate(plates_found, 1):
-            lbl = f"Print Plate {idx_p} (3MF)" if len(plates_found) > 1 else "3MF Print Plate"
-            downloads.append({
-                "path": f"files/{pf.name}",
-                "url": f"/download/files/{pf.name}",
-                "label": lbl,
-                "group": "print",
-                "desc": plate_hint(print_hints, print_warnings),
-            })
-        cut_files = _cut_downloads(files_dir, report.get("parts", []))
-        if (ver / "kit.zip").is_file():
-            made = [
-                _count(number, noun)
-                for number, noun in (
-                    (len(plates_found), "plate"),
-                    (len(stl_parts), "STL"),
-                    (len({d["part"] for d in cut_files}), "cut part"),
-                )
-                if number
-            ]
-            downloads.append({
-                "path": "kit.zip",
-                "url": "/download/kit.zip",
-                "label": "Complete Kit (ZIP)",
-                "group": "print",
-                "desc": ", ".join([*made, "STEP, BOM & guide"]),
-            })
-        downloads += cut_files
-        for rel, label, group, desc in (
-            ("assembly.step", "CAD Assembly (STEP)", "cad", "Exact B-Rep solids for Fusion, FreeCAD & SolidWorks"),
-            ("model.glb", "3D Mesh (GLB)", "cad", "Web, Blender & AR viewer mesh"),
-            ("make.md", "Build Guide (Markdown)", "docs", "Printable assembly instructions & checklists"),
-            ("bom.csv", "Parts & Shopping List (CSV)", "docs", "Quantities, materials & hardware table"),
-        ):
-            if (files_dir / rel).is_file():
-                downloads.append({"path": f"files/{rel}", "url": f"/download/files/{rel}", "label": label, "group": group, "desc": desc})
-
-        part_mat_map = {p["id"]: p["material"] for p in parts_data}
-        part_label_map = {p["id"]: p["label"] for p in parts_data}
-        for idx, st in enumerate(report.get("studies", []), 1):
-            npz_path = files_dir / f"study-{idx:02d}.npz"
-            if not npz_path.is_file():
-                continue
-            npz = np.load(str(npz_path))
-            verts = np.asarray(npz["vertices"], dtype=np.float32)
-            faces = np.asarray(npz["faces"], dtype=np.uint32)
-            disp = np.asarray(npz["disp"], dtype=np.float32)
-            stress = np.asarray(npz["stress"], dtype=np.float32)
-            used, inv = np.unique(faces.ravel(), return_inverse=True)
-            s_verts = verts[used]
-            s_disp = disp[used]
-            s_faces = inv.reshape(-1, 3).astype(np.uint32)
-            edges = _extract_crease_edges(s_verts, s_faces, angle_deg=30.0)
-
-            peak_idx = int(np.argmax(stress)) if len(stress) else 0
-            peak_pt = s_verts[s_faces[peak_idx]].mean(axis=0).tolist() if len(s_faces) else [0, 0, 0]
-            mat_name = part_mat_map.get(st.get("id", ""), "PLA")
-            yield_est = YIELD_MPA.get(mat_name.upper(), 42.0)
-            p95_val = max(float(st.get("p95", 0.0)), 1e-4)
-            peak_val = max(float(st.get("peak", 0.0)), 1e-4)
-            surface_peak = round(float(np.max(stress)), 2) if len(stress) else round(peak_val, 2)
-            # The peak decides. The filtered stress leaves single hot corners of the mesh out and is only a reference.
-            filtered_stress = max(p95_val, peak_val * 0.72)
-            peak_sf = yield_est / peak_val
-            filtered_sf = yield_est / filtered_stress
-            peak_pct_strength = round(min(999.0, (peak_val / yield_est) * 100.0), 1)
-            target_sf = 2.0
-            straddles_target = filtered_sf >= target_sf > peak_sf
-            use_u16 = len(s_verts) < 65535
-            studies_data.append(
-                {
-                    "id": f"study-{idx}",
-                    "label": st.get("label", f"Stress {idx}"),
-                    "partId": st.get("id", ""),
-                    "partLabel": part_label_map.get(st.get("id", ""), st.get("id", "")),
-                    "material": mat_name,
-                    "yieldMpa": yield_est,
-                    "targetSf": target_sf,
-                    "safetyFactor": round(peak_sf, 2),
-                    "filteredSafetyFactor": round(filtered_sf, 2),
-                    "filteredStress": round(filtered_stress, 2),
-                    "peakPctStrength": peak_pct_strength,
-                    "straddlesTarget": straddles_target,
-                    "peak": round(peak_val, 2),
-                    "surfacePeak": surface_peak,
-                    "p95": round(p95_val, 2),
-                    "fixedFace": st.get("fixed", ""),
-                    "loadedFace": st.get("loaded", ""),
-                    "displacement": round(float(st.get("displacement", 0.0)), 3),
-                    "force": [round(float(x), 2) for x in st.get("force", [0, 0, 0])],
-                    "young": round(float(st.get("young", 0.0)), 0),
-                    "poisson": round(float(st.get("poisson", 0.35)), 2),
-                    "elements": int(st.get("elements", 0)),
-                    "peakPt": [round(float(x), 2) for x in peak_pt],
-                    "fixedCenter": [round(float(x), 2) for x in npz["fixedCenter"].tolist()]
-                    if "fixedCenter" in npz
-                    else None,
-                    "loadCenter": [round(float(x), 2) for x in npz["loadCenter"].tolist()]
-                    if "loadCenter" in npz
-                    else None,
-                    "vb": _b64(s_verts.ravel(), "<f4"),
-                    "db": _b64(s_disp.ravel(), "<f4"),
-                    "fb": _b64(s_faces.ravel(), "<u2" if use_u16 else "<u4"),
-                    "fi": 2 if use_u16 else 4,
-                    "sb": _b64(stress.ravel(), "<f4"),
-                    "eb": _b64(edges, "<f4"),
-                    "ec": int(len(edges) // 3),
-                }
-            )
-
-    lang = _page_language(
-        project,
-        report.get("lang"),
-        [title, summary, *(p["label"] for p in parts_data), *(p.get("label") for p in params.values()),
-         *(_step_text(s) for s in steps)],
-    )
-    pcb = board_summary(project)
-    circuit = circuit_summary(project)
-    if ver is not None and (project / "pcb_mfg" / "jlcpcb_order_pack.zip").is_file():
-        # Its words and the name it is saved under come from `order`, which can change while the page is open.
-        downloads.append({"path": "pcb_mfg/jlcpcb_order_pack.zip", "url": "/artifact/pcb_mfg/jlcpcb_order_pack.zip",
-                          "group": "pcb"})
+        downloads = _downloads(ver, report, plate_hint(print_hints, print_warnings))
+        for i, study in enumerate(report.get("studies", []), 1):
+            field = ver / f"files/study-{i:02d}.npz"
+            if field.is_file() and study.get("id") in parts:
+                studies.append(_shown_study(i, study, field, parts[study["id"]]))
+        if (project / "pcb_mfg" / "jlcpcb_order_pack.zip").is_file():
+            # Its words and the name it is saved under come from `order`, which can change while the page is open.
+            downloads.append({"path": "pcb_mfg/jlcpcb_order_pack.zip", "url": "/artifact/pcb_mfg/jlcpcb_order_pack.zip",
+                              "group": "pcb"})  # fmt: skip
+    texts = [loaded["title"], report.get("summary"), *(p["label"] for p in parts.values()),
+             *(p.get("label") for p in params.values()), *map(_step_text, loaded["steps"])]  # fmt: skip
     return {
-        "title": title,
-        "lang": lang,
-        "summary": summary,
-        "projectId": hashlib.sha256(str(project.resolve()).encode("utf-8")).hexdigest()[:16],
-        "version": resolved_version,
+        "title": loaded["title"],
+        "lang": _page_language(project, report.get("lang"), texts),
+        **{key: report.get(key) or empty for key, empty in (("summary", ""), ("checks", []), ("supplies", []), ("notes", []))},
+        "projectId": hashlib.sha256(str(project).encode("utf-8")).hexdigest()[:16],
+        "version": loaded["version"] or "live",
         "t3BuildVersion": __version__,
         "revision": shown_revision,
-        "size": size,
-        "checks": checks,
-        "steps": steps,
-        "supplies": supplies,
-        "notes": notes,
-        "driver": driver,
+        "size": _rounded(report.get("size", [0, 0, 0]), 1),
+        "steps": loaded["steps"],
+        "params": _sliders(params, saved_settings(project) if live_server else {}),
+        "driver": loaded["driver"],
         "mechanismLinks": _mechanism_links(loaded),
-        "machine": {"name": machine_name, "bed": machine_bed},
+        "robotTree": _robot_tree(loaded),
+        "machine": {"name": (report.get("machine") or {}).get("name", "Bambu Lab P1S"), "bed": report.get("bed") or [256.0] * 3},
         "downloads": downloads,
         "printWarnings": print_warnings,
         "printHints": print_hints,
-        "shopping": shopping_list(report.get("parts") or parts_data, supplies),
+        "shopping": shopping_list(report.get("parts") or [*parts.values()], report.get("supplies", [])),
         "liveServer": live_server,
-        "parts": parts_data,
-        "studies": studies_data,
+        "parts": [*parts.values()],
+        "studies": studies,
+        "verdicts": {key: {"en": str(say), "ja": say.ja} for key, say in VERDICTS.items()},
         "physics": last_phys,
         "physicsStale": _is_stale(last_phys, shown_design),
+        # Pages of design.py itself and of a version that is being made have nothing left to build.
+        "unbuiltEdits": not any(source.values()) and unbuilt_source_edits(project),
         "externalTrajectory": ext_traj,
         "externalTrajectoryStale": _is_stale(ext_traj, shown_design),
-        "pcbSpec": pcb,
+        "pcbSpec": board_summary(project),
         "order": order_state(project),
         "boardCounts": _board_counts(project),
         "boardImages": {} if live_server else _board_images(project),
         "sculta": sculta_source(project),
-        "circuit": circuit,
+        "circuit": circuit_summary(project),
         "firmware": firmware_summary(project),
-        **({"defaultTab": default_tab} if default_tab else {}),
     }
 
 
@@ -602,6 +539,7 @@ HTML_SHELL = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:,">
 <title>@@TITLE@@</title>
+<script>globalThis.DATA = {}; // before anything large, so that whoever asks while the page loads hears "not yet" and no error</script>
 <style>
 @@STUDIO_CSS@@</style>
 </head>
@@ -681,7 +619,10 @@ HTML_SHELL = """<!doctype html>
 </div>
 
 <script id="scene-data" type="application/json">@@DATA@@</script>
-<script id="hand-mesh" type="application/json">@@HAND_MESH@@</script>
+<script id="scene-lists" type="application/octet-stream">@@LISTS@@</script>
+<script id="hand-mesh" type="application/octet-stream">@@HAND_MESH@@</script>
+<script id="studio-js" type="application/octet-stream">@@STUDIO_GZ@@</script>
+<script id="t3-kernel-wasm" type="application/octet-stream">@@KERNEL_WASM@@</script>
 @@EXTRA_SCRIPTS@@<script>
 @@STUDIO_JS@@
 </script>
@@ -690,53 +631,83 @@ HTML_SHELL = """<!doctype html>
 """
 
 
-def _studio_template() -> str:
+# Unpacks the page and starts the kernel first, so that the Studio can call it from its first line on.
+BOOT_JS = """(async () => {
+  // An open document inside the page holds back its `load` event. Whoever waits for `load`, such as a tool that takes
+  // a picture, then sees the finished page.
+  const hold = Object.assign(document.createElement('iframe'), { hidden: true }), nonce = document.currentScript.nonce;
+  document.body.append(hold); hold.contentDocument?.open();
+  const el = id => document.getElementById(id);
+  const unzip = id => new Response(new Blob([Uint8Array.from(atob(el(id).textContent.trim()), c => c.charCodeAt(0))]).stream().pipeThrough(new DecompressionStream('gzip')));
+  const run = js => document.body.append(Object.assign(document.createElement('script'), { nonce, textContent: js }));
+  try {
+    const [lists, hand, scripts] = await Promise.all([unzip('scene-lists').arrayBuffer(), unzip('hand-mesh').text(), unzip('studio-js').json()]);
+    el('hand-mesh').textContent = hand;
+    run(scripts.kernel);
+    globalThis.T3Boot = { lists, kernel: Boolean(await globalThis.T3Kernel?.ready) };
+    run(scripts.studio);
+    await T3Boot.studies;
+  } catch (error) {
+    el('stage').append(Object.assign(document.createElement('p'), { textContent: `T3 Build could not start: ${error.message}`, style: 'padding:32px' }));
+    throw error;
+  } finally { hold.contentDocument?.close(); hold.remove(); }
+})();"""
+
+
+def _studio_scripts() -> dict:
+    """The kernel bridge runs on its own first. All other files are one script and see each other's constants."""
     read = lambda name: (PANELS / name).read_text(encoding="utf-8")
-    css = read("studio.css") + read("panels.css") + "\n"
-    js = (
-        "".join(read(name) for name in STUDIO_JS_BEFORE_HAND)
-        + "".join(read(name) for name in HAND_JS) + "\n"
-        + "".join(read(name) for name in STUDIO_JS_AFTER_HAND)
-        + read("panels.js") + "\n"
-        + "".join(read(name) for name in STUDIO_JS_BOOT)
-    )
-    return HTML_SHELL.replace("@@STUDIO_CSS@@", css).replace("@@STUDIO_JS@@", js)
+    names = [*STUDIO_JS_BEFORE_HAND, *HAND_JS, *STUDIO_JS_AFTER_HAND, "panels.js", *STUDIO_JS_BOOT]
+    return {"kernel": "".join(read(n) for n in names if n == "kernel.js"), "studio": "\n".join(read(n) for n in names if n != "kernel.js")}
 
 
-HTML_TEMPLATE = _studio_template()
+def _studio_template(js: str) -> str:
+    css = "".join((PANELS / name).read_text(encoding="utf-8") for name in ("studio.css", "panels.css"))
+    return HTML_SHELL.replace("@@STUDIO_CSS@@", css + "\n").replace("@@STUDIO_JS@@", js)
 
 
-def render_html(
-    project: Path,
-    *,
-    full_viewport: bool = False,
-    live_server: bool = False,
-    version_dir: Path | None = None,
-    version_name: str | None = None,
-    extra_meshes: dict | None = None,
-    extra_scripts: str = "",
-    force_source: bool = False,
-    default_tab: str | None = None,
-):
-    project = Path(project).resolve()
-    data = _collect_scene_data(
-        project,
-        live_server=live_server,
-        version_dir=version_dir,
-        version_name=version_name,
-        extra_meshes=extra_meshes,
-        force_source=force_source,
-        default_tab=default_tab,
-    )
-    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
+HTML_TEMPLATE = _studio_template("".join(_studio_scripts().values()))
+
+
+@lru_cache(maxsize=8)
+def _zipped(raw: bytes) -> str:
+    return base64.b64encode(gzip.compress(raw, 9, mtime=0)).decode("ascii")
+
+
+LISTS = ("vb", "db", "fb", "sb", "eb")  # keys of `_pack_mesh_b64` and `_shown_study`
+
+
+def _without_lists(data: dict) -> tuple[dict, bytes]:
+    """The scene without its meshes, and all of these in one block. Each key keeps [from, bytes]."""
+    block = bytearray()
+
+    def moved(item):
+        kept = dict(item)
+        for key in LISTS:
+            if key in item:
+                raw = base64.b64decode(item[key])
+                kept[key] = [len(block), len(raw)]
+                block.extend(raw + bytes(-len(raw) % 4))  # typed arrays start at multiples of 4
+        return kept
+
+    return {**data, **{group: [moved(item) for item in data[group]] for group in ("parts", "studies")}}, bytes(block)
+
+
+def render_html(project: Path, *, full_viewport: bool = False, live_server: bool = False, extra_scripts: str = "", **source):
+    data = _collect_scene_data(project, live_server, **source)
+    light, lists = _without_lists(data)
+    raw = json.dumps(light, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
     if not live_server:
         # Offline/inline HTML embeds SVG previews as base64 in DATA.boardImages and never hits the local server.
         # Escaping `/artifact/` prevents host inline renderers (such as T3 Code's html_render) from mistaking
         # server URLs inside the JSON payload for missing local image paths.
         raw = raw.replace('"/artifact/', r'"\u002fartifact\u002f')
     page = (
-        _studio_template()
-        .replace("@@HAND_MESH@@", (PANELS / "hand_mesh.json").read_text(encoding="utf-8").strip())
+        _studio_template(BOOT_JS)
+        .replace("@@LISTS@@", _zipped(lists))
+        .replace("@@HAND_MESH@@", _zipped((PANELS / "hand_mesh.json").read_bytes().strip()))
+        .replace("@@STUDIO_GZ@@", _zipped(json.dumps(_studio_scripts(), ensure_ascii=False).encode("utf-8")))
+        .replace("@@KERNEL_WASM@@", _zipped((PANELS / "t3_kernel.wasm").read_bytes()))
         .replace("@@TITLE@@", html_lib.escape(data["title"]))
         .replace("@@LANG@@", data["lang"])
         .replace("@@BODY_BG@@", "#111110" if full_viewport else "transparent")

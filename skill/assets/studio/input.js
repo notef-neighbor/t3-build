@@ -27,6 +27,7 @@ function getEye() {
   const cp=Math.cos(cam.pitch), sp=Math.sin(cam.pitch);
   return [cam.target[0]+cam.dist*cp*Math.cos(cam.yaw), cam.target[1]+cam.dist*cp*Math.sin(cam.yaw), cam.target[2]+cam.dist*sp];
 }
+const cameraVp = (w, h) => M4.mul(M4.persp(FOV, w / Math.max(h, 1), 0.5, Math.max(radius * 50, cam.dist * 4)), M4.lookAt(getEye(), cam.target, [0,0,1]));
 function setView(v, targetOverride = null, distOverride = null) {
   cam.goal = null;
   const cssW = canvas.clientWidth || window.innerWidth || 1000;
@@ -63,11 +64,11 @@ const FIT_WIDTH = 0.9;
 function fitWidth() {
   const cssW = canvas.clientWidth || window.innerWidth || 1000, cssH = canvas.clientHeight || window.innerHeight || 640;
   if (cssW >= cssH || (activeTab === 'build' && buildMode === 'bed')) return;
-  const st = activeStudy(), rest = M4.ident();
-  const bodies = st ? [[st.v, rest]] : activeTab === 'build' ? assembledBodies()
+  const st = activeStudy();
+  const bodies = st ? [[studyPart(st).v, M4.ident()]] : activeTab === 'build' ? assembledBodies()
     : DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).map(p => [p.v, partMatrix(p)]);
   const span = () => {
-    const vp = M4.mul(M4.persp(FOV, cssW / cssH, 0.5, Math.max(radius * 50, cam.dist * 4)), M4.lookAt(getEye(), cam.target, [0,0,1]));
+    const vp = cameraVp(cssW, cssH);
     let half = 0;
     for (const [v, m] of bodies) {
       const mvp = M4.mul(vp, m);
@@ -102,8 +103,8 @@ let framed = { cam: '', area: '', width: 0 };
 const camKey = () => [cam.dist, ...cam.target].map(x => x.toFixed(3)).join();
 // What has to stay visible: a study, the parts of the tab, and in Try it also where a drawer ends up.
 function shownBodies() {
-  const st = activeStudy(), rest = M4.ident();
-  if (st) return [[st.v, rest]];
+  const st = activeStudy();
+  if (st) return [[studyPart(st).v, M4.ident()]];
   if (activeTab === 'build') return buildMode === 'bed' ? printParts.map(p => [p.v, bedMatrix(p)]) : assembledBodies();
   if (activeTab === 'try' && extReplay.on) return extBodies();
   const bodies = DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).map(p => [p.v, partMatrix(p)]);
@@ -130,12 +131,12 @@ function frameAroundPanel(only = null) {
   const area = freeArea(), { left, top, right, bottom } = area, cssW = canvas.clientWidth, cssH = canvas.clientHeight;
   framed = { cam: camKey(), area: JSON.stringify(area), width: cssW };
   const slides = DATA.parts.some(p => slideLen(p.motion) > 0), still = activeTab === 'try' && !slides && !only && !area.open;
-  if ((still && !hasMech) || right - left < 120 || bottom - top < 60) return;
+  if ((still && !hasMech && !robotTree) || right - left < 120 || bottom - top < 60) return;
   // On a wide stage setView() composes the printer and the workbench beside the panel.
   if (activeTab === 'build' && cssW >= WIDE_STAGE) return;
   const bodies = only || shownBodies();
   const box = () => {
-    const vp = M4.mul(M4.persp(FOV, cssW / cssH, 0.5, Math.max(radius * 50, cam.dist * 4)), M4.lookAt(getEye(), cam.target, [0,0,1]));
+    const vp = cameraVp(cssW, cssH);
     let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
     for (const [v, m] of bodies) {
       const mvp = M4.mul(vp, m);
@@ -230,13 +231,13 @@ function partMatrix(p) {
       const pose = mj.state.poses[p.id];
       return pose ? M4.fromPose(pose.origin, pose.quat) : M4.translate(0, 0, mj.info.zShiftMm || 0);
     }
+    if (robotTree) return M4.mul(M4.translate(0, 0, deskShift), robotMatrix(p));
     if (hasMech) return M4.mul(M4.translate(0, 0, deskShift), motionTransform(p.motion, mech.t));
-    const body = sim.bodies.find(b => b.parts.includes(p));
-    return body ? M4.fromPose(bodyCadOrigin(body), body.quat) : M4.translate(0, 0, deskShift);
+    return sim.body && looseParts.includes(p) ? M4.fromPose(sim.body.origin, sim.body.quat) : M4.translate(0, 0, deskShift);
   }
   // Editor / Firmware / Circuit / PCB
   const ex = p.explode || [0,0,0];
-  let m = M4.mul(M4.translate(ex[0]*explodeAmt, ex[1]*explodeAmt, ex[2]*explodeAmt), motionTransform(p.motion, mech.t));
+  let m = M4.mul(M4.translate(ex[0]*explodeAmt, ex[1]*explodeAmt, ex[2]*explodeAmt), robotTree ? robotMatrix(p) : motionTransform(p.motion, mech.t));
   if (typeof fwLive !== 'undefined' && fwLive.pressedBtns[p.id]) {
     m = M4.mul(M4.translate(0, 0, -0.85), m);
   }
@@ -246,42 +247,35 @@ function partMatrix(p) {
 // A strength tab shows nothing but its own mesh, so nothing else can be meant. The ray meets the mesh as it is drawn,
 // bent, and the place is given on the part as it was designed.
 function pickStudy(st, { ro, rd, fwd }) {
-  const bend = bendScale(st), at = (i, k) => st.v[i+k] + st.d[i+k] * bend;
+  const model = getStressGpu(st);
+  if (!model) return null;
+  const { rest, bent } = model, corner = (list, i, j) => [list[i + j * 3], list[i + j * 3 + 1], list[i + j * 3 + 2]];
   let best = null;
-  for (let i=0;i<st.f.length;i+=3) {
-    const [a, b, c] = [0,1,2].map(j => { const n = st.f[i+j]*3; return [at(n,0), at(n,1), at(n,2)]; });
-    const t = rayTri(ro, rd, a, b, c);
-    if (t !== null && (!best || t < best.t)) best = { tri: i, t, a, b, c };
+  for (let i = 0; i < bent.length; i += 9) {
+    const [a, b, c] = [0, 1, 2].map(j => corner(bent, i, j)), t = rayTri(ro, rd, a, b, c);
+    if (t === null || (best && t >= best.t)) continue;
+    const hitWorld = V3.add(ro, V3.scale(rd, t));
+    if (section.on && V3.dot(section.normal, hitWorld) > section.d) continue;
+    const e1 = V3.sub(b, a), e2 = V3.sub(c, a), n = V3.cross(e1, e2), nn = V3.dot(n, n), w = V3.sub(hitWorld, a);
+    const v = V3.dot(V3.cross(w, e2), n) / nn, u = V3.dot(V3.cross(e1, w), n) / nn, share = [1 - v - u, v, u];
+    best = { tri: i / 3, t, hitWorld, hitCad: share.reduce((sum, x, j) => V3.add(sum, V3.scale(corner(rest, i, j), x)), [0, 0, 0]) };
   }
   if (!best) return null;
-  const { tri, t, a, b, c } = best, hitWorld = V3.add(ro, V3.scale(rd, t));
-  const e1 = V3.sub(b, a), e2 = V3.sub(c, a), n = V3.cross(e1, e2), nn = V3.dot(n, n), w = V3.sub(hitWorld, a);
-  const v = V3.dot(V3.cross(w, e2), n) / nn, u = V3.dot(V3.cross(e1, w), n) / nn, share = [1 - v - u, v, u];
-  const hitCad = [0,1,2].map(k => share.reduce((sum, x, j) => sum + x * st.v[st.f[tri+j]*3+k], 0));
   const part = DATA.parts.find(p => p.id === st.partId) || { id: st.partId, label: st.partLabel || st.partId };
-  return { part, tri, t, hitWorld, hitCad, depth: V3.dot(V3.sub(hitWorld, ro), fwd) };
+  return { part, ...best, depth: V3.dot(V3.sub(best.hitWorld, ro), fwd) };
 }
 function pickSurface(e, onlyMoving = false) {
   const st = activeStudy();
   if (st) return onlyMoving ? null : pickStudy(st, pointerRay(e));
-  const { ro, rd, fwd } = pointerRay(e), clip = clipHeight();
-  let best = null;
-  for (const p of DATA.parts) {
-    if (!partStyle(p) || (onlyMoving && !canGrab(p))) continue;
-    const mat = partMatrix(p);
-    const roL = invRigidPt(mat, ro), rdL = invRigidDir(mat, rd);
-    for (let i=0;i<p.f.length;i+=3) {
-      const i0=p.f[i]*3, i1=p.f[i+1]*3, i2=p.f[i+2]*3;
-      const t = rayTri(roL, rdL, [p.v[i0],p.v[i0+1],p.v[i0+2]], [p.v[i1],p.v[i1+1],p.v[i1+2]], [p.v[i2],p.v[i2+1],p.v[i2+2]]);
-      if (t !== null && (!best || t < best.t)) {
-        const hitWorld = V3.add(ro, V3.scale(rd, t));
-        if (hitWorld[2] > clip) continue;
-        best = { part: p, tri: i, t, hitWorld, hitCad: V3.add(roL, V3.scale(rdL, t)), depth: V3.dot(V3.sub(hitWorld, ro), fwd) };
-      }
-    }
-  }
-  return best;
+  if (!KERNEL_UP) return null;
+  const { ro, rd, fwd } = pointerRay(e), shown = DATA.parts.map(p => Boolean(partStyle(p)) && (!onlyMoving || canGrab(p)));
+  const hit = T3Kernel.bvhPick(ro, rd, DATA.parts.flatMap(p => [...partMatrix(p)]), shown, clipHeight());
+  return hit && { ...hit, depth: V3.dot(V3.sub(hit.hitWorld, ro), fwd) };
 }
+// Search trees make a pick a hundred times faster. One part per idle moment, so that no frame waits for them.
+const whenIdle = window.requestIdleCallback || (f => setTimeout(f, 30));
+function growTrees() { if (T3Kernel.bvhBuild() > 0) whenIdle(growTrees); }
+if (KERNEL_UP) T3Kernel.ready.then(() => { packParts(); whenIdle(growTrees); }); // after hand.js, which opens the scene in the same way
 function rayPlanePt(ro, rd, o, n) {
   const d = V3.dot(rd, n); if (Math.abs(d)<1e-4) return null;
   const s = V3.dot(V3.sub(o, ro), n) / d; return s > 0 ? V3.add(ro, V3.scale(rd, s)) : null;
@@ -306,7 +300,6 @@ function showToast(msg, ms = 2600) {
 // Pin-to-Edit popover & Freehand Sketch Stroke (P1.10)
 let pendingNote = null;
 let sketchPts = [];
-let sketchDrag = null;
 function paintSketchSvg() {
   const svg = document.getElementById('sketch-svg');
   if (!svg) return;
@@ -314,7 +307,7 @@ function paintSketchSvg() {
   const d = sketchPts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
   svg.innerHTML = `<path d="${d}" fill="none" stroke="#3b82f6" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>`;
 }
-function clearSketch() { sketchPts = []; sketchDrag = null; paintSketchSvg(); }
+function clearSketch() { sketchPts = []; paintSketchSvg(); }
 function setAnnotateMode(on) {
   editorTool = on ? 'change' : 'select';
   measurePts = [];
@@ -518,46 +511,184 @@ async function copyNote(text) {
     : T('まだ送られていません。この文をコピーしてチャットに貼ってください', 'Not sent yet. Copy this text and paste it into the chat'));
 }
 
-// Pointer interaction (mouse + single-finger orbit/grab + 2-finger pinch-zoom & pan) --------
+// Handles -----------------------------------------------------------------------------------
+// Whatever a press on the 3D view can take hold of. The first one whose `take` answers keeps the pointer until it is let go.
+//   take(e) -> g     the state of this drag, or nothing
+//   move(e, g), end(e, g)
+//   cancel(g)        a second finger came down (default: end)
+//   press(g)         where it matters, comes after `take`; a finger may still become a pinch until then
+//   on               the engine that holds g in its `grab`; it lets go by itself when it clears that
 const pointers = new Map();
-let pinch = null;
-let drag = null;
-let tryHintDismissed = false;
-let fw3dTouch = false;
-let fw3dBtnId = null;
-// A finger on the 3D gadget may be the first one of a pinch. Its press waits until the finger stays, moves or lifts.
+let held = null, pinch = null, tryHintDismissed = false;
 // 80-150 ms: shorter lets slow pinches through, longer makes a held button feel late.
 const PINCH_WAIT_MS = 120, PINCH_SLOP_PX = 6;
-let fw3dWaiting = null;
-function press3d(e, press) {
-  if (e.pointerType !== 'touch') return press();
-  fw3dWaiting = { press, x: e.clientX, y: e.clientY, timer: setTimeout(pressWaiting, PINCH_WAIT_MS) };
+const left = e => e.button === 0;
+const canPull = e => activeTab === 'try' && !tryRotateMode && !e.shiftKey && left(e);
+const maxDistance = beds => Math.max(radius * 12, activeTab === 'build' ? bedSpan * beds : 0);
+const zoomTo = (dist, beds) => { cam.goal = null; cam.dist = Math.max(radius * 0.35, Math.min(maxDistance(beds), dist)); };
+function panBy(dx, dy) {
+  const s = cam.dist * 0.002;
+  cam.target[0] += Math.sin(cam.yaw) * dx * s;
+  cam.target[1] -= Math.cos(cam.yaw) * dx * s;
+  cam.target[2] += dy * s;
 }
-function dropWaiting() {
-  const waiting = fw3dWaiting;
-  clearTimeout(waiting?.timer);
-  fw3dWaiting = null;
-  return waiting;
+// A tap or a stroke becomes a note.
+const noteHandle = {
+  take(e) {
+    if (editorTool !== 'change' || !left(e)) return;
+    // Otherwise a touch is followed by a mousedown that takes the focus from the note, and no keyboard opens.
+    e.preventDefault();
+    const r = canvas.getBoundingClientRect();
+    sketchPts = [[e.clientX - r.left, e.clientY - r.top]];
+    paintSketchSvg();
+    return { hit: pickSurface(e), drawn: false };
+  },
+  move(e, g) {
+    const r = canvas.getBoundingClientRect(), pt = [e.clientX - r.left, e.clientY - r.top], gap = p => Math.hypot(pt[0] - p[0], pt[1] - p[1]);
+    if (gap(sketchPts[0]) > 6) g.drawn = true;
+    if (g.drawn && sketchPts.length < 220 && gap(sketchPts.at(-1)) > 3) { sketchPts.push(pt); paintSketchSvg(); }
+  },
+  end(e, g) {
+    const stroke = g.drawn && sketchPts.length > 2 ? [...sketchPts] : null;
+    if (!stroke) clearSketch();
+    if (stroke || g.hit) openNotePop(e, g.hit, stroke);
+  },
+  cancel: clearSketch,
+};
+const measureHandle = {
+  take(e) {
+    const hit = isModelTab() && editorTool === 'measure' && left(e) && pickSurface(e);
+    if (!hit) return;
+    if (measurePts.length >= 2) measurePts = [];
+    measurePts.push(hit.hitWorld);
+    if (measurePts.length === 2) showToast(`Distance: ${V3.len(V3.sub(measurePts[1], measurePts[0])).toFixed(2)} mm`);
+    renderDock();
+    return {};
+  },
+};
+// The touchscreen and the buttons of the 3D gadget drive the running firmware.
+const screenPoint = hit => {
+  if (!screenQuad || hit?.part.id !== screenPart?.id) return null;
+  const at = (x, a, b, n) => Math.max(0, Math.min(n, Math.round((x - a) / Math.max(b - a, 1e-3) * n)));
+  return { x: at(hit.hitCad[0], screenQuad.ax, screenQuad.bx, 239), y: 159 - at(hit.hitCad[1], screenQuad.ay, screenQuad.by, 159) };
+};
+const touchScreen = (at, down, checkElectrical = true) => {
+  Object.assign(fwLive, { touchX: at.x, touchY: at.y, touchDown: Boolean(down) });
+  stepFirmwareLive({ touch: { ...at, down }, checkElectrical });
+};
+const pressButton = (id, down) => { fwLive.pressedBtns[id] = down; stepFirmwareLive({ buttons: { [id]: down }, checkElectrical: true }); };
+const gadgetHandle = {
+  take(e) {
+    if (!(activeTab === 'firmware' || (activeTab === 'try' && tools.fwCompiled && !tryRotateMode)) || editorTool !== 'select' || e.shiftKey || !left(e)) return;
+    const hit = pickSurface(e), at = screenPoint(hit);
+    return at ? { at } : /^btn_/i.test(hit?.part.id) ? { id: hit.part.id } : null;
+  },
+  press(g) { if (g.at) touchScreen(g.at, 1); else { playClick(); pressButton(g.id, 1); } },
+  move(e, g) {
+    const at = g.at && screenPoint(pickSurface(e));
+    if (at) touchScreen(g.at = at, 1, false);
+  },
+  end(e, g) { if (g.at) touchScreen(g.at, 0); else pressButton(g.id, 0); },
+};
+// Live MuJoCo: the engine pulls the part towards the pointer.
+const partHandle = {
+  on: mj,
+  take(e) {
+    const hit = canPull(e) && mj.on && pickSurface(e, true);
+    if (!hit) return;
+    const turning = mj.state.mode === 'mechanism' && hit.part.motion?.degrees;
+    sendCmd({ cmd: 'grab_start', part: hit.part.id, world_mm: hit.hitWorld });
+    clearInterval(mj.grabTimer);
+    mj.grabTimer = setInterval(() => { if (mj.grab) sendCmd({ cmd: 'grab_move', target_mm: mj.grab.target }); }, GRAB_REPEAT_MS);
+    return { part: hit.part, hit, depth: hit.depth, start: [...hit.hitWorld], axis: turning ? V3.norm(hit.part.motion.axis || [0,0,1]) : null, target: [...hit.hitWorld] };
+  },
+  move(e, g) { g.target = grabTarget(e, g); sendCmd({ cmd: 'grab_move', target_mm: g.target }); },
+  end() { sendCmd({ cmd: 'grab_end' }); dropGrab(); },
+};
+// Offline mechanism: the pointer turns or slides the drive itself. t: 0 to 1 along its way.
+const driveHandle = {
+  on: mech,
+  take(e) {
+    const hit = canPull(e) && !mj.on && hasMech && pickSurface(e, true), m = hit?.part?.motion;
+    if (!m?.degrees && !slideLen(m)) return;
+    mech.auto = false; mech.vel = 0;
+    const g = { part: hit.part, hit, lastTime: performance.now(), smoothVel: 0 };
+    if (!m.degrees) return { ...g, slide: V3.norm(m.slide), length: slideLen(m), from: mech.t };
+    const axis = V3.norm(m.axis || [0,0,1]), pv = V3.add(m.pivot || [0,0,0], [0, 0, deskShift]);
+    const planeOrig = V3.add(pv, V3.scale(axis, V3.dot(V3.sub(hit.hitWorld, pv), axis)));
+    return { ...g, degrees: m.degrees, axis, planeOrig, angle: angleInPlane(hit.hitWorld, planeOrig, axis) };
+  },
+  move(e, g) {
+    const { ro, rd } = pointerRay(e), wrap = t => DATA.driver.loop ? ((t % 1) + 1) % 1 : Math.max(0, Math.min(1, t));
+    let step;
+    if (g.slide) {
+      const along = alongLine(ro, rd, g.hit.hitWorld, g.slide);
+      if (along === null) return;
+      step = wrap(g.from + along / g.length) - mech.t;
+    } else {
+      const pt = rayPlanePt(ro, rd, g.planeOrig, g.axis);
+      if (!pt) return;
+      const angle = angleInPlane(pt, g.planeOrig, g.axis), turned = angle - g.angle;
+      g.angle = angle;
+      step = Math.atan2(Math.sin(turned), Math.cos(turned)) * 180 / Math.PI / g.degrees;
+    }
+    const now = performance.now();
+    g.smoothVel = g.smoothVel * 0.55 + step / Math.max(0.008, (now - g.lastTime) / 1000) * 0.45;
+    g.lastTime = now;
+    tick(mech.t = wrap(mech.t + step), true);
+  },
+  end(e, g) { mech.vel = Math.max(-4.5, Math.min(4.5, g.smoothVel)); },
+  cancel() {},
+};
+// Offline loose parts: a spring between the part and the pointer.
+const bodyHandle = {
+  on: sim,
+  take(e) {
+    const hit = canPull(e) && !mj.on && !hasMech && pickSurface(e, true);
+    return hit && { hit, localPt: V3.sub(hit.hitCad, sim.body.com), target: [...hit.hitWorld], depth: hit.depth, forceN: 0 };
+  },
+  move(e, g) {
+    const { ro, rd, fwd } = pointerRay(e);
+    g.target = V3.add(ro, V3.scale(rd, g.depth / Math.max(0.15, V3.dot(rd, fwd))));
+    g.target[2] = Math.max(1.0, g.target[2]);
+  },
+  end() {},
+};
+const viewHandle = {
+  take: e => ({ x: e.clientX, y: e.clientY, pan: e.shiftKey || e.button === 2, moved: false }),
+  move(e, g) {
+    const dx = e.clientX - g.x, dy = e.clientY - g.y;
+    if (Math.abs(dx) + Math.abs(dy) > 2) g.moved = true;
+    g.x = e.clientX; g.y = e.clientY;
+    if (g.pan) return panBy(dx, dy);
+    cam.yaw -= dx * 0.008;
+    cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + dy * 0.008));
+  },
+  end(e, g) {
+    const hit = !g.moved && activeTab === 'editor' && editorTool === 'select' && pickSurface(e);
+    if (hit) { selectedPartId = hit.part.id; openParts.add(hit.part.id); renderDrawer(); }
+  },
+  cancel() {},
+};
+const HANDLES = [noteHandle, measureHandle, forceArrow, gadgetHandle, partHandle, driveHandle, bodyHandle, viewHandle];
+
+const alive = () => !held.h.on || held.h.on.grab === held.g;
+function press() {
+  clearTimeout(held?.timer);
+  if (held?.waits) { held.waits = false; held.h.press(held.g); }
 }
-function pressWaiting() { dropWaiting()?.press(); }
-// Lets go of what the 3D gadget has pressed. False when nothing was.
-function release3d() {
-  if (fw3dTouch) {
-    fw3dTouch = false; fwLive.touchDown = false;
-    stepFirmwareLive({ touch: { x: fwLive.touchX, y: fwLive.touchY, down: 0 }, checkElectrical: true });
-    return true;
-  }
-  if (!fw3dBtnId) return false;
-  const bid = fw3dBtnId; fw3dBtnId = null;
-  fwLive.pressedBtns[bid] = 0;
-  stepFirmwareLive({ buttons: { [bid]: 0 }, checkElectrical: true });
-  return true;
+function letGo(e, how) {
+  if (!held) return;
+  const { h, g, waits } = held, was = alive();
+  clearTimeout(held.timer);
+  held = null;
+  if (waits || !was) return;
+  if (h.on) { h.on.grab = null; canvas.classList.remove('grabbing-part'); }
+  if (how === 'cancel' && h.cancel) h.cancel(g); else h.end?.(e, g);
 }
-function map3dScreenHit(hit) {
-  if (!screenQuad || !hit) return null;
-  const u = (hit.hitCad[0] - screenQuad.ax) / Math.max(screenQuad.bx - screenQuad.ax, 1e-3);
-  const v = 1 - (hit.hitCad[1] - screenQuad.ay) / Math.max(screenQuad.by - screenQuad.ay, 1e-3);
-  return { x: Math.max(0, Math.min(239, Math.round(u * 239))), y: Math.max(0, Math.min(159, Math.round(v * 159))) };
+function fingers() {
+  const [a, b] = [...pointers.values()];
+  return { dist: Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)), mid: [(a.x + b.x) / 2, (a.y + b.y) / 2] };
 }
 canvas.addEventListener('pointerdown', e => {
   canvas.setPointerCapture(e.pointerId);
@@ -565,273 +696,49 @@ canvas.addEventListener('pointerdown', e => {
   closeMenus();
   showPin(null);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  if (pointers.size === 2) {
-    drag = null; clearSketch();
-    dropWaiting(); release3d();
-    if (mj.grab) { sendCmd({ cmd: 'grab_end' }); dropGrab(); }
-    if (mech.grab) { mech.grab = null; canvas.classList.remove('grabbing-part'); }
-    if (sim.grab) { sim.grab = null; canvas.classList.remove('grabbing-part'); }
-    const [a, b] = [...pointers.values()];
-    pinch = { dist: Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)), mid: [(a.x + b.x) / 2, (a.y + b.y) / 2] };
+  if (pointers.size === 2) { letGo(e, 'cancel'); pinch = fingers(); }
+  if (pointers.size > 1) return;
+  for (const h of HANDLES) {
+    const g = h.take(e);
+    if (!g) continue;
+    held = { h, g, x: e.clientX, y: e.clientY, waits: Boolean(h.press) };
+    if (h.on) { h.on.grab = g; tryHintDismissed = true; canvas.classList.add('grabbing-part'); }
+    if (e.pointerType === 'touch') held.timer = setTimeout(press, PINCH_WAIT_MS); else press();
     return;
   }
-  if (pointers.size > 2) return;
-
-  // Pin-to-Edit OR Drag-to-Draw Change tool (P1.10)
-  if (editorTool === 'change' && e.button === 0) {
-    // Otherwise a touch is followed by a mousedown that takes the focus from the note, and no keyboard opens.
-    e.preventDefault();
-    const r = canvas.getBoundingClientRect();
-    const hit = pickSurface(e);
-    sketchDrag = { x0: e.clientX, y0: e.clientY, hit, drawn: false };
-    sketchPts = [[e.clientX - r.left, e.clientY - r.top]];
-    paintSketchSvg();
-    return;
-  }
-  // 2-Point Measure tool
-  if (isModelTab() && editorTool === 'measure' && e.button === 0) {
-    const hit = pickSurface(e);
-    if (hit) {
-      if (measurePts.length >= 2) measurePts = [];
-      measurePts.push(hit.hitWorld);
-      if (measurePts.length === 2) {
-        const d = V3.len(V3.sub(measurePts[1], measurePts[0]));
-        showToast(`Distance: ${d.toFixed(2)} mm`);
-      }
-      renderDock();
-      return;
-    }
-  }
-  // Direct 3D Hardware-in-the-Loop (Touchscreen & Physical Tactile Buttons on the 3D gadget!)
-  if ((activeTab === 'firmware' || (activeTab === 'try' && tools.fwCompiled && !tryRotateMode)) && editorTool === 'select' && !e.shiftKey && e.button === 0) {
-    const hit = pickSurface(e);
-    if (hit && screenPart && hit.part.id === screenPart.id) {
-      const pt = map3dScreenHit(hit);
-      if (pt) {
-        press3d(e, () => {
-          fw3dTouch = true;
-          fwLive.touchX = pt.x; fwLive.touchY = pt.y; fwLive.touchDown = true;
-          stepFirmwareLive({ touch: { x: pt.x, y: pt.y, down: 1 }, checkElectrical: true });
-        });
-        return;
-      }
-    }
-    if (hit && /^btn_/i.test(hit.part.id)) {
-      press3d(e, () => {
-        fw3dBtnId = hit.part.id;
-        fwLive.pressedBtns[fw3dBtnId] = 1;
-        playClick();
-        stepFirmwareLive({ buttons: { [fw3dBtnId]: 1 }, checkElectrical: true });
-      });
-      return;
-    }
-  }
-  // Try it: direct grab-to-spin (mechanisms) or 6-DOF Live Grab (free assemblies)
-  if (activeTab === 'try' && !tryRotateMode && !e.shiftKey && e.button === 0) {
-    if (mj.on) {
-      const hit = pickSurface(e, true);
-      if (hit) {
-        tryHintDismissed = true;
-        const turning = mj.state.mode === 'mechanism' && hit.part.motion?.degrees;
-        mj.grab = { part: hit.part, hit, depth: hit.depth, start: [...hit.hitWorld], axis: turning ? V3.norm(hit.part.motion.axis || [0,0,1]) : null, target: [...hit.hitWorld] };
-        sendCmd({ cmd: 'grab_start', part: hit.part.id, world_mm: hit.hitWorld });
-        clearInterval(mj.grabTimer);
-        mj.grabTimer = setInterval(() => { if (mj.grab) sendCmd({ cmd: 'grab_move', target_mm: mj.grab.target }); }, GRAB_REPEAT_MS);
-        canvas.classList.add('grabbing-part');
-        return;
-      }
-    } else if (hasMech) {
-      const hit = pickSurface(e, true);
-      if (hit && hit.part.motion.degrees) {
-        tryHintDismissed = true;
-        const m = hit.part.motion, ax = V3.norm(m.axis || [0,0,1]), pv = V3.add(m.pivot || [0,0,0], [0, 0, deskShift]);
-        const planeOrig = V3.add(pv, V3.scale(ax, V3.dot(V3.sub(hit.hitWorld, pv), ax)));
-        mech.auto = false; mech.vel = 0;
-        mech.grab = { part: hit.part, hit, motion: m, planeOrig, axis: ax, prevAngle: angleInPlane(hit.hitWorld, planeOrig, ax), lastTime: performance.now(), smoothVel: 0 };
-        canvas.classList.add('grabbing-part');
-        return;
-      }
-      if (hit && slideLen(hit.part.motion)) {
-        tryHintDismissed = true;
-        mech.auto = false; mech.vel = 0;
-        mech.grab = { part: hit.part, hit, slide: V3.norm(hit.part.motion.slide), length: slideLen(hit.part.motion), from: mech.t, lastTime: performance.now(), smoothVel: 0 };
-        canvas.classList.add('grabbing-part');
-        return;
-      }
-    } else {
-      const hit = pickSurface(e, false);
-      if (hit) {
-        const body = sim.bodies.find(b => b.parts.includes(hit.part));
-        if (body) {
-          tryHintDismissed = true;
-          sim.grab = { body, hit, localPt: Q.rot(Q.conj(body.quat), V3.sub(hit.hitWorld, body.pos)), target: [...hit.hitWorld], depth: hit.depth, forceN: 0 };
-          canvas.classList.add('grabbing-part');
-          return;
-        }
-      }
-    }
-  }
-  drag = { x: e.clientX, y: e.clientY, shift: e.shiftKey || e.button === 2, moved: false };
 });
-
 canvas.addEventListener('pointermove', e => {
-  if (pointers.has(e.pointerId)) {
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointers.size >= 2 && pinch) {
-      const [a, b] = [...pointers.values()];
-      const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
-      const mid = [(a.x + b.x) / 2, (a.y + b.y) / 2];
-      const maxD = Math.max(radius * 12, activeTab === 'build' ? bedSpan * 3.2 : 0);
-      cam.goal = null;
-      cam.dist = Math.max(radius * 0.35, Math.min(maxD, cam.dist * (pinch.dist / dist)));
-      const dx = mid[0] - pinch.mid[0], dy = mid[1] - pinch.mid[1];
-      const s = cam.dist * 0.002;
-      cam.target[0] -= (-Math.sin(cam.yaw) * dx) * s;
-      cam.target[1] -= (Math.cos(cam.yaw) * dx) * s;
-      cam.target[2] += dy * s;
-      pinch = { dist, mid };
-      return;
-    }
-  }
-  if (sketchDrag) {
-    const r = canvas.getBoundingClientRect();
-    if (Math.hypot(e.clientX - sketchDrag.x0, e.clientY - sketchDrag.y0) > 6) sketchDrag.drawn = true;
-    if (sketchDrag.drawn && sketchPts.length < 220) {
-      const pt = [e.clientX - r.left, e.clientY - r.top];
-      const last = sketchPts[sketchPts.length - 1];
-      if (!last || Math.hypot(pt[0] - last[0], pt[1] - last[1]) > 3) {
-        sketchPts.push(pt);
-        paintSketchSvg();
-      }
-    }
-    return;
-  }
-  if (fw3dWaiting) {
-    if (Math.hypot(e.clientX - fw3dWaiting.x, e.clientY - fw3dWaiting.y) <= PINCH_SLOP_PX) return;
-    pressWaiting();
-  }
-  if (fw3dTouch && screenPart) {
-    const hit = pickSurface(e);
-    if (hit && hit.part.id === screenPart.id) {
-      const pt = map3dScreenHit(hit);
-      if (pt) {
-        fwLive.touchX = pt.x; fwLive.touchY = pt.y;
-        stepFirmwareLive({ touch: { x: pt.x, y: pt.y, down: 1 }, checkElectrical: false });
-      }
-    }
-    return;
-  }
-  if (mj.grab) {
-    mj.grab.target = grabTarget(e, mj.grab);
-    sendCmd({ cmd: 'grab_move', target_mm: mj.grab.target });
-    return;
-  }
-  if (mech.grab?.slide) {
-    const g = mech.grab, { ro, rd } = pointerRay(e), along = alongLine(ro, rd, g.hit.hitWorld, g.slide);
-    if (along !== null) {
-      const raw = g.from + along / g.length, now = performance.now(), dtSec = Math.max(0.008, (now - g.lastTime) / 1000);
-      const t = DATA.driver.loop ? ((raw % 1) + 1) % 1 : Math.max(0, Math.min(1, raw));
-      g.smoothVel = g.smoothVel * 0.55 + ((t - mech.t) / dtSec) * 0.45;
-      g.lastTime = now;
-      mech.t = t;
-      tick(mech.t, true);
-    }
-    return;
-  }
-  if (mech.grab) {
-    const { ro, rd } = pointerRay(e);
-    const pt = rayPlanePt(ro, rd, mech.grab.planeOrig, mech.grab.axis);
-    if (pt) {
-      const ang = angleInPlane(pt, mech.grab.planeOrig, mech.grab.axis);
-      let dAng = ang - mech.grab.prevAngle;
-      if (dAng > Math.PI) dAng -= 2*Math.PI; if (dAng < -Math.PI) dAng += 2*Math.PI;
-      mech.grab.prevAngle = ang;
-      const dtPhase = (dAng * 180 / Math.PI) / mech.grab.motion.degrees;
-      const now = performance.now(), dtSec = Math.max(0.008, (now - mech.grab.lastTime) / 1000);
-      mech.grab.lastTime = now;
-      mech.grab.smoothVel = mech.grab.smoothVel * 0.55 + (dtPhase / dtSec) * 0.45;
-      mech.t += dtPhase;
-      if (DATA.driver.loop) mech.t = ((mech.t % 1) + 1) % 1;
-      else mech.t = Math.max(0, Math.min(1, mech.t));
-      tick(mech.t, true);
-    }
-    return;
-  }
-  if (sim.grab) {
-    const { ro, rd, fwd } = pointerRay(e);
-    const tgt = V3.add(ro, V3.scale(rd, sim.grab.depth / Math.max(0.15, V3.dot(rd, fwd))));
-    tgt[2] = Math.max(1.0, tgt[2]);
-    sim.grab.target = tgt;
-    return;
-  }
-  if (drag) {
-    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-    if (Math.abs(dx) + Math.abs(dy) > 2) drag.moved = true;
-    drag.x = e.clientX; drag.y = e.clientY;
-    if (drag.shift) {
-      const s = cam.dist * 0.002;
-      cam.target[0] -= (-Math.sin(cam.yaw) * dx) * s;
-      cam.target[1] -= (Math.cos(cam.yaw) * dx) * s;
-      cam.target[2] += dy * s;
-    } else {
-      cam.yaw -= dx * 0.008;
-      cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + dy * 0.008));
-    }
-    return;
-  }
-  if (activeTab === 'try' && !tryRotateMode) {
-    const hit = pickSurface(e, true);
-    mech.hoverId = hit ? hit.part.id : null;
-    mech.hover = hit;
-    canvas.classList.toggle('hover-part', Boolean(hit));
-  } else endHover();
+  if (pointers.has(e.pointerId)) pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pinch && pointers.size >= 2) {
+    const now = fingers();
+    zoomTo(cam.dist * (pinch.dist / now.dist), 3.2);
+    panBy(now.mid[0] - pinch.mid[0], now.mid[1] - pinch.mid[1]);
+    pinch = now;
+  } else if (held && alive()) {
+    if (held.waits && Math.hypot(e.clientX - held.x, e.clientY - held.y) <= PINCH_SLOP_PX) return;
+    press();
+    held.h.move?.(e, held.g);
+  } else if (activeTab === 'try' && !tryRotateMode) {
+    mech.hover = pickSurface(e, true);
+    mech.hoverId = mech.hover ? mech.hover.part.id : null;
+    canvas.classList.toggle('hover-part', Boolean(mech.hover));
+  } else { endHover(); hoverArrow(e); }
 });
 function endHover() {
   mech.hoverId = null; mech.hover = null;
   canvas.classList.remove('hover-part');
 }
 canvas.addEventListener('pointerleave', endHover);
-
 function endPointer(e) {
   pointers.delete(e.pointerId);
   endHover();
-  if (e.type === 'pointercancel') dropWaiting(); else pressWaiting();
-  if (release3d()) return;
-  if (sketchDrag) {
-    const sd = sketchDrag; sketchDrag = null;
-    if (sd.drawn && sketchPts.length > 2) {
-      openNotePop(e, sd.hit, [...sketchPts]);
-    } else if (sd.hit) {
-      clearSketch();
-      openNotePop(e, sd.hit);
-    } else {
-      clearSketch();
-    }
-    return;
-  }
-  if (pinch) {
-    if (pointers.size < 2) pinch = null;
-    drag = null;
-    return;
-  }
-  if (drag && !drag.moved && activeTab === 'editor' && editorTool === 'select') {
-    const hit = pickSurface(e);
-    if (hit) { selectedPartId = hit.part.id; openParts.add(hit.part.id); renderDrawer(); }
-  }
-  drag = null;
-  if (mj.grab) { sendCmd({ cmd: 'grab_end' }); dropGrab(); }
-  if (mech.grab) {
-    mech.vel = Math.max(-4.5, Math.min(4.5, mech.grab.smoothVel));
-    mech.grab = null; canvas.classList.remove('grabbing-part');
-  }
-  if (sim.grab) { sim.grab = null; canvas.classList.remove('grabbing-part'); }
+  if (e.type === 'pointerup') press();
+  letGo(e, 'end');
+  if (pointers.size < 2) pinch = null;
 }
 canvas.addEventListener('pointerup', endPointer);
 canvas.addEventListener('pointercancel', endPointer);
-canvas.addEventListener('wheel', e => {
-  e.preventDefault(); cam.goal = null;
-  cam.dist = Math.max(radius * 0.35, Math.min(Math.max(radius * 12, activeTab === 'build' ? bedSpan * 3 : 0), cam.dist * Math.exp(e.deltaY * 0.0012)));
-}, { passive: false });
+canvas.addEventListener('wheel', e => { e.preventDefault(); zoomTo(cam.dist * Math.exp(e.deltaY * 0.0012), 3); }, { passive: false });
 
 // Letters of every language stay. File systems allow 255 bytes for a name, and one character may take four.
 const STEM_CHARS = 60;

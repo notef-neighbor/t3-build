@@ -123,6 +123,30 @@ def revision(project: Path) -> str:
         return UNBUILT  # design.py is missing, for a moment while an editor replaces it or for good
 
 
+def unbuilt_source_edits(project) -> bool:
+    """Whether design.py, inputs/ or a parameter or sketch in settings.json changed after the newest version was built.
+
+    Physics, exports and the page then still show the older shape. A project without a version always
+    shows its source, and one without a readable design.py has nothing to build.
+    """
+    project = Path(project)
+    built = versions(project)
+    if not built:
+        return False
+    path = built[-1] / "files/report.json"
+    report = read_json(path)
+    try:
+        if "sourceHash" not in report:  # versions of older releases
+            return any(f.stat().st_mtime > path.stat().st_mtime for f in source_files(project))
+        if fingerprint(project) != report["sourceHash"]:
+            return True
+        # Colors and the printer do not change what physics and exports use.
+        saved, built = saved_settings(project), report.get("settings", {})
+        return bool(saved) and any(saved.get(key) != built.get(key) for key in ("params", "sketches"))
+    except (OSError, ValueError):
+        return False
+
+
 def copy_source(project, folder):
     for path in source_files(project):
         dest = folder / path.relative_to(project)
@@ -167,23 +191,11 @@ def merge(settings, patch):
     return merged
 
 
-def encode_array(x, kind="<f4"):
-    import numpy as np
-
-    return base64.b64encode(np.ascontiguousarray(x, dtype=kind).tobytes()).decode("ascii")
-
-
-def page(d, report, work, project=None):
+def page(report, work, project=None):
     from .t3_preview import render_html
 
-    # The page draws from its own data. `verify` reads the report from here, and the studio the reference parts,
-    # because the manufacturing files leave those out.
-    references = {p.id: p.mesh for p in d.parts.values() if p.process == "reference"}
-    meshes = {
-        key: {"vertices": encode_array(mesh.vertices), "faces": encode_array(mesh.faces, "<u4")}
-        for key, mesh in references.items()
-    }
-    raw = dumps({"report": report, "meshes": meshes}).replace("<", r"\u003c")
+    # `verify` reads the report from here.
+    raw = dumps({"report": report}).replace("<", r"\u003c")
     zip_b64 = base64.b64encode((work / "kit.zip").read_bytes()).decode("ascii")
     extra_scripts = (
         f'<script id="project" type="application/json">{raw}</script>\n'
@@ -192,10 +204,8 @@ def page(d, report, work, project=None):
     rendered, _ = render_html(
         project or work,
         full_viewport=True,
-        live_server=False,
         version_dir=work,
         version_name=report["version"],
-        extra_meshes=references,
         extra_scripts=extra_scripts,
     )
     (work / "index.html").write_text(rendered, encoding="utf-8")
@@ -211,6 +221,7 @@ def render(source, work, version, settings, parent, asked=()):
     import numpy as np
 
     from . import trace
+    from . import scene as published
     from .design import Design
     from .exports import documentation, manufacturing
     from .geometry import Interference, inspect_motion, lay_out, prepare, spin_model
@@ -222,15 +233,10 @@ def render(source, work, version, settings, parent, asked=()):
         trace.install()
         recorder = Recorder(live, settings.get("colors"))
 
-    def stage(name):
-        live.emit("stage", name=name)
-
     def sweep(scene=None):
         try:
             return inspect_motion(d, scene)
         except Interference as exc:
-            if recorder:
-                recorder.collision(d, exc, scene.driver["label"] if scene else None)
             # The command line puts the name of an error in front of its text, and this text begins with that name.
             text = str(exc) if d.driver or scene else str(exc).replace(" at 0.0% stroke", "")
             raise ValueError(text) from exc
@@ -241,7 +247,6 @@ def render(source, work, version, settings, parent, asked=()):
     copy_source(source, snapshot)
     key = fingerprint(snapshot)
     d = Design(snapshot, settings, recorder)
-    stage("design")
     try:
         make = runpy.run_path(str(snapshot / "design.py")).get("build")
         if not callable(make):
@@ -250,14 +255,15 @@ def render(source, work, version, settings, parent, asked=()):
         known(d, asked)
         d.finish()
     finally:
-        # Also after an error, so that the canvas shows the check that stopped the build.
         if recorder:
             recorder.finish(complete=hasattr(d, "machine"))
-            recorder.announce(d)
     write_json(snapshot / "settings.json", d.settings)
-    stage("mesh")
     prepare(d)
-    stage("fit")
+    if d.has_robot_graph():
+        from .robot import robot_graph
+
+        parts = [{**p.info, **vars(p), "mesh": p.mesh} for p in d.parts.values()]
+        robot_graph({"parts": parts, "robot": d.robot_spec()}, friction=0).check()
     check = sweep()
     scenes = []
     for scene in d.scenes:
@@ -268,22 +274,18 @@ def render(source, work, version, settings, parent, asked=()):
         scenes.append({"driver": scene.driver, "motions": scene.motions, "interference": result})
     if d.spin_settings:
         d.driver["spin"] = spin_model(d)
-    stage("plates")
     beds = lay_out(d)
-    if recorder:
-        recorder.plates(d, beds)
-    stage("files")
     manufacturing(files, d, beds)
+    published.save(files, {p.id: p.mesh for p in d.parts.values()})
     studies = []
     if d.studies:
         from .stress import solve
 
-        stage("stress")
         for i, case in enumerate(d.studies, 1):
             p = d.parts[case["id"]]
             if not p.info["cad"] or p.process not in ("print", "cut"):
                 raise ValueError("FEA needs a manufactured CAD part")
-            outcome, data = solve(files / "parts" / (p.id + ".step"), case, p.info["volume"])
+            outcome, data = solve(files / "parts" / (p.id + ".step"), {**case, "material": p.material}, p.info["volume"])
             studies.append(outcome)
             np.savez_compressed(files / f"study-{i:02d}.npz", **data)
     boxes = np.array([p.mesh.bounds for p in d.parts.values() if p.process != "reference"])
@@ -321,6 +323,7 @@ def render(source, work, version, settings, parent, asked=()):
         "tolerance": d.tolerance,
         "angle": d.angle,
         "parts": [p.info for p in d.parts.values()],
+        **d.declared(),
     }
     documentation(files, d, report)
     report["files"] = {
@@ -336,7 +339,7 @@ def render(source, work, version, settings, parent, asked=()):
         for path in sorted(files.rglob("*")):
             if path.is_file():
                 archive.write(path, path.relative_to(files).as_posix())
-    page(d, report, work, project=source)
+    page(report, work, project=source)
     return report
 
 
@@ -406,19 +409,6 @@ def build(project, patch=None, *, base=None, restore=None, reset=False):
             patient(lambda: staging.rename(versions_dir / version))
             for name in ("settings.json", "kit.zip", "index.html"):
                 swap(tmp / name, project / name)
-        Live(project).emit(
-            "release",
-            version=report["version"],
-            parts=len([p for p in report["parts"] if p["process"] != "reference"]),
-            plates=report["beds"],
-            machine={k: report["machine"][k] for k in ("id", "name")} if report["beds"] else None,
-            size=[round(x, 2) for x in report["size"]],
-            interference=report["interference"],
-            warnings=report["printWarnings"],
-            files=[
-                name for name in report["files"] if re.fullmatch(r"plate-\d+\.3mf|assembly\.step", name)
-            ],
-        )
         return report
 
 
@@ -428,6 +418,7 @@ def verify(project, version=None):
     import trimesh
 
     from .imports import read_shapes
+    from .scene import GEOMETRY, read
 
     old = versions(project)
     v = next((p for p in reversed(old) if version in (None, p.name)), None)
@@ -454,6 +445,8 @@ def verify(project, version=None):
         if (project / "kit.zip").exists() or report.get("engineVersion"):
             need((project / "kit.zip").read_bytes() == archive, "stale project kit")
     need(fingerprint(folder / "source") == report["sourceHash"], "source fingerprint")
+    if (folder / GEOMETRY).is_file():  # not in versions of older releases
+        need(set(read(folder)) == {p["id"] for p in report["parts"]}, "scene geometry")
     with ZipFile(v / "kit.zip") as z:
         need(len(set(z.namelist())) == len(z.namelist()), "duplicate archive entries")
         need(set(z.namelist()) == set(report["files"]) | {"report.json"}, "archive entries")

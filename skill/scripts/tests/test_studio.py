@@ -33,7 +33,7 @@ sys.path[:0] = [str(SCRIPTS), str(SCRIPTS / "tests")]
 
 import test_easyeda as boards  # noqa: E402
 
-from open3dbuilds import __version__, easyeda, pipeline, sculta_bridge, server, studio_server, studio_tools  # noqa: E402
+from open3dbuilds import __version__, easyeda, pipeline, sculta_bridge, step, studio_server, studio_tools  # noqa: E402
 from open3dbuilds.live import Live  # noqa: E402
 from open3dbuilds.scene import load as load_scene  # noqa: E402
 from open3dbuilds.t3_preview import export_preview, render_html  # noqa: E402
@@ -127,7 +127,7 @@ class FakeEngine:
     def info(self):
         return {"available": True, "engine": "MuJoCo 4.2.0", "mode": "mechanism", "freeBase": False, "zShiftMm": 0.0,
                 "driver": {"joint": "j_crank_rot", "part": "crank", "type": "hinge", "strokeQ": 720},
-                "joints": [], "movable": ["crank", "wheel"], "warnings": []}  # fmt: skip
+                "joints": [], "movable": ["crank", "wheel"], "warnings": [], "scope": SCOPE}  # fmt: skip
 
     def state(self):
         def turn(degrees, x):
@@ -268,7 +268,7 @@ def write_json(project, name, data):
 
 class ScopeEngine(FakeEngine):
     def info(self):
-        return {**super().info(), **COUPLED, "scope": SCOPE}
+        return {**super().info(), **COUPLED}
 
 
 def make_fake(project, kind=FakeEngine):
@@ -1125,8 +1125,7 @@ class RenderTest(unittest.TestCase):
             build(project)
             raw = (project / "index.html").read_text("utf-8").split('<script id="project" type="application/json">')[1]
             data = json.loads(raw.split("</script>")[0])
-            self.assertEqual(sorted(data), ["meshes", "report"])
-            self.assertEqual(sorted(data["meshes"]), ["cut_J1", "pcb"])
+            self.assertEqual(sorted(data), ["report"])
             self.assertEqual(pipeline.verify(project)["verified"], "v001")
 
     def test_build_errors_are_said_once(self):
@@ -1813,17 +1812,17 @@ class ScopeLanguageTest(BrowserCase):
         publish(self.project, "v001", SLEEVE, title="歯車ハンドル")
 
     def scopes(self):
-        from open3dbuilds import physics
+        from open3dbuilds import live_physics, physics
 
         def given(mode, driver, **more):
             args = dict(height_mm=40, tilt_deg=0, force=(0, 0, 0), target_part=None, trial=None, probe_count=0)
             return physics._run_input(mode, more.pop("drive", ("flick", None)), driver, **{**args, **more})
 
-        scene = load_scene(self.project, include_reference_from_source=False)
+        scene = load_scene(self.project, physics=False)
         driver = next(j for j in physics.describe_mechanism_links(scene)["joints"] if j["driver"])
         loose = {**scene, "driver": None, "parts": [{**p, "motion": {}} for p in scene["parts"]]}
         single = {**loose, "parts": loose["parts"][:1]}
-        hand = [dict(kind="interactive", value=None, unit=None, summary=f"Grab, flick, {act} and tilt by hand") for act in ("drive", "drop")]
+        hand = [live_physics.by_hand(mode) for mode in ("mechanism", "free")]
         for drive in (("flick", None), ("rpm", 60.0), ("torque", 2e-5)):
             yield physics.simulation_scope(scene, "mechanism", given("mechanism", driver, drive=drive))
         yield physics.simulation_scope(scene, "mechanism", hand[0], free_base=True)
@@ -1846,24 +1845,26 @@ class ScopeLanguageTest(BrowserCase):
             import mujoco  # noqa: F401
         except ImportError:
             self.skipTest("MuJoCo is not installed")
-        said, pairs = set(), set()
+        found = {}
         for scope in self.scopes():
             contacts = scope["contacts"]
-            said |= {scope["input"]["summary"], *scope["notEvaluated"].values(), *scope["limitations"], *(x["reason"] for x in contacts["excluded"])}
-            pairs |= {*contacts["pairs"], *(x["pair"] for x in contacts["excluded"])}
-        self.open("editor")
-        found = self.page.js(f"[{json.dumps(sorted(said))}.map(s => [s, scopeText(s)]), {json.dumps(sorted(pairs))}.map(s => [s, scopePair(pairName(s))])]")
-        for english, japanese in found[0] + found[1]:
+            sentences = {scope["input"]["summary"], *scope["notEvaluated"].values(), *scope["limitations"], *contacts["pairs"],
+                         *(x[k] for x in contacts["excluded"] for k in ("reason", "pair"))}  # fmt: skip
+            self.assertEqual(sentences, set(scope["ja"]))
+            found.update(scope["ja"])
+        for english, japanese in found.items():
             with self.subTest(english):
                 self.assertRegex(japanese, "[ぁ-んァ-ヶ一-龠]")
                 self.assertNotRegex(japanese, r"\b(the|parts?|and|is|are|of|with|floor|probes?|no)\b", japanese)
-        self.assertEqual(self.page.js("scopeText('Own words of a solver, not known')"), "Own words of a solver, not known")
+        self.open("editor")
+        self.assertEqual(self.page.js("[said('One', {One: '一つ'}), said('Two', {One: '一つ'}), said('Own words', undefined)]"), ["一つ", "Two", "Own words"])
 
     def test_scope_drawer_of_a_fixed_base(self):
         from open3dbuilds import physics
 
-        scene = load_scene(self.project, include_reference_from_source=False)
-        source = {"kind": "rpm", "value": 191, "unit": "rpm", "summary": "Driver held at 191 rpm"}
+        scene = load_scene(self.project, physics=False)
+        source = physics._run_input("mechanism", ("rpm", 191.0), {"type": "hinge"}, height_mm=0, tilt_deg=0, force=(0, 0, 0),
+                                    target_part=None, trial=None, probe_count=0)  # fmt: skip
         scope = physics.simulation_scope(scene, "mechanism", source)
         scope["contacts"]["collisionShapes"] = {"sdf": ["case", "crank"], "hull": ["wheel"]}
         write_json(self.project, "try_physics.json", {"mode": "mechanism", "scope": scope, "mechanism": COUPLED, "revision": "v001"})
@@ -2817,98 +2818,102 @@ class FirmwareTest(BrowserCase):
         self.assertEqual(self.page.js("whereToTouch()"), "Use the screen and buttons in this panel.")
 
 
-class CanvasTest(BrowserCase):
-    """The canvas hands over to the Studio server, both with their real processes."""
+class ParameterTest(BrowserCase):
+    """The sliders of the Editor with a real design, from the page to the next `step`."""
 
-    engine = None
+    DESIGN = """import cadquery as cq
+def build(d):
+    d.title = "Hook"
+    width = d.param("width", 40, 20, 80, label="Width")
+    holes = d.param("holes", 2, 1, 4, label="Number of the holes that take the screws", unit="", integer=True)
+    d.part("base", cq.Workplane().box(width, 30, 6).faces(">Z").workplane().rarray(6, 1, holes, 1).hole(3))
+"""
 
-    def setUp(self):
-        folder = tempfile.TemporaryDirectory(prefix="o3d_canvas_")
-        self.addCleanup(folder.cleanup)
-        self.project = Path(folder.name).resolve() / "project"
-        self.project.mkdir()
-        publish(self.project, "v001")
-        self.live = Live(self.project)
-        self.cli("open", "--no-browser")
-        self.addCleanup(self.cli, "close")
-        self.canvas = json.loads((self.live.root / "server.json").read_text())
-        self.port, self.path = self.canvas["port"], "/" + self.canvas["url"].split("/", 3)[3]
-        self.page("clear")
-        self.addCleanup(lambda: self.assertEqual(self.page("errors"), []))
-        self.addCleanup(lambda: self.page("goto", url="about:blank"))
+    def prepare(self):
+        (self.project / "design.py").write_text(self.DESIGN, "utf-8")
 
-    def cli(self, *arguments):
-        done = subprocess.run([sys.executable, str(SCRIPTS / "cli.py"), arguments[0], str(self.project), *arguments[1:]],
-                              capture_output=True, text=True, timeout=120)  # fmt: skip
-        self.assertEqual(done.returncode, 0, done.stderr)
-        return json.loads(done.stdout)
+    def settings(self):
+        return json.loads((self.project / "settings.json").read_text())
 
-    def redirect(self, query=""):
-        link = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
-        self.addCleanup(link.close)
-        link.request("GET", f"{self.path}studio/{query}")
-        answer = link.getresponse()
-        body = answer.read()
-        self.assertEqual(answer.status, 302, body)
-        return answer.getheader("Location")
+    def slide(self, key, value):
+        self.page.js(f"""(() => {{ const s = document.querySelector('[data-param={key}]'); s.value = {value};
+          for (const kind of ['input', 'change']) s.dispatchEvent(new Event(kind, {{ bubbles: true }})); }})()""")
 
-    def test_studio_is_live(self):
+    def outputs(self):
+        return self.page.js("[...document.querySelectorAll('.param-row output')].map(o => o.textContent)")
+
+    def test_slider_reaches_the_next_step(self):
         page = self.page
-        page("goto", url=f"{self.canvas['url']}studio/?tab=build")
-        self.assertTrue(page.js("DATA.liveServer"))
-        self.assertEqual(page.js("activeTab"), "build")
-        info = json.loads((self.live.root / "studio_server.json").read_text())
-        self.assertEqual(page.js("location.origin + '/'"), info["url"])
-        # The running Studio is used again.
-        self.assertEqual(self.redirect(), info["url"])
+        self.open("editor")
+        self.assertEqual(self.outputs(), ["40 mm", "2"])
+        self.slide("width", 55.5)
+        self.assertEqual(self.outputs()[0], "55.5 mm")
+        wait_for((self.project / "settings.json").is_file, what="saved value")
+        self.slide("width", 60)
+        self.slide("holes", 3)
+        wait_for(lambda: self.settings() == {"params": {"width": 60, "holes": 3}, "pinned": ["holes", "width"]}, what="three moves")
+        (width, holes) = self.live.inbox()
+        self.assertEqual([width[k] for k in ("kind", "key", "label", "value", "was")], ["param", "width", "Width", 60, 40])
+        self.assertEqual((holes["key"], holes["value"], holes["was"]), ("holes", 3, 2))
+        # The model on the page is older now. After reloading it has the new size, and so does the next step.
+        page.wait("!document.getElementById('btn-reload').hidden")
+        self.open("editor")
+        self.assertEqual((self.outputs(), page.js("Math.round(DATA.size[0])")), (["60 mm", "3"], 60))
+        self.assertEqual(step.step(self.project)["pinned"], {"holes": 3, "width": 60})
+        self.slide("width", 40)
+        wait_for(lambda: self.settings()["params"]["width"] == 40, what="default again")
+        self.assertEqual(step.step(self.project)["pinned"], {"holes": 3})
 
-        links = page.js("[...document.querySelectorAll('#dl-menu a')].map(a => a.href)")
-        self.assertGreaterEqual(len(links), 2)
-        self.assertEqual(page.js(f"Promise.all({json.dumps(links)}.map(u => fetch(u).then(r => r.status)))"), [200] * len(links))
+    def test_built_project_keeps_the_saved_value(self):
+        pipeline.build(self.project)
+        self.post("/param", key="width", value=70)
+        self.open("editor")
+        self.assertEqual((self.outputs()[0], self.page.js("Math.round(DATA.size[0])")), ("70 mm", 40))
+        self.assertEqual(step.step(self.project)["pinned"], {"width": 70})
+        self.assertEqual(pipeline.build(self.project)["size"][0], 70)
 
-        page("click", sel="[data-tab=study-1]")
-        page.js("""(() => { const r = canvas.getBoundingClientRect(), st = activeStudy();
-          const vp = M4.mul(M4.persp(FOV, r.width / r.height, 0.5, 9999), M4.lookAt(getEye(), cam.target, [0,0,1]));
-          const p = project2D(vp, [0, 0, 4], r.width, r.height), at = { clientX: r.left + p[0], clientY: r.top + p[1] };
-          openNotePop(at, pickSurface(at)); })()""")
-        page("fill", sel="#np-input", text="Ten newtons here")
-        self.assertEqual(page.js("document.getElementById('np-send').textContent"), "Save")
-        page("click", sel="#np-send")
-        page.wait("pins.list.length === 1")
-        (note,) = self.cli("notes")["notes"]
-        self.assertEqual((note["part"], note["text"]), ("case", "Ten newtons here"))
+    def test_wrong_values(self):
+        for body in ({}, {"key": "depth", "value": 1}, {"key": "width"}, {"key": "width", "value": 81}, {"key": "width", "value": True},
+                     {"key": "width", "value": "50"}, {"key": "width", "value": float("nan")}):  # fmt: skip
+            self.post("/param", 400, **body)
+        self.assertEqual(self.ask("POST", "/param", '{"key":"width","value":50}', Origin="https://evil.example")[0], 403)
+        self.assertFalse((self.project / "settings.json").exists())
+        self.assertEqual(self.live.inbox(), [])
+        self.open("editor")
+        self.slide("width", 50)
+        wait_for(lambda: self.live.inbox(), what="note")
+        # The answer of a server that refuses puts the slider back.
+        self.page.js("callTool = async () => ({ ok: false, error: 'No' })")
+        self.slide("width", 60)
+        self.page.wait("document.querySelector('[data-param=width]').value === '50'")
+        self.assertEqual(self.outputs()[0], "50 mm")
 
-        answer = self.cli("close")
-        self.assertEqual((answer["canvas"], answer["studio"]), ("closed", "closed"))
-        for port in (self.port, info["port"]):
-            self.assertFalse(server.studio_answers(port))
+    def test_run_that_is_still_going_does_not_undo_a_slider(self):
+        with self.live.exclusive():
+            self.open("editor")
+            self.slide("width", 55)
+            time.sleep(0.4)
+            (self.project / "settings.json").write_text('{"params": {"width": 40, "holes": 4}, "pinned": ["holes"]}')
+        wait_for(lambda: self.settings()["params"] == {"width": 55, "holes": 4}, what="slider after the run")
+        self.assertEqual(self.settings()["pinned"], ["holes", "width"])
 
-    def test_pins_show_the_number_of_the_note(self):
-        page, spot = self.page, {"kind": "note", "part": "case", "label": "Case", "point": [0, 0, 4], "text": "a"}
-        page("goto", url=self.canvas["url"])
-        self.live.emit("note", id="n_785416", pin=7, **spot)
-        self.live.emit("note", id="n2", **spot)
-        self.live.emit("note", id="n_ae86fc", **spot)
-        # The policy of this page forbids the polling of page.wait.
-        wait_for(lambda: page.js("document.querySelectorAll('#pins button').length") == 3, what="three pins")
-        self.assertEqual(page.js("[...document.querySelectorAll('#pins button')].map(b => b.textContent)"), ["7", "2", "3"])
-        self.assertEqual(page.js("[...document.querySelectorAll('#pins button')].map(b => b.getAttribute('aria-label').at(-1))"), ["7", "2", "3"])
-        self.assertEqual(page.js("[...document.querySelectorAll('.bubble button')].map(b => b.textContent)"), ["7", "2", "3"])
-
-    def test_two_clicks_start_one_studio(self):
-        found = []
-        threads = [threading.Thread(target=lambda: found.append(self.redirect())) for _ in range(3)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(60)
-        self.assertEqual(len(found), 3)
-        self.assertEqual(len(set(found)), 1)
-
-    def test_reason_is_shown(self):
-        with mock.patch.object(server.Canvas, "run", return_value=subprocess.CompletedProcess([], 1, "", "no engine\n")):
-            with self.assertRaisesRegex(RuntimeError, "no engine"):
-                server.Canvas(self.project).studio()
+    def test_phone_and_page_without_a_server(self):
+        page = self.page
+        page("size", width=390, height=844)
+        self.addCleanup(page, "size", width=1280, height=800)
+        self.open("editor")
+        page.js("document.getElementById('drawer').classList.contains('hidden') && document.getElementById('btn-drawer').click()")
+        page.wait("document.querySelector('[data-param=width]').checkVisibility()")
+        box = page.js("""[...document.querySelectorAll('.param-row, .param-row *')].map(x => x.getBoundingClientRect()).map(r => [r.left, r.right, r.height])""")
+        self.assertTrue(all(left >= 0 and right <= 390 for left, right, _ in box), box)
+        self.assertGreaterEqual(page.js("document.querySelector('[data-param=width]').offsetHeight"), 24)
+        self.assertLessEqual(page.js("document.documentElement.scrollWidth"), 390)
+        html = render_html(self.project)[0]
+        self.assertNotRegex(html[: html.index("</style>")], r"\d(d|s|l)?vh\b")
+        file = self.project / "inline.html"
+        file.write_text(html, "utf-8")
+        page("goto", url=file.as_uri())
+        self.assertEqual(page.js("[...document.querySelectorAll('[data-param]')].map(s => s.disabled)"), [True, True])
 
 
 class PanelTest(BrowserCase):

@@ -368,7 +368,7 @@ def build(d):
     def test_runs_as_a_program_with_exit_codes(self):
         def run(*argv):
             done = subprocess.run(
-                [sys.executable, "-B", bridge.__file__, *argv], capture_output=True, text=True, check=False
+                [sys.executable, "-B", str(Path(bridge.__file__).parents[1] / "cli.py"), "sculta", *argv], capture_output=True, text=True, check=False
             )
             return done.returncode, json.loads(done.stdout)
 

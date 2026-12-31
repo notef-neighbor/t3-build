@@ -162,7 +162,7 @@ def import_trajectory(project: Path, file: Path, *, source: str | None = None, n
         step = (given - 1) / (PLAYBACK_FRAMES - 1)
         frames = [frames[round(i * step)] for i in range(PLAYBACK_FRAMES)]
     stamp = revision(project)
-    known = {part["id"] for part in scene.load(project, include_reference_from_source=False)["parts"]}
+    known = {part["id"] for part in scene.load(project, physics=False)["parts"]}
     head = dict(
         external=True, source=_text(source, "source") or _text(data.get("source"), "source") or "External solver",
         notes=_text(data.get("notes") if notes is None else notes, "notes"), units="mm", revision=stamp,

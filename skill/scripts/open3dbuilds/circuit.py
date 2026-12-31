@@ -305,7 +305,7 @@ def simulate_motor_driver(
     load_torque_mnm: float = 18.0,
     current_limit_ma: float = 1500.0,
     flyback_diode: bool = True,
-    duration_ms: float = 3.0,
+    duration_ms: float = 12.0,
 ) -> dict:
     """Run a real ngspice transient simulation of a PWM MOSFET DC motor driver circuit.
 
@@ -1595,57 +1595,13 @@ quit
     return result
 
 
-def main(argv: list[str]) -> dict:
-    """CLI entrypoint for `t3build circuit ...`."""
-    import argparse
+def simulate_netlist_file(project: Path, *, file: Path, probes: list[str] | None = None) -> dict:
+    return simulate_custom_netlist(project, file.read_text(encoding="utf-8", errors="replace"), probes=probes)
 
-    parser = argparse.ArgumentParser(prog="t3build circuit", description="ngspice electronic circuit & co-simulation")
-    sub = parser.add_subparsers(dest="sub", required=True)
 
-    p_st = sub.add_parser("status", help="Check ngspice availability and last simulation")
-    p_st.add_argument("project", type=Path, nargs="?")
+def check_board(project: Path, **options) -> dict:
+    """The power tree of the board, and whether that allows an order."""
+    from . import pcb_gen
 
-    p_sim = sub.add_parser("simulate", help="Run real SPICE PWM motor driver transient simulation")
-    p_sim.add_argument("project", type=Path)
-    p_sim.add_argument("--preset", choices=tuple(MOTOR_PRESETS), default="n20_6v")
-    p_sim.add_argument("--supply-v", type=float, default=None)
-    p_sim.add_argument("--pwm-duty", type=float, default=75.0)
-    p_sim.add_argument("--pwm-freq", type=float, default=2000.0)
-    p_sim.add_argument("--load-torque", type=float, default=18.0, help="Mechanical load torque in mN·m")
-    p_sim.add_argument("--current-limit", type=float, default=1500.0, help="Supply current limit in mA")
-    p_sim.add_argument("--no-diode", action="store_true", help="Omit flyback Schottky diode (test kickback fault)")
-    p_sim.add_argument("--duration-ms", type=float, default=12.0)
-
-    p_pcb = sub.add_parser("from-pcb", help="Simulate the SPICE power tree of the project's board")
-    p_pcb.add_argument("project", type=Path)
-    p_pcb.add_argument("--supply-v", type=float, default=None, help="Default: the voltage the board's rails are named after")
-    p_pcb.add_argument("--load-duty", type=float, default=NOMINAL_DUTY)
-
-    p_net = sub.add_parser("netlist", help="Run a custom .cir SPICE netlist file")
-    p_net.add_argument("project", type=Path)
-    p_net.add_argument("--file", type=Path, required=True)
-    p_net.add_argument("--probe", action="append", default=[])
-
-    args = parser.parse_args(argv)
-    if args.sub == "status":
-        return status(args.project)
-    if args.sub == "simulate":
-        return simulate_motor_driver(
-            args.project,
-            preset=args.preset,
-            supply_v=args.supply_v,
-            pwm_duty=args.pwm_duty,
-            pwm_freq_hz=args.pwm_freq,
-            load_torque_mnm=args.load_torque,
-            current_limit_ma=args.current_limit,
-            flyback_diode=not args.no_diode,
-            duration_ms=args.duration_ms,
-        )
-    if args.sub == "from-pcb":
-        from . import pcb_gen
-
-        result = simulate_pcb_power_tree(args.project, supply_v=args.supply_v, load_duty=args.load_duty)
-        return {**result, "order": pcb_gen.order_state(args.project)}
-    code = args.file.read_text(encoding="utf-8", errors="replace")
-    return simulate_custom_netlist(args.project, code, probes=args.probe or None)
-
+    result = simulate_pcb_power_tree(project, **options)
+    return {**result, "order": pcb_gen.order_state(project)}

@@ -130,82 +130,35 @@ function renderExtState() {
 
 const mech = { t: 0, vel: 0, auto: false, dir: 1, grab: null, hoverId: null, hover: null, flickAt: -Infinity };
 
-// 6-DOF Live Grab Physics (for non-mechanism assemblies in Try it)
-const G_MM = 9810.0;
-const sim = { tiltDeg: 0, friction: 0.65, restitution: 0.22, bonded: true, bodies: [], grab: null, hoverBody: null, peakImpactN: 0, maxTiltDeg: 0 };
-function initLiveBodies(dropH = 22) {
-  const dyn = DATA.parts.filter(p => p.process !== 'reference');
-  const active = dyn.length ? dyn : DATA.parts;
-  const shift = deskShift + dropH;
-  sim.bodies = []; sim.grab = null; sim.peakImpactN = 0; sim.maxTiltDeg = 0;
-  let totalM = 0, com = [0,0,0];
-  for (const p of active) { const m = Math.max(p.mass_g||1, 0.1); totalM += m; com[0]+=p.com[0]*m; com[1]+=p.com[1]*m; com[2]+=p.com[2]*m; }
-  com = V3.scale(com, 1/totalM);
-  let I = [0,0,0]; const hull = [];
-  for (const p of active) {
-    const m = Math.max(p.mass_g||1, 0.1), d = V3.sub(p.com, com);
-    I[0]+=(p.inertia[0]||100)+m*(d[1]*d[1]+d[2]*d[2]); I[1]+=(p.inertia[1]||100)+m*(d[0]*d[0]+d[2]*d[2]); I[2]+=(p.inertia[2]||100)+m*(d[0]*d[0]+d[1]*d[1]);
-    for (let i=0;i<p.hull.length;i+=3) hull.push([p.hull[i]+d[0], p.hull[i+1]+d[1], p.hull[i+2]+d[2]]);
-  }
-  sim.bodies.push({
-    id: '__asm__', parts: active, mass: totalM, invMass: 1/totalM,
-    invI: [1/Math.max(I[0],10), 1/Math.max(I[1],10), 1/Math.max(I[2],10)],
-    comOrig: com, pos: [com[0], com[1], com[2]+shift], quat: [1,0,0,0], vel: [0,0,0], ang: [0,0,0], hull, radius
-  });
+// 6-DOF Live Grab Physics (for non-mechanism assemblies in Try it). The kernel moves it, all parts as one rigid body.
+const sim = { tiltDeg: 0, friction: 0.6, restitution: 0.22, body: null, grab: null, fling: 0, peakImpactN: 0 };
+const looseParts = solidParts.length ? solidParts : DATA.parts;
+function dropBody(height) {
+  if (!KERNEL_UP || robotTree) return; // a robot is not one rigid body, only MuJoCo can let it fall
+  const grams = looseParts.map(p => Math.max(p.mass_g || 1, 0.1)), mass = grams.reduce((a, b) => a + b, 0);
+  const com = looseParts.reduce((sum, p, i) => V3.add(sum, V3.scale(p.com, grams[i] / mass)), [0, 0, 0]);
+  const off = looseParts.map(p => V3.sub(p.com, com));
+  const inertia = [0, 1, 2].map(k => looseParts.reduce((sum, p, i) => sum + (p.inertia[k] || 100) + grams[i] * (V3.dot(off[i], off[i]) - off[i][k] ** 2), 0));
+  T3Kernel.freeOpen({ mass, com, invI: inertia.map(x => 1 / Math.max(x, 10)), lift: deskShift + height, hull: looseParts.flatMap((p, i) => p.hull.map((x, j) => x + off[i][j % 3])) });
+  Object.assign(sim, { body: { com, size: V3.len(V3.sub(maxB, minB)), origin: [0, 0, deskShift + height], quat: [1, 0, 0, 0] }, grab: null, fling: 0, peakImpactN: 0 });
 }
-function bodyCadOrigin(b) { return V3.sub(b.pos, Q.rot(b.quat, b.comOrig)); }
-function applyImpulse(b, imp, rW) {
-  b.vel = V3.add(b.vel, V3.scale(imp, b.invMass));
-  const tL = Q.rot(Q.conj(b.quat), V3.cross(rW, imp));
-  b.ang = V3.add(b.ang, Q.rot(b.quat, [tL[0]*b.invI[0], tL[1]*b.invI[1], tL[2]*b.invI[2]]));
+// `localPt` counts from the center of mass, as the kernel does.
+const bodyPoint = ({ origin, quat, com }, local) => V3.add(origin, Q.rot(quat, V3.add(com, local)));
+// A flick is a short pull above the middle of the assembly, up and to one side. It leaves at about 0.4 m/s.
+const FLING_S = 0.05, FLING_MM = [56, 0, 79]; // how long, and how far ahead the pull stays. Half to double the length is sensible
+function flingBody() { if (sim.body) sim.fling = FLING_S; }
+function stepBody(dt) {
+  const b = sim.body;
+  if (!b) return;
+  sim.fling = sim.grab ? 0 : Math.max(0, sim.fling - dt);
+  const top = [0, 0, b.size * 0.2], pull = sim.grab ? { local: sim.grab.localPt, target: sim.grab.target }
+    : sim.fling ? { local: top, target: V3.add(bodyPoint(b, top), FLING_MM) } : null;
+  const { origin, quat, pullN, hitN } = T3Kernel.freeStep(dt, { tilt: sim.tiltDeg, friction: sim.friction, bounce: sim.restitution, grab: pull });
+  Object.assign(b, { origin, quat });
+  if (sim.grab) sim.grab.forceN = pullN;
+  sim.peakImpactN = Math.max(sim.peakImpactN, hitN);
 }
-function stepLivePhysics(dtF) {
-  const subs = 8, dt = Math.min(dtF, 0.033) / subs;
-  const rad = sim.tiltDeg * Math.PI / 180, gx = G_MM*Math.sin(rad), gz = -G_MM*Math.cos(rad);
-  for (let s=0;s<subs;s++) {
-    for (const b of sim.bodies) {
-      b.vel[0]+=gx*dt; b.vel[2]+=gz*dt;
-      if (sim.grab && sim.grab.body === b) {
-        const rW = Q.rot(b.quat, sim.grab.localPt), anchor = V3.add(b.pos, rW);
-        const ptV = V3.add(b.vel, V3.cross(b.ang, rW));
-        let f = V3.sub(V3.scale(V3.sub(sim.grab.target, anchor), b.mass*220), V3.scale(ptV, b.mass*24));
-        const fm = V3.len(f), cap = b.mass*G_MM*14; if (fm > cap) f = V3.scale(f, cap/fm);
-        sim.grab.forceN = V3.len(f)/1e6;
-        applyImpulse(b, V3.scale(f, dt), rW);
-      }
-      b.vel = V3.scale(b.vel, Math.exp(-0.35*dt)); b.ang = V3.scale(b.ang, Math.exp(-0.9*dt));
-      b.pos = V3.add(b.pos, V3.scale(b.vel, dt));
-      const dq = Q.mul([0,b.ang[0],b.ang[1],b.ang[2]], b.quat);
-      b.quat = Q.norm([b.quat[0]+0.5*dq[0]*dt, b.quat[1]+0.5*dq[1]*dt, b.quat[2]+0.5*dq[2]*dt, b.quat[3]+0.5*dq[3]*dt]);
-      let deepest = 0; const cts = [];
-      for (const lv of b.hull) { const rW=Q.rot(b.quat,lv), wz=b.pos[2]+rW[2]; if (wz<0){ cts.push({rW,pen:-wz}); if(-wz>deepest)deepest=-wz; } }
-      if (cts.length) {
-        b.pos[2] += deepest * 0.78;
-        const sh = 1/Math.sqrt(cts.length); let impSum = 0;
-        for (const ct of cts) {
-          const rW=ct.rW, vP=V3.add(b.vel,V3.cross(b.ang,rW));
-          if (vP[2] < 0) {
-            const rnL=Q.rot(Q.conj(b.quat),[rW[1],-rW[0],0]);
-            const angT=rnL[0]*rnL[0]*b.invI[0]+rnL[1]*rnL[1]*b.invI[1]+rnL[2]*rnL[2]*b.invI[2];
-            const jn = -(1+(Math.abs(vP[2])>120?sim.restitution:0))*vP[2]/(b.invMass+angT)*sh;
-            impSum += jn; applyImpulse(b, [0,0,jn], rW);
-            const vP2=V3.add(b.vel,V3.cross(b.ang,rW)), vtL=Math.hypot(vP2[0],vP2[1]);
-            if (vtL > 1e-3) {
-              const td=[vP2[0]/vtL,vP2[1]/vtL,0], rtL=Q.rot(Q.conj(b.quat),V3.cross(rW,td));
-              const at=rtL[0]*rtL[0]*b.invI[0]+rtL[1]*rtL[1]*b.invI[1]+rtL[2]*rtL[2]*b.invI[2];
-              const jt=Math.max(-sim.friction*jn, Math.min(sim.friction*jn, -vtL/(b.invMass+at)*sh));
-              applyImpulse(b, V3.scale(td, jt), rW);
-            }
-          }
-        }
-        sim.peakImpactN = Math.max(sim.peakImpactN, (impSum/dt)/1e6);
-        if (!sim.grab && V3.len(b.vel)<12 && V3.len(b.ang)<0.25) { b.vel=V3.scale(b.vel,0.85); b.ang=V3.scale(b.ang,0.82); }
-      }
-      sim.maxTiltDeg = Math.max(sim.maxTiltDeg, Q.tiltDeg(b.quat));
-    }
-  }
-}
-initLiveBodies(20);
+dropBody(20);
 
 // MuJoCo engine of the Studio server ---------------------------------------------------------
 const SILENCE_MS = 3000;     // without a state message for this long the page goes offline
@@ -242,7 +195,10 @@ function sayStale(info) {
 function sendCmd(payload) {
   if (!mj.on) return;
   const last = mj.queue[mj.queue.length - 1];
-  if (last && last.cmd === payload.cmd && (payload.cmd === 'grab_move' || payload.cmd === 'tilt')) mj.queue[mj.queue.length - 1] = payload;
+  // Targets of several joints wait side by side, for example of a left and a right one that move together.
+  const others = mj.queue.findLastIndex(c => c.cmd !== 'set_joint_target'), same = mj.queue.findIndex((c, i) => i > others && c.name === payload.name);
+  if (payload.cmd === 'set_joint_target' && same >= 0) mj.queue[same] = payload;
+  else if (last && last.cmd === payload.cmd && (payload.cmd === 'grab_move' || payload.cmd === 'tilt')) mj.queue[mj.queue.length - 1] = payload;
   else mj.queue.push(payload);
   if (!mj.sending) pumpCommands(mj.gen);
 }
@@ -266,6 +222,7 @@ function commandRefused(payload, status, reply) {
   if (payload.cmd === 'grab_start') dropGrab();
   if (payload.cmd === 'grab_move' || payload.cmd === 'grab_end') return;
   showToast(reply.code === 'not_movable' ? 'This part is fixed and cannot be moved'
+    : robotTree && reply.error ? reply.error
     : reply.code === 'not_applicable' ? 'Action not available for this mechanism' : `Command error (${status})`);
 }
 function dropGrab() {
@@ -315,7 +272,7 @@ async function startPhysics(asked = false) {
     const refused = es.readyState === EventSource.CLOSED, now = await askPhysics();
     if (gen !== mj.gen) return;
     if (isOtherRevision(now.revision)) leaveOtherRevision(now);
-    else if (refused) stopPhysics('MuJoCo stopped — switched to Offline JS');
+    else if (refused) stopPhysics(`MuJoCo stopped — switched to ${OFFLINE}`);
   };
 }
 function stopPhysics(message = '') {
@@ -330,7 +287,7 @@ function stopPhysics(message = '') {
     const ph = mj.state.phase || 0;
     mech.t = DATA.driver.loop ? ((ph % 1) + 1) % 1 : Math.max(0, Math.min(1, ph));
     mech.vel = 0; mech.auto = false;
-  } else if (wasOn && !hasMech) initLiveBodies(4);
+  } else if (wasOn && !hasMech) dropBody(4);
   mj.state = null;
   if (message) showToast(message);
   if (activeTab === 'try') { renderEngineToggle(); renderDock(); }
@@ -338,11 +295,13 @@ function stopPhysics(message = '') {
 if (DATA.liveServer) {
   setInterval(() => {
     if (!mj.es || performance.now() - mj.lastMsg < SILENCE_MS) return;
-    stopPhysics('MuJoCo timed out — switched to Offline JS');
+    stopPhysics(`MuJoCo timed out — switched to ${OFFLINE}`);
   }, 250);
   // Timers of a hidden page sleep, so its last message looks older than it is.
   document.addEventListener('visibilitychange', () => { mj.lastMsg = performance.now(); });
 }
+// What moves the parts while MuJoCo does not. Nothing in the page can compute the physics of a robot.
+const OFFLINE = robotTree ? T('姿勢表示', 'Pose view') : 'Offline JS';
 function engineName() {
   return ((mj.info?.engine || 'MuJoCo 4.2').split('.').slice(0, 2).join('.')) + ' Live';
 }
@@ -350,12 +309,12 @@ function renderEngineToggle() {
   const b = document.getElementById('try-engine');
   if (!b) return;
   if (scopeOpen()) renderDrawer();
-  b.textContent = mj.on ? engineName() : 'Offline JS';
+  b.textContent = mj.on ? engineName() : OFFLINE;
   b.classList.toggle('active', mj.on);
   b.classList.toggle('connecting', mj.connecting);
   b.classList.toggle('stale', mj.on && Boolean(mj.info.stale));
   b.setAttribute('aria-pressed', String(mj.on));
-  b.title = mj.on ? (mj.info.stale ? T(`前のデザインで動作中: ${mj.info.staleReason}`, `Runs the previous design: ${mj.info.staleReason}`) : 'Click to switch to Offline JS')
+  b.title = mj.on ? (mj.info.stale ? T(`前のデザインで動作中: ${mj.info.staleReason}`, `Runs the previous design: ${mj.info.staleReason}`) : `Click to switch to ${OFFLINE}`)
     : mj.connecting ? 'Starting MuJoCo…'
     : isOtherRevision(mj.info?.revision) ? T('デザインが変わりました。再読み込みしてください', 'The design changed. Reload the page')
     : mj.info && !mj.info.available ? `MuJoCo unavailable: ${mj.info.reason || ''}` : 'Click to switch to MuJoCo';
@@ -387,7 +346,7 @@ function jointInfo() {
 }
 // Choosing the chosen joint again lets go of it. The list stays as it is, so the keyboard focus does too.
 function selectJoint(name) {
-  const joint = name === selectedJointName ? null : jointInfo().joints.find(j => j.name === name);
+  const joint = name === selectedJointName ? null : (robotTree && name && robotJoint(name)) || jointInfo().joints.find(j => j.name === name);
   selectedJointName = joint?.name || null;
   highlightedPartIds = new Set(joint ? [...joint.parts, ...(joint.referenceParts || [])] : []);
   for (const b of document.querySelectorAll('#drawer [data-joint]')) {
@@ -399,18 +358,14 @@ function selectJoint(name) {
 // What the numbers of Try it cover ------------------------------------------------------------
 const RIGID_ONLY = () => T('剛体だけを計算します', 'Rigid bodies only');
 const NO_PAIRS = () => T('機構の部品どうしは接触しません。関節の比だけで動きます', 'Parts of a mechanism do not touch each other. The joints alone move them');
-// Engines before 0.4 send no scope. Their contact settings follow from the mode.
-function liveScope() {
-  if (mj.info.scope) return mj.info.scope;
-  const loose = mj.info.mode !== 'mechanism', touches = loose || mj.info.freeBase;
-  return {
-    solver: mj.info.engine, bodyModel: 'rigid', mode: mj.info.mode, input: { summary: T('画面での操作', 'Interactive input on this page') },
-    contacts: { evaluated: touches, pairs: touches ? [T('部品 × 床', 'Parts × floor')] : [], excluded: loose ? [] : [{ pair: T('部品 × 部品', 'Part × part'), reason: NO_PAIRS() }] },
-    notEvaluated: { ...(touches ? {} : { max_contact_force_N: NO_PAIRS() }), elasticDeformation: RIGID_ONLY() },
-  };
-}
 function offlineScope() {
   const pair = T('部品 × 部品', 'Part × part');
+  if (robotTree) {
+    const why = T('関節の角度だけを表示します', 'Only joint angles are shown');
+    return { solver: OFFLINE, bodyModel: 'rigid', mode: 'pose', input: { summary: T('姿勢とスライダー', 'Poses and sliders') },
+      contacts: { evaluated: false, pairs: [], excluded: [{ pair, reason: why }] },
+      notEvaluated: { contactForce: why, tilt: why, torque: why, elasticDeformation: RIGID_ONLY() } };
+  }
   return {
     solver: 'Offline JS', bodyModel: 'rigid', mode: hasMech ? 'mechanism' : 'free', input: { summary: T('画面での操作', 'Interactive input on this page') },
     contacts: hasMech ? { evaluated: false, pairs: [], excluded: [{ pair, reason: NO_PAIRS() }] }
@@ -425,20 +380,16 @@ function offlineScope() {
 // A run of an older design is not shown. The live engine always runs the design of this page.
 const physOutdated = () => Boolean(DATA.physics) && !physCurrent && !mj.on;
 function shownScope() {
-  if (mj.on) return { from: 'live', scope: liveScope() };
+  if (mj.on) return { from: 'live', scope: mj.info.scope };
   return lastRun?.scope ? { from: 'run', scope: lastRun.scope } : { from: 'page', scope: offlineScope() };
 }
-const contactSkipped = () => {
-  if (!mj.on) return false;
-  const said = mj.info.scope?.notEvaluated;
-  return said ? Boolean(said.max_contact_force_N) : mj.info.mode === 'mechanism' && !mj.info.freeBase;
-};
+const contactSkipped = () => mj.on && Boolean(mj.info.scope.notEvaluated.max_contact_force_N);
 // A recording has no joint that could be driven.
 const tryIsMech = () => extReplay.on ? false : mj.on ? mj.state.mode === 'mechanism' : hasMech;
 function canGrab(p) {
   if (extReplay.on) return false;
   if (mj.on) return mj.info.movable ? mj.info.movable.includes(p.id) : p.process !== 'reference';
-  return hasMech ? Boolean(p.motion && (p.motion.degrees || slideLen(p.motion))) : sim.bodies.some(b => b.parts.includes(p));
+  return hasMech ? Boolean(p.motion && (p.motion.degrees || slideLen(p.motion))) : Boolean(sim.body) && looseParts.includes(p);
 }
 function grabTarget(e, g) {
   const { ro, rd, fwd } = pointerRay(e);

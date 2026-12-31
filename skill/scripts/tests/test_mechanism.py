@@ -19,7 +19,7 @@ import trimesh
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-from open3dbuilds import geometry, live, live_physics, physics, pipeline, scene as scene_loader, section, trajectory
+from open3dbuilds import geometry, live, live_physics, physics, pipeline, scene as scene_loader, section, studio_server, trajectory
 from open3dbuilds.design import Design
 from open3dbuilds.recorder import Recorder
 
@@ -103,7 +103,7 @@ def build(d):
     d.drive("Turn", 360, seconds=2, loop=True)
     d.move("frame", pivot=(0, 0, 0), degrees=360)
 """
-SCOPE_KEYS = set("mode solver bodyModel input parts contacts evaluatedMetrics notEvaluated limitations".split())
+SCOPE_KEYS = set("mode solver bodyModel input parts contacts evaluatedMetrics notEvaluated limitations ja".split())
 
 
 class TemporaryProject(unittest.TestCase):
@@ -154,7 +154,7 @@ class Scenes(TemporaryProject):
         self.assertGreater(loaded["driver"]["spin"]["inertia"], 0)
         self.assertEqual(loaded["report"]["size"], [30, 30, 10])
         self.assert_physics_parity(loaded)
-        preview = scene_loader.load(self.project, include_reference_from_source=False)
+        preview = scene_loader.load(self.project, physics=False)
         self.assertNotIn("spin", preview["driver"])
         self.assertEqual(preview["parts"][1]["motion"], loaded["parts"][1]["motion"])
 
@@ -172,32 +172,23 @@ def build(d):
         files = ver / "files"
         self.design("raise AssertionError('working copy must not run')")
         (files / "source/settings.json").write_text('{"params":{"width":5}}')
-        # Keep the published page at 12 mm while the snapshot is rebuilt at 14 mm.
-        report_path = files / "report.json"
-        report = json.loads(report_path.read_text())
-        report["settings"]["params"]["width"] = 14
-        report_path.write_text(json.dumps(report))
+        (files / "source/design.py").write_text("raise AssertionError('the published source must not run either')")
+        (ver / "index.html").unlink()
+        report = json.loads((files / "report.json").read_text())
         loaded = scene_loader.load(self.project)
         self.assertEqual(loaded["version"], "v001")
         self.assertEqual(loaded["report"], report)
         self.assertEqual([p["id"] for p in loaded["parts"]], ["base", "pcb"])
-        np.testing.assert_allclose(loaded["parts"][1]["mesh"].extents, [14, 6, 1])
+        np.testing.assert_allclose(loaded["parts"][1]["mesh"].extents, [12, 6, 1])
         self.assert_physics_parity(loaded)
-
-        (files / "source/design.py").write_text("raise AssertionError('preview must not run source')")
-        preview = scene_loader.load(self.project, include_reference_from_source=False)
+        preview = scene_loader.load(self.project, physics=False)
         self.assertEqual(preview["version_dir"], ver)
         self.assertEqual([p["id"] for p in preview["parts"]], ["base", "pcb"])
         self.assertEqual(preview["report"]["size"], [30, 20, 4])
         np.testing.assert_allclose(preview["parts"][0]["mesh"].bounds, loaded["parts"][0]["mesh"].bounds, atol=1e-5)
         np.testing.assert_allclose(preview["parts"][1]["mesh"].extents, [12, 6, 1])
 
-        extra = trimesh.creation.box([2, 3, 4])
-        staged = scene_loader.load(self.project, version_dir=ver, version_name="v099",
-                            extra_meshes={"base": extra, "pcb": extra}, include_reference_from_source=False)
-        self.assertEqual(staged["version"], "v099")
-        self.assertIs(staged["parts"][1]["mesh"], extra)
-        np.testing.assert_allclose(staged["parts"][0]["mesh"].extents, [30, 20, 4], atol=1e-5)
+        self.assertEqual(scene_loader.load(self.project, version_dir=ver, version_name="v099")["version"], "v099")
 
     def test_preview_stl_and_missing_parts(self):
         ver = self.project / "staging"
@@ -206,10 +197,12 @@ def build(d):
         report = {"parts": [{"id": "a"}, {"id": "b", "process": "reference"}]}
         (ver / "files/report.json").write_text(json.dumps(report))
         trimesh.creation.box([4, 6, 8]).export(str(parts / "a.stl"))
-        loaded = scene_loader.load(self.project, version_dir=ver, include_reference_from_source=False)
+        loaded = scene_loader.load(self.project, version_dir=ver, physics=False)
         self.assertEqual([p["id"] for p in loaded["parts"]], ["a"])
         self.assertEqual(loaded["parts"][0]["density"], 1.24)
         np.testing.assert_allclose(loaded["parts"][0]["mesh"].extents, [4, 6, 8])
+        with self.assertRaisesRegex(ValueError, "no geometry for b. Run build again"):
+            scene_loader.load(self.project, version_dir=ver)
 
     def test_board_without_design(self):
         for folder in (self.project, self.project / "inputs"):
@@ -1376,9 +1369,9 @@ class Live(TemporaryProject):
 
     def test_http(self):
         self.design(SMALL)
-        path = self.project / ".live/physics_server.json"
-        stop = self.project / ".live/physics_stop"
-        thread = threading.Thread(target=live_physics.serve_live_physics, args=(self.project,), daemon=True)
+        path = self.project / ".live/studio_server.json"
+        stop = self.project / ".live/studio_stop"
+        thread = threading.Thread(target=studio_server.serve_studio, args=(self.project,), daemon=True)
         thread.start()
         try:
             deadline = time.monotonic() + 15
@@ -1399,10 +1392,9 @@ class Live(TemporaryProject):
 
             page = request("GET", "/")
             self.assertIn(b"T3 Build", page)
-            self.assertIn(b'"defaultTab":"try"', page)
             self.assertEqual(request("GET", "/live-status")["agent"]["active"], False)
-            self.assertEqual(request("GET", "/ping")["engine"], "4.2.0")
-            self.assertEqual(request("GET", "/physics/info")["mode"], "mechanism")
+            info = request("GET", "/physics/info")
+            self.assertEqual((info["engine"], info["mode"]), ("MuJoCo 4.2.0", "mechanism"))
             for raw in (b"{", b"null", b'{"cmd":"tilt","degrees":1e309}', b" "*65537):
                 self.assertEqual(request("POST", "/physics/cmd", raw, 400)["code"], "bad_request")
             self.assertEqual(request("POST", "/cmd", b'{"cmd":"drop"}', 409)["code"], "not_applicable")

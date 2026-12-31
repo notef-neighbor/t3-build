@@ -10,12 +10,19 @@ open3dbuilds selftest
 
 | File | Covers | Also needs |
 | --- | --- | --- |
+| `test_commands.py` | The table of commands: MCP contract, one default everywhere, standard library only. Published geometry loads without `design.py`. No strength verdict for an unknown material | MuJoCo |
 | `test_mechanism.py` | Joints, couplings, drives, live engine and its commands | MuJoCo |
 | `test_easyeda.py` | Board readers, bridge (faked), generated enclosure, outline export | Node. Two real boards are skipped if missing |
-| `test_studio.py` | Studio server, `PCB` and `Sculta` routes with real builds, page in a real browser. EasyEDA is always faked as offline | Node with global Playwright, `sculta` |
+| `test_studio.py` | Studio server, parameter sliders, `PCB` and `Sculta` routes with real builds, page in a real browser. EasyEDA is always faked as offline | Node with global Playwright, `sculta` |
+| `test_fea_basis.py` | One solved study gives the stress for any force: linearity, weakest direction, yield load, size on the page | gmsh, scikit-fem |
+| `test_fea_interactive.py` | Strength tab in a real browser: arrow, slider, section, moved load, all compared with the engine | Node with global Playwright, gmsh |
+| `test_kernel_wasm.py` | `t3_kernel.wasm`: is built from the source here, agrees with Python and trimesh, speed | Node with global Playwright, Rust for the build check |
+| `test_robot_core.py` | Assembly graph, loops, couplings, motors, MJCF and URDF against closed formulas | MuJoCo |
+| `test_robot_e2e.py` | A robot from `design.py` to report, export by command line and MCP, physics and live commands | MuJoCo |
+| `test_robot_studio.py` | Joint tree and robot controls of the page on a wide screen and a phone, poses against MuJoCo, live engine, triangle budget, notice of unbuilt edits | MuJoCo, Node with global Playwright |
 | `test_hand.py` | The hand in `Try it`: its mesh, exact check that it cuts into nothing, dragging, live engine (faked) | Node with global Playwright |
 | `test_sculta_bridge.py` | Script to project, render, drawing, conversion | `sculta` |
 | `test_report.py` | Issue report: sanitizing, diagnostics, draft and submit (`gh` is faked) | Nothing, runs with any Python from 3.9 |
-| `test_integration.py` | Commands and MCP tools reach the right function with the right arguments | `sculta` |
+| `test_integration.py` | Commands and MCP tools reach the right function with the right arguments. `look` draws real pictures. Nothing of the former canvas is left | `sculta` |
 
 Not covered: the real EasyEDA Pro program, and real EasyEDA Pro v2 and Std files. Those tests use files written by hand.

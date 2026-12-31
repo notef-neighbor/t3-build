@@ -6,9 +6,11 @@ Run with the engine Python:  python tests/test_integration.py
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -18,9 +20,10 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
 import cli  # noqa: E402
+import commands  # noqa: E402
 import engine  # noqa: E402
 import mcp_server  # noqa: E402
-from open3dbuilds import easyeda, live, sculta_bridge  # noqa: E402
+from open3dbuilds import easyeda, live  # noqa: E402
 
 NEW = {
     "easyeda": {"status", "pull", "import", "enclosure", "export_outline"},
@@ -84,9 +87,8 @@ class Tools(unittest.TestCase):
         for key in NEW["sculta"]:
             argv = self.argv("t3build_sculta_" + key, skip=("script",))
             with self.subTest(key):
-                args = sculta_bridge._parse(argv[1:])
-                self.assertEqual(args.cmd, key)
-        self.assertEqual(sculta_bridge._parse(self.argv("t3build_sculta_eval", ("script",))[1:]).code, "-x y")
+                self.assertEqual(commands.parse(argv).sub, key)
+        self.assertEqual(commands.parse(self.argv("t3build_sculta_eval", ("script",))).code, "-x y")
 
     def test_physics_options(self):
         args = engine.parse(self.argv("t3build_physics"))
@@ -100,7 +102,14 @@ class Tools(unittest.TestCase):
         self.assertEqual((args.probe_count, args.probe_region, args.probe_seed), (512, [-1e-05, 2, 3, 4, 5, 6], 512))
         args = cli.parse(self.argv("t3build_live_physics", skip=("stop",)))
         self.assertEqual((args.mode, args.free_base), ("free", True))
+        self.assertEqual(vars(cli.parse(self.argv("t3build_live_physics", skip=("stop",)))) | {"command": ""},
+                         vars(cli.parse(self.argv("t3build_studio", skip=("stop",)) + ["--mode=free", "--free-base"]))
+                         | {"command": "", "tab": "try"})  # fmt: skip
         self.assertIsNone(engine.parse(["physics", "x"]).duration)
+
+    def test_look_options(self):
+        args = engine.parse(self.argv("t3build_look"))
+        self.assertEqual((args.command, args.view, args.part, args.plates, args.all), ("look", "bottom", "-x y", True, True))
 
     def test_contact_trial_reaches_the_simulation(self):
         from open3dbuilds import physics
@@ -170,9 +179,9 @@ class Tools(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"open3dbuilds.trajectory": module}):
             self.assertEqual(engine.main(argv), {"ok": True, "frameCount": 2})
             project = Path("/nowhere/demo").resolve()
-            module.import_trajectory.assert_called_once_with(project, Path("-x y"), source="-x y", notes="-x y")
+            module.import_trajectory.assert_called_once_with(project, file=Path("-x y"), source="-x y", notes="-x y")
             engine.main(["trajectory", "/nowhere/demo", "--file", "run.json"])
-            module.import_trajectory.assert_called_with(project, Path("run.json"), source=None, notes=None)
+            module.import_trajectory.assert_called_with(project, file=Path("run.json"), source=None, notes=None)
 
     def test_report_is_a_draft_unless_submit_is_true(self):
         args = cli.parse(self.argv("t3build_report"))
@@ -251,7 +260,7 @@ class Tools(unittest.TestCase):
         self.assertEqual(answers[4]["result"], answers[3]["result"])
         names = {t["name"] for t in answers[1]["result"]["tools"]}
         self.assertEqual(len(names), len(mcp_server.TOOLS))
-        self.assertEqual(len(names), 36)
+        self.assertEqual(len(names), 37)
         self.assertLessEqual({"t3build_section", "t3build_trajectory", "t3build_report"}, names)
         self.assertEqual(answers[0]["result"]["serverInfo"]["version"], mcp_server.SERVER_INFO["version"])
         for group, keys in NEW.items():
@@ -266,7 +275,7 @@ class Tools(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(mcp_server.SERVER_INFO["version"], __version__)
         self.assertEqual(m.group(1), __version__)
-        self.assertEqual(__version__, "0.5.2")
+        self.assertEqual(__version__, "0.6.0")
 
     def test_skill_quickstart_builds_and_verifies(self):
         import re
@@ -318,9 +327,7 @@ class CommandLine(unittest.TestCase):
         return code, out.getvalue()
 
     def test_only_explicit_open_language_persists(self):
-        server = {"url": "http://127.0.0.1:1234/", "port": 1234, "pid": 1}
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cli, "server", return_value=server), \
-                mock.patch.object(cli.environment, "begin", return_value=False):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cli.environment, "begin", return_value=None):
             session = live.Live(tmp)
             args = ("open", tmp, "--no-browser", "--title", "歯車箱")
             self.assertEqual(self.call(*args)[0], 0)
@@ -354,7 +361,7 @@ class CommandLine(unittest.TestCase):
                 (["status"], None),
                 (["status", tmp], Path(tmp).resolve()),
                 (["pull", tmp, "--enclosure"], Path(tmp).resolve()),
-                (["import", "--file", "x"], None),
+                (["import", "--file", "x", tmp], Path(tmp).resolve()),
             ):
                 with self.subTest(argv), mock.patch.object(cli, "engine", return_value=done) as run:
                     self.assertEqual(self.call("easyeda", *argv)[0], 0)
@@ -366,40 +373,124 @@ class CommandLine(unittest.TestCase):
             cli.main(["--help"])
         self.assertRegex(out.getvalue(), r"(?s)\n    trajectory .*\n    easyeda .*\n    sculta ")
 
-    def test_replay_scrubs_paths_in_all_events(self):
-        from open3dbuilds.live import Live
+    def test_open_shows_an_existing_design_in_the_studio(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cli.environment, "begin", return_value=None), \
+                mock.patch.object(cli, "open_studio", return_value={"url": "http://127.0.0.1:1/"}) as opened:
+            self.assertEqual(json.loads(self.call("open", tmp)[1])["studio"], "closed")
+            opened.assert_not_called()
+            (Path(tmp) / "design.py").write_text("", "utf-8")
+            answer = json.loads(self.call("open", tmp)[1])
+            self.assertEqual((answer["url"], answer["session"]), ("http://127.0.0.1:1/", "continued"))
 
-        home = str(Path.home().resolve())
-        with tempfile.TemporaryDirectory() as tmp:
-            proj = Path(tmp) / "proj"
-            proj.mkdir()
-            live = Live(proj)
-            live.create()
-            live.emit("run.start", run=1, t=1.0)
-            live.emit(
-                "run.end",
-                run=1,
-                ok=False,
-                t=2.0,
-                error={"message": f"missing {home}/secret/part.step", "file": f"{proj}/design.py", "source": "secret_code()"},
-            )
-            live.emit("note", id="n1", text=f"Publish failed: FileNotFoundError: '{home}/secret/part.step'")
-            live.emit("run.start", run=2, t=3.0)
-            out = Path(tmp) / "replay.html"
-            cli.replay(live, out)
-            html = out.read_text(encoding="utf-8")
-            self.assertNotIn(home, html)
-            self.assertNotIn(str(proj.resolve()), html)
-            self.assertNotIn("secret_code()", html)
-            blob = html.split('<script id="replay" type="application/json">', 1)[1].split("</script>", 1)[0]
-            payload = json.loads(blob)
-            events = payload["events"]
-            err = next(e["error"] for e in events if e.get("type") == "run.end" and e.get("run") == 1)
-            self.assertEqual(err["file"], "<project>/design.py")
-            self.assertEqual(err["message"], "missing ~/secret/part.step")
-            note = next(e["text"] for e in events if e.get("type") == "note")
-            self.assertIn("~/secret/part.step", note)
-            self.assertTrue(any(e.get("type") == "run.end" and e.get("run") == 2 and e.get("ok") is False for e in events))
+    def test_live_physics_is_the_try_tab_of_the_studio(self):
+        running, started = {}, []
+
+        def start(args, live, port):
+            started.append((port, args.mode, args.assembled, args.free_base))
+            running.update(url="http://127.0.0.1:77/", port=77, pid=1, assembled=args.assembled,
+                           mode="free" if args.mode == "auto" else args.mode)  # fmt: skip
+            return running
+
+        def close(live):
+            running.clear()
+
+        def info(server):
+            return {"available": True, "engine": "MuJoCo", "mode": server["mode"], "freeBase": False}
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
+            cli, start_studio=start, close_studio=close, physics_info=info, studio_server=lambda live: {**running} or None
+        ), mock.patch("open3dbuilds.doctor.check_update", return_value={}):
+            url = json.loads(self.call("studio", tmp, "--no-browser")[1])["url"]
+            self.assertEqual((url, started.pop()), ("http://127.0.0.1:77/", (0, "auto", True, False)))
+            answer = json.loads(self.call("live-physics", tmp, "--no-browser")[1])
+            self.assertEqual((answer["url"], answer["mode"]), ("http://127.0.0.1:77/?tab=try", "free"))
+            self.assertEqual(started.pop(), (77, "auto", False, False), "loose parts, at the same address")
+            self.call("live-physics", tmp, "--no-browser")
+            self.call("studio", tmp, "--no-browser")
+            self.assertEqual(started, [], "the running Studio is used again")
+            self.call("live-physics", tmp, "--no-browser", "--mode", "mechanism")
+            self.assertEqual(started.pop(), (77, "mechanism", False, False))
+            with mock.patch.object(cli, "physics_info", return_value={"available": False, "reason": "no MuJoCo"}):
+                with self.assertRaisesRegex(ValueError, "no MuJoCo"):
+                    cli.main(["live-physics", tmp, "--no-browser"])
+
+    def test_the_old_canvas_is_gone(self):
+        words = [a + b for a, b in (("open3dbuilds.", "server"), ("import ", "server"), ("assets/", "canvas"), ("assets/", "viewer"),
+                                    ("server", ".json"), ("viewers", ".json"), ("serve-", "physics"))]  # fmt: skip
+        root, found = SCRIPTS.parent, []
+        for folder in ("scripts", "assets", "docs", "references", "agents"):
+            for file in (root / folder).rglob("*"):
+                if file.suffix in (".py", ".js", ".css", ".html", ".md", ".yaml") and "target" not in file.parts:
+                    text = file.read_text("utf-8").replace("studio_server", "")
+                    found += [(file.name, word) for word in words if word in text]
+        self.assertEqual(found, [])
+        for gone in ("assets/" + "canvas", "assets/" + "viewer", "scripts/open3dbuilds/" + "server.py"):
+            self.assertFalse((root / gone).exists(), gone)
+
+
+class Look(unittest.TestCase):
+    """`look` with the real CAD kernel and renderer, and neither a browser nor a server."""
+
+    DESIGN = """import cadquery as cq
+def build(d):
+    d.part("base", cq.Workplane().box(40, 30, 6), color="#ff0000")
+    d.part("wall", cq.Workplane().box(200, 4, 60).translate((0, 30, 0)), process="reference", color="#0000ff")
+"""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.project = Path(folder.name).resolve() / "demo"
+        self.project.mkdir()
+        (self.project / "design.py").write_text(self.DESIGN, "utf-8")
+
+    def look(self, *options):
+        import numpy as np
+        from PIL import Image
+
+        answer = engine.main(["look", str(self.project), *options])
+        self.assertEqual(Path(answer["image"]).read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        with Image.open(answer["image"]) as picture:
+            self.assertEqual(picture.size, (1400, 1000))
+            colors = np.asarray(picture.convert("RGB")).astype(int)
+        red = (colors[..., 0] - colors[..., 2] > 60).mean()
+        blue = (colors[..., 2] - colors[..., 0] > 20).mean()
+        return answer, red, blue
+
+    def test_picture_without_a_browser(self):
+        from open3dbuilds import step
+
+        self.assertTrue(step.step(self.project)["ok"])  # nobody opened a session, so nothing was remembered
+        answer, red, blue = self.look()
+        self.assertNotIn("stale", answer)
+        self.assertGreater(red, 0.2)
+        self.assertGreater(blue, 0.05)
+        self.assertTrue(step.step(self.project)["ok"])
+        with mock.patch("open3dbuilds.look.load_scene", side_effect=AssertionError("ran the design again")):
+            self.assertGreater(self.look("--view", "top")[1], 0.5)
+            self.assertLess(self.look("--all")[1], red, "the wall has to fit now")
+            _, red, blue = self.look("--part", "base")
+            self.assertGreater(red, 0.2)
+            self.assertEqual(blue, 0)
+        self.assertEqual([p.name for p in (self.project / ".live").glob("*server*")], [])
+        design = self.project / "design.py"
+        os.utime(design, (time.time() + 5,) * 2)
+        self.assertIn("Run step first", self.look()[0]["stale"])
+
+    def test_plates(self):
+        from open3dbuilds import pipeline
+
+        with self.assertRaisesRegex(SystemExit, "Run build first"):
+            self.look("--plates")
+        pipeline.build(self.project)
+        _, red, blue = self.look("--plates", "--view", "top")
+        self.assertGreater(red, 0.002)
+        self.assertEqual(blue, 0, "a reference is not printed")
+
+    def test_wrong_names(self):
+        for option, value, problem in (("--view", "above", "choose from iso, front"), ("--part", "lid", "Known parts: base, wall")):
+            with self.assertRaisesRegex(SystemExit, problem):
+                self.look(option, value)
 
 
 if __name__ == "__main__":

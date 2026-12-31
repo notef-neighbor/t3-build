@@ -59,7 +59,7 @@ def prepare(d):
         if cad:
             if not p.shape.isValid() or p.shape.Volume() <= 1e-8:
                 raise ValueError(f"{p.id}: invalid CAD solid")
-            # The same triangles as on the canvas, so that a step already finds what would stop a build.
+            # The same triangles as in a step, so that a step already finds what would stop a build.
             corners, _ = mesher.triangles(p.shape, d.tolerance, d.angle)
             points, faces, _ = mesher.weld(corners)
             mesh = trimesh.Trimesh(points, faces, process=False)

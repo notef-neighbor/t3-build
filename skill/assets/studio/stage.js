@@ -1,16 +1,22 @@
 // Scene bounds & meshes ---------------------------------------------------------------------
 let minB = [Infinity, Infinity, Infinity], maxB = [-Infinity, -Infinity, -Infinity];
+const NOTHING = { vao: null, count: 0 };
 const partMeshes = DATA.parts.map(p => {
   // Cutouts are hidden at first and must not move the camera.
-  if (p.layer !== 'cut') for (let i = 0; i < p.v.length; i += 3)
-    for (let k = 0; k < 3; k++) { minB[k] = Math.min(minB[k], p.v[i+k]); maxB[k] = Math.max(maxB[k], p.v[i+k]); }
+  if (p.layer !== 'cut') { minB = minB.map((x, k) => Math.min(x, p.bounds[0][k])); maxB = maxB.map((x, k) => Math.max(x, p.bounds[1][k])); }
   return {
-    part: p,
-    gpu: buildTriMesh(p.v, p.f, hexRgb(p.color)),
+    part: p, gpu: NOTHING,
     edgesDark: p.ec ? buildEdgeVao(p.e, [0.10, 0.10, 0.09]) : null,
     edgesTerra: p.ec ? buildEdgeVao(p.e, [0.85, 0.47, 0.34]) : null,
   };
 });
+// Once the kernel has the parts (openRoom in hand.js).
+function packParts() {
+  partMeshes.forEach((item, i) => {
+    const { pos, nor } = T3Kernel.meshSoup(i);
+    item.gpu = makeVao(pos, nor, oneColor(pos.length / 3, hexRgb(item.part.color)));
+  });
+}
 if (!Number.isFinite(minB[0])) { minB = [-30,-30,0]; maxB = [30,30,25]; }
 const center = [0,1,2].map(k => (minB[k] + maxB[k]) / 2);
 // Height of the desk in CAD coordinates: the lowest real part, as in the physics engine.
@@ -45,28 +51,24 @@ const claudeGrid = buildClaudeGrid(radius * 3.2, gridStep);
 function buildQuad(x0, y0, x1, y1, z, rgb) {
   const pos = new Float32Array([x0,y0,z, x1,y0,z, x1,y1,z, x0,y0,z, x1,y1,z, x0,y1,z]);
   const nor = new Float32Array([0,0,1, 0,0,1, 0,0,1, 0,0,1, 0,0,1, 0,0,1]);
-  const col = new Float32Array(18);
-  for (let i=0;i<6;i++){ col[i*3]=rgb[0]; col[i*3+1]=rgb[1]; col[i*3+2]=rgb[2]; }
-  return makeVao(pos, nor, col);
+  return makeVao(pos, nor, oneColor(6, rgb));
 }
 const deskPlane = buildQuad(center[0]-radius*9, center[1]-radius*9, center[0]+radius*9, center[1]+radius*9, 0, [0.7,0.58,0.44]);
 
-// Ø22.6mm metallic reference coin placed next to the object
-function buildCoin(cx, cy, r = 11.3, h = 1.75) {
-  const segs = 36, verts = [], faces = [];
-  verts.push(cx, cy, 0, cx, cy, h);
-  for (let i=0;i<segs;i++) {
-    const a = i * Math.PI * 2 / segs;
-    verts.push(cx + r*Math.cos(a), cy + r*Math.sin(a), 0, cx + r*Math.cos(a), cy + r*Math.sin(a), h);
+// A round body around z from its outline, [radius, z] from the top down, with flat rings.
+function buildRound(outline, rgb, at = [0, 0, 0], segs = 36) {
+  const pos = [], nor = [], angles = Array.from({ length: segs + 1 }, (_, i) => i * 2 * Math.PI / segs);
+  for (let k = 1; k < outline.length; k++) for (let i = 0; i < segs; i++) {
+    const [[r0, z0], [r1, z1]] = [outline[k - 1], outline[k]], on = (r, z, a) => [at[0] + r * Math.cos(a), at[1] + r * Math.sin(a), at[2] + z];
+    const [a, b] = [angles[i], angles[i + 1]], mid = (a + b) / 2, out = z0 - z1, face = V3.norm([out * Math.cos(mid), out * Math.sin(mid), r1 - r0]);
+    pos.push(...on(r0, z0, a), ...on(r1, z1, a), ...on(r1, z1, b), ...on(r0, z0, a), ...on(r1, z1, b), ...on(r0, z0, b));
+    for (let j = 0; j < 6; j++) nor.push(...face);
   }
-  for (let i=0;i<segs;i++) {
-    const b0 = 2 + i*2, t0 = b0+1, b1 = 2 + ((i+1)%segs)*2, t1 = b1+1;
-    faces.push(1, t0, t1, 0, b1, b0, b0, b1, t1, b0, t1, t0);
-  }
-  return buildTriMesh(new Float32Array(verts), new Uint16Array(faces), [0.68, 0.70, 0.72]);
+  return makeVao(new Float32Array(pos), new Float32Array(nor), oneColor(pos.length / 3, rgb));
 }
+// Ø22.6 mm metallic reference coin placed next to the object
 const refCoinPos = [minB[0] - 20, minB[1] + 14, 3.0];
-const refCoin = buildCoin(refCoinPos[0], refCoinPos[1]);
+const refCoin = buildRound([[0, 1.75], [11.3, 1.75], [11.3, 0]], [0.68, 0.70, 0.72], [refCoinPos[0], refCoinPos[1], 0]);
 
 // Detect 3D gadget touchscreen part (e.g., `tft_screen`) and build live textured display quad
 // The plug that a display is wired to carries its name too (comp_J_TFT), and so does what holds the display.
@@ -156,45 +158,6 @@ const dynColBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, dynColBuf);
 gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dynLineCap), gl.DYNAMIC_DRAW);
 gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 0, 0);
 gl.bindVertexArray(null);
-
-// Stress GPU cache --------------------------------------------------------------------------
-const stressCache = new Map();
-let exaggerateBending = true;
-// Cap exaggerated deflection to ~15% of part diagonal so large deflections stay legible instead of looking snapped.
-const bendFactor = (st) => {
-  if (!st || !st.v || !st.d || !st.v.length) return 6.0;
-  if (st._maxBendScale == null) {
-    let mnX = 1e9, mnY = 1e9, mnZ = 1e9, mxX = -1e9, mxY = -1e9, mxZ = -1e9, maxD = 0;
-    for (let i = 0; i < st.v.length; i += 3) {
-      const x = st.v[i], y = st.v[i + 1], z = st.v[i + 2];
-      if (x < mnX) mnX = x; if (x > mxX) mxX = x;
-      if (y < mnY) mnY = y; if (y > mxY) mxY = y;
-      if (z < mnZ) mnZ = z; if (z > mxZ) mxZ = z;
-      const dm = Math.hypot(st.d[i], st.d[i + 1], st.d[i + 2]);
-      if (dm > maxD) maxD = dm;
-    }
-    const span = Math.hypot(mxX - mnX, mxY - mnY, mxZ - mnZ) || 1;
-    st._maxBendScale = maxD > 1e-6 ? Math.min(6.0, (span * 0.15) / maxD) : 6.0;
-  }
-  return st._maxBendScale;
-};
-const bendScale = (st) => exaggerateBending ? bendFactor(st) : 0.0;
-// Stress of the reddest color. It is below the peak, so that a single hot corner does not leave everything else blue.
-const colorTop = st => Math.max(st.p95 * 1.35, st.peak * 0.55, 0.01);
-function getStressGpu(st) {
-  const key = st.id + ':' + (exaggerateBending ? '6' : '0');
-  if (stressCache.has(key)) return stressCache.get(key);
-  const scale = bendScale(st);
-  const vmax = colorTop(st);
-  const def = new Float32Array(st.v.length);
-  for (let i=0;i<st.v.length;i++) def[i] = st.v[i] + st.d[i] * scale;
-  const fCols = Array.from(st.s, val => jetColor(val / vmax));
-  const gpu = buildTriMesh(def, st.f, fCols);
-  const edges = st.ec ? buildEdgeVao(st.e, [0.12, 0.14, 0.18]) : null;
-  const entry = { gpu, edges };
-  stressCache.set(key, entry);
-  return entry;
-}
 
 // Web Audio mechanical gear tick (Try it) ---------------------------------------------------
 let audioCtx = null, soundOn = true, lastTickIdx = 0;

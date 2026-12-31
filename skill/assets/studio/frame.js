@@ -35,6 +35,7 @@ function updateLiveHud() {
   const s = mj.state;
   setText('try-f', `${fixed(s.grabN, 2)} N`);
   setText('try-pause', ui(s.paused ? 'Resume' : 'Pause'));
+  if (s.mode === 'robot') updateRobotHud(s);
   if (s.mode !== 'mechanism') {
     setText('try-tilt', `${fixed(s.tilt, 1)}°`);
     setText('try-imp', `${fixed(s.contactN, 2)} N`);
@@ -179,9 +180,9 @@ function drawFrame(now) {
     setText('try-rpm', driveKind === 'slide' ? `${Math.abs(instVel * span).toFixed(0)} mm/s` : `${Math.abs(instVel * span / 360 * 60).toFixed(0)} RPM`);
     setText('try-auto', ui(mech.auto ? 'Pause' : 'Auto'));
   } else if (activeTab === 'try' && !hasMech) {
-    stepLivePhysics(dt);
+    stepBody(dt);
     setText('try-f', `${(sim.grab ? sim.grab.forceN : 0).toFixed(2)} N`);
-    setText('try-tilt', `${(sim.bodies[0] ? Q.tiltDeg(sim.bodies[0].quat) : 0).toFixed(1)}°`);
+    setText('try-tilt', `${(sim.body ? Q.tiltDeg(sim.body.quat) : 0).toFixed(1)}°`);
     setText('try-imp', `${sim.peakImpactN.toFixed(2)} N`);
   }
 
@@ -201,11 +202,12 @@ function drawFrame(now) {
   gl.useProgram(prog);
 
   const eye = getEye();
-  const vp = M4.mul(M4.persp(FOV, w / Math.max(h, 1), 0.5, Math.max(radius * 50, cam.dist * 4)), M4.lookAt(eye, cam.target, [0,0,1]));
+  const vp = cameraVp(w, h);
   gl.uniform3fv(U.eye, eye);
   gl.uniform3fv(U.oc, center);
   gl.uniform1f(U.orad, radius);
   gl.uniform1f(U.clip, 1e9);
+  gl.uniform4f(U.cut, 0, 0, 0, 0);
   gl.uniform4f(U.tint, 0, 0, 0, 0);
   updateHand(now, dt);
 
@@ -292,27 +294,7 @@ function drawFrame(now) {
   const calloutHtml = [];
   const st = activeStudy();
   if (st) {
-    const sg = getStressGpu(st);
-    gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.0, 1.0);
-    gl.uniformMatrix4fv(U.model, false, M4.ident());
-    gl.uniformMatrix4fv(U.mvp, false, vp);
-    gl.uniform1i(U.mode, 0); gl.uniform1f(U.alpha, shadeMode==='xray'?0.45:1.0); gl.uniform1f(U.boost, 0);
-    if (shadeMode !== 'wire') { gl.bindVertexArray(sg.gpu.vao); gl.drawArrays(gl.TRIANGLES, 0, sg.gpu.count); }
-    gl.disable(gl.POLYGON_OFFSET_FILL);
-    if (sg.edges) {
-      gl.uniform1i(U.mode, 1); gl.uniform1f(U.alpha, shadeMode==='wire'?0.85:0.45);
-      gl.bindVertexArray(sg.edges.vao); gl.drawArrays(gl.LINES, 0, sg.edges.count);
-    }
-    const p2 = project2D(vp, st.peakPt, cssW, cssH);
-    if (p2) calloutHtml.push(label('peak', `Peak ${st.peak.toFixed(2)} MPa`, p2));
-    if (st.loadCenter) {
-      const l2 = project2D(vp, st.loadCenter, cssW, cssH);
-      if (l2) calloutHtml.push(label('load', `Load ${Math.hypot(...st.force).toFixed(1)} N`, l2));
-    }
-    if (st.fixedCenter) {
-      const f2 = project2D(vp, st.fixedCenter, cssW, cssH);
-      if (f2) calloutHtml.push(label('fixed', 'Fixed clamp', f2));
-    }
+    calloutHtml.push(...drawStudy(vp, st, (cls, text, pt) => { const at = project2D(vp, pt, cssW, cssH); return at ? label(cls, text, at) : ''; }));
   } else {
     // Solid parts first, so that they show through the translucent ones.
     const shown = partMeshes.map(item => ({ item, style: jointStyle(item.part, partStyle(item.part)) })).filter(x => x.style);
@@ -325,7 +307,7 @@ function drawFrame(now) {
       const isLed = /^led/i.test(p.id) && typeof tools !== 'undefined' && tools.fwCompiled;
       const ledMax = isLed ? Math.max(fwLive.ledRgb[0], fwLive.ledRgb[1], fwLive.ledRgb[2]) : 0;
       const ledBoost = ledMax * 0.25;
-      const boost = style.boost + ledBoost + ((mj.grab?.part.id===p.id || mech.grab?.part.id===p.id || sim.grab?.body.parts.includes(p)) ? 0.12
+      const boost = style.boost + ledBoost + ((mj.grab?.part.id===p.id || mech.grab?.part.id===p.id || (sim.grab && looseParts.includes(p))) ? 0.12
         : (mech.hoverId===p.id || (activeTab==='editor' && !selectedJointName && selectedPartId===p.id)) ? 0.05 : 0.0);
       gl.depthMask(!style.ghost);
       if (style.ghost) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
@@ -396,7 +378,7 @@ function drawFrame(now) {
     }
     // Live grab spring tether
     if (activeTab === 'try' && sim.grab) {
-      const a = V3.add(sim.grab.body.pos, Q.rot(sim.grab.body.quat, sim.grab.localPt)), b = sim.grab.target;
+      const a = bodyPoint(sim.body, sim.grab.localPt), b = sim.grab.target;
       drawDynLines(vp, [a[0],a[1],a[2], b[0],b[1],b[2]], [0.95,0.55,0.2, 1.0,0.86,0.3]);
     }
     drawHand(handState.pose, handState.alpha, vp, eye);

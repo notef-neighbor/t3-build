@@ -1,6 +1,6 @@
 """Display meshes with exact surface normals and the real edges of the solid.
 
-The canvas draws what the CAD kernel knows, so a fillet looks smooth, a corner looks sharp, and seams
+Pictures show what the CAD kernel knows, so a fillet looks smooth, a corner looks sharp, and seams
 of round faces stay invisible.
 """
 
@@ -82,7 +82,7 @@ def triangles(shape, tolerance, angle):
     from OCP.TopLoc import TopLoc_Location
 
     # Once a solid carries a mesh, the kernel measures the mesh. A design that checks its own size would
-    # then get other numbers with a canvas than without, so the mesh goes onto a copy.
+    # then get other numbers with a recorder than without, so the mesh goes onto a copy.
     shape = Shape.cast(BRepBuilderAPI_Copy(shape.wrapped, False, False).Shape())
     BRepMesh_IncrementalMesh(shape.wrapped, tolerance, False, angle, True)
     # Reading nodes one by one from Python is slow. The STL writer visits faces in the same order.
@@ -164,16 +164,3 @@ def tessellate(shape, tolerance=0.055, angle=0.13):
 def from_mesh(mesh, crease=25):
     """Scans and imported triangles. Smooth below the crease angle, sharp above it."""
     return shade(np.asarray(mesh.vertices, float), np.asarray(mesh.faces), crease=crease)
-
-
-def flat(corners):
-    """Overlays such as removed material. Every triangle keeps its own normal."""
-    normal = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]).astype(float)
-    size = np.linalg.norm(normal, axis=1, keepdims=True)
-    normal = np.divide(normal, size, out=np.zeros_like(normal), where=size > 0)
-    return Display(
-        corners.reshape(-1, 3),
-        np.repeat(normal, 3, axis=0),
-        np.arange(3 * len(corners)).reshape(-1, 3),
-        np.zeros((0, 2), int),
-    )

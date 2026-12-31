@@ -1,4 +1,4 @@
-"""Run design.py without publishing a version: quick, forgiving, on the canvas or just as a trial."""
+"""Run design.py without publishing a version: quick, forgiving, remembered or just as a trial."""
 
 import runpy
 import time
@@ -154,7 +154,7 @@ def examine(project, settings, recorder, asked=()):
     except (Exception, SystemExit) as exc:
         error = explain(exc, path)
     recorder.finish(complete=error is None)
-    overlaps = recorder.announce(d)
+    overlaps = recorder.clashes()
     news = recorder.news
     if (
         not error
@@ -184,7 +184,7 @@ def examine(project, settings, recorder, asked=()):
                 if not c["ok"]
             ],
         },
-        "overlaps": [{k: v for k, v in o.items() if k != "mesh"} for o in overlaps],
+        "overlaps": overlaps,
         "warnings": warnings,
         "pinned": {k: d.params[k]["value"] for k in d.pinned()},
     }
@@ -197,7 +197,7 @@ def answer(result, started):
 
 
 def step(project, patch=None):
-    """Run the design and show on the canvas what changed."""
+    """Run the design, remember it and tell what changed."""
     started = time.monotonic()
     settings = merge(saved_settings(project), patch or {})
     recorder = Recorder(Live(project), settings.get("colors"))
@@ -211,7 +211,7 @@ def step(project, patch=None):
 
 
 def attempt(project, patch=None, limits=False):
-    """The same answer as step, but nothing appears on the canvas and nothing is stored."""
+    """The same answer as step, but nothing is stored."""
     started = time.monotonic()
     settings, cache = merge(saved_settings(project), patch or {}), {}
 

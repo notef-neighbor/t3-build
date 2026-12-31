@@ -1197,40 +1197,6 @@ def mfg_summary(project: Path) -> dict:
     }
 
 
-def main(argv: list[str]) -> dict:
-    """CLI entrypoint for `t3build pcb <status|generate> ...`."""
-    import argparse
-
-    parser = argparse.ArgumentParser(prog="t3build pcb", description="Code-to-PCB manufacturing pack generator")
-    sub = parser.add_subparsers(dest="sub", required=True)
-    s = sub.add_parser("status", help="Check t3-pcb engine and list PCB templates")
-    s.add_argument("project", type=Path, nargs="?")
-
-    g = sub.add_parser("generate", help="Generate autorouted PCB (Gerbers, JLCPCB BOM/CPL, KiCad, SVG, SPICE, enclosure)")
-    g.add_argument("project", type=Path)
-    g.add_argument("--template", choices=sorted(BOARD_TEMPLATES), help="Board template (default: pwm_motor_controller)")
-    g.add_argument("--spec-file", type=Path, help="JSON board specification file")
-    g.add_argument("--board-file", type=Path, help="JSON board specification file (alias)")
-    g.add_argument("--no-enclosure", action="store_true", help="Do not scaffold CadQuery enclosure")
-    g.add_argument("--no-simulate", action="store_true", help="Skip ngspice power-tree simulation")
-    g.add_argument("--force", action="store_true", help="Allow replacing an imported board and existing enclosure design.py")
-
-    args = parser.parse_args(argv)
-    if args.sub == "status":
-        res = status()
-        if args.project:
-            res["project"] = mfg_summary(args.project)
-            res["order"] = order_state(args.project)
-        return res
-    spec = None
-    if args.spec_file:
-        spec = json.loads(args.spec_file.read_text(encoding="utf-8"))
-    return generate_pcb(
-        args.project,
-        template=args.template,
-        spec=spec,
-        board_file=args.board_file,
-        enclosure=not args.no_enclosure,
-        simulate=not args.no_simulate,
-        force_enclosure=args.force,
-    )
+def report(project: Path | None = None) -> dict:
+    """The engine and its templates, with a project also its files and whether they may be ordered."""
+    return {**status(), **({"project": mfg_summary(project), "order": order_state(project)} if project else {})}

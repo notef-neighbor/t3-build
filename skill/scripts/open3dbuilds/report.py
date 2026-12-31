@@ -144,7 +144,7 @@ def _last_error(project, with_code):
 
 def _without_frames(data):
     if isinstance(data, dict):
-        return {k: _without_frames(v) for k, v in data.items() if k not in ("frames", "trajectoryMm")}
+        return {k: _without_frames(v) for k, v in data.items() if k not in ("frames", "trajectoryMm", "ja")}
     return [_without_frames(v) for v in data] if isinstance(data, list) else data
 
 
@@ -291,7 +291,7 @@ def draft_report(
     include_design: bool = False,
     include_board: bool = False,
     labels: list[str] | None = None,
-    repo: str = DEFAULT_REPO,
+    repo: str | None = None,
     submit: bool = False,
     output: Path | None = None,
 ) -> dict:
@@ -303,7 +303,8 @@ def draft_report(
         raise ValueError(f"The title needs 1 to {MAX_TITLE} characters")
     if not str(summary or "").strip():
         raise ValueError("The summary is empty")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo or ""):
+    repo = repo or DEFAULT_REPO
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise ValueError(f"Invalid repo {repo!r}. Use OWNER/REPO")
 
     given = Path(project).expanduser() if project else None

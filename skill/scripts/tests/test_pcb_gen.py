@@ -21,6 +21,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import commands  # noqa: E402
 from open3dbuilds import pcb_gen  # noqa: E402
 
 
@@ -465,16 +466,16 @@ class TestPcbGen(unittest.TestCase):
                 t3_preview._collect_scene_data(project)
             self.assertNotIn("pcb generate", str(error.exception))
             with self.assertRaisesRegex(ValueError, "easyeda enclosure"):
-                pcb_gen.main(["generate", tmp, "--no-enclosure"])
+                commands.run(["pcb", "generate", tmp, "--no-enclosure"])
             self.assertEqual(before, [p.read_bytes() for p in paths])
             self.assertFalse((project / "design.py").exists())
             for extra in (["--force"], []):
-                self.assertTrue(pcb_gen.main(["generate", tmp, "--no-simulate", "--no-enclosure", *extra])["ok"])
+                self.assertTrue(commands.run(["pcb", "generate", tmp, "--no-simulate", "--no-enclosure", *extra])["ok"])
                 self.assertEqual(easyeda._load_spec(project)["source"]["generator"], "t3-pcb")
             easyeda.import_pcb(project, board)
             custom = project / "custom.json"
             custom.write_text(json.dumps(pcb_gen.BOARD_TEMPLATES["sensor_breakout"]))
-            self.assertTrue(pcb_gen.main(["generate", tmp, "--spec-file", str(custom), "--no-simulate"])["ok"])
+            self.assertTrue(commands.run(["pcb", "generate", tmp, "--spec-file", str(custom), "--no-simulate"])["ok"])
 
     def pack(self, tmp, **sim):
         """A generated board. `sim` is what an older version saved in circuit_sim.json."""
@@ -582,8 +583,8 @@ class TestPcbGen(unittest.TestCase):
     def test_cli_status_reports_the_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = self.pack(tmp)
-            self.assertEqual(pcb_gen.main(["status", str(root)])["order"], pcb_gen.order_state(root))
-            self.assertNotIn("order", pcb_gen.main(["status"]))
+            self.assertEqual(commands.run(["pcb", "status", str(root)])["order"], pcb_gen.order_state(root))
+            self.assertNotIn("order", commands.run(["pcb", "status"]))
 
     def test_studio_kit_download_filename(self):
         from urllib.parse import unquote

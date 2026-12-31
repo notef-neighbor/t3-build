@@ -1,5 +1,7 @@
 """Project API. Geometry and linear distances are in mm. Z is up."""
 
+import copy
+import difflib
 import itertools
 import math
 import re
@@ -11,6 +13,7 @@ import numpy as np
 import trimesh
 
 from .live import Live, resolve_language
+from .robot import COLLISION_SHAPES, MOTOR_KEYS, SENSORS, WORLD, joint_spec, one_of
 
 
 def scalar(x, key="number"):
@@ -36,6 +39,16 @@ def normal(x):
     if np.linalg.norm(x) < 1e-9:
         raise ValueError("Axis cannot be zero")
     return (x / np.linalg.norm(x)).tolist()
+
+
+def several(x, key):
+    """One name, or a list of names without repeats."""
+    names = [x] if isinstance(x, str) else list(x) if isinstance(x, (list, tuple)) else []
+    if not names or not all(isinstance(name, str) for name in names):
+        raise ValueError(f"{key} must be a part or a non-empty list of parts")
+    if len(set(names)) != len(names):
+        raise ValueError(f"{key} names a part twice")
+    return names
 
 
 def solid(shape):
@@ -76,6 +89,16 @@ class Part:
     motion: dict = field(default_factory=dict)
     mesh: object = None
     info: dict = field(default_factory=dict)
+    mass_g: float = None  # as weighed. It decides the density
+    collide: str = "hull"
+
+    def weigh(self):
+        """Everything that computes a mass reads the density, so let it lead to the stated mass."""
+        if self.mass_g is not None:
+            mesh = isinstance(self.shape, trimesh.Trimesh)
+            volume = abs(float(self.shape.volume if mesh else self.shape.Volume()))
+            if volume > 1e-8:  # prepare() refuses anything smaller
+                self.density = self.mass_g * 1000 / volume
 
 
 def driver_spec(label, span, unit, seconds, loop, samples, description):
@@ -164,6 +187,7 @@ class Design:
         self.driver = {}
         self.scenes = []
         self.spin_settings = None
+        self.robot = {"base": None, "joints": {}, "fixes": [], "couples": [], "poses": {}, "sensors": {}}
         self.obstacle = None  # why this could not be published yet
         self.samples = 9
         self.view = [0.86, -1.35, 1.05]
@@ -231,7 +255,10 @@ class Design:
         note="",
         metallic=0.06,
         roughness=0.44,
+        mass=None,
+        collide="hull",
     ):
+        """`mass` is the weight in grams and wins over the density. `collide` is the shape for contacts."""
         uid(key)
         if key.lower() in (s.lower() for s in self.parts):
             raise ValueError(f"Duplicate part {key}")
@@ -250,6 +277,9 @@ class Design:
             or not 0 <= scalar(roughness) <= 1
         ):
             raise ValueError(f"{key}: check density, metalness and roughness")
+        if mass is not None and scalar(mass, f"{key}: mass") <= 0:
+            raise ValueError(f"{key}: mass must be positive, in grams")
+        one_of(collide, COLLISION_SHAPES, f"{key}: collide")
         try:
             body = solid(shape)
         except ValueError as exc:
@@ -267,12 +297,14 @@ class Design:
             note,
             metallic,
             roughness,
-            weighed=density is not None or process == "print",
+            weighed=density is not None or mass is not None or process == "print",
+            mass_g=None if mass is None else float(mass),
+            collide=collide,
         )
+        self.parts[key].weigh()
         if key in self.sketched:
             self.sketched[key] = shape
         elif self.recorder:
-            self.recorder.heading(self)
             self.recorder.part(self.parts[key], shape)
         return self.parts[key]
 
@@ -341,8 +373,14 @@ class Design:
             raise ValueError("Use positive angular impulse and damping")
         self.spin_settings = {"impulse": impulse, "damping": damping}
 
-    def stress(self, key, *, fixed, loaded, force, young, poisson=0.33, size=3, label=None):
-        """Extremal planar patches like '-x' or ['+z', [xmin,ymin,zmin],[xmax,ymax,zmax]]."""
+    def stress(self, key, *, fixed, loaded, force, young, poisson=0.33, size=3, label=None, fix_label="", load_label=""):
+        """Extremal planar patches like '-x' or ['+z', [xmin,ymin,zmin],[xmax,ymax,zmax]].
+
+        `fix_label` and `load_label` name the two patches for people, such as "Wall" and "Motor".
+        """
+        names = {"fix_label": fix_label, "load_label": load_label}
+        if not all(isinstance(name, str) for name in names.values()):
+            raise ValueError(f"{key}: fix_label and load_label must be text")
         self.studies.append(
             {
                 "id": key,
@@ -353,8 +391,135 @@ class Design:
                 "poisson": scalar(poisson),
                 "size": scalar(size),
                 "label": label or self.parts[key].label,
+                **{k: name.strip() for k, name in names.items() if name.strip()},
             }
         )
+
+    study = stress
+
+    # A robot is a graph of parts and joints, in assembly coordinates: mm, degrees and grams. Entries keep the
+    # argument names of robot.AssemblyGraph, so that each of them can be passed on as it is.
+
+    def base(self, part, *, free=False):
+        """The part that carries the rest: fixed in space, or free to move and fall."""
+        if not isinstance(free, bool):
+            raise ValueError("base: free must be True or False")
+        if self.robot["base"]:
+            raise ValueError(f"The base is already {self.robot['base']['part']}. Call base() once")
+        self.robot["base"] = {"part": self._robot_part(part, "base"), "free": free}
+
+    def joint(self, name, parent, child, *, kind="hinge", axis="z", at=(0, 0, 0), limits=None, motor=None,
+              damping=0.0, frictionloss=0.0, armature=0.0):
+        """Let `child`, one part or a list that moves as one, move against `parent`.
+
+        `at` is a point on the axis. Limits are degrees or mm from the assembled pose. A motor is
+        dict(volts=, stall_nm=, rpm=) on a hinge, dict(volts=, stall_n=, mm_s=) on a slide, or the name
+        of a motor preset. `armature` is the rotor inertia at the output in kg·m² or kg. With a motor, 0
+        means that the compiler estimates it.
+        """
+        uid(name)
+        if name in self.robot["joints"]:
+            raise ValueError(f"Duplicate joint {name}")
+        if parent != WORLD:
+            self._robot_part(parent, name)
+        children = [self._robot_part(key, name) for key in several(child, f"{name}: child")]
+        if parent in children:
+            raise ValueError(f"{name}: {parent} cannot be both parent and child")
+        spec = joint_spec(name, kind, axis, at, limits, motor, damping, frictionloss, armature)
+        self.robot["joints"][name] = {**spec, "parent": parent, "child": children}
+
+    def fix(self, a, b):
+        """Make part `a` and part `b`, or every part of the list `b`, one rigid piece."""
+        self._robot_part(a, "fix")
+        others = [self._robot_part(key, "fix") for key in several(b, "fix: b")]
+        if a in others:
+            raise ValueError(f"fix: {a} cannot be fixed to itself")
+        self.robot["fixes"] += [{"a": a, "b": key} for key in others]
+
+    def couple(self, child_joint, parent_joint, *, ratio=1.0):
+        """Gear one joint to another: degrees or mm of the child per degree or mm of the parent."""
+        for name in (child_joint, parent_joint):
+            self._robot_joint(name, "couple")
+        if scalar(ratio, f"{child_joint}: ratio") == 0:
+            raise ValueError(f"{child_joint}: ratio must not be zero")
+        leaders = {c["child"]: c["parent"] for c in self.robot["couples"]}
+        if child_joint in leaders:
+            raise ValueError(f"Joint {child_joint} already follows {leaders[child_joint]}")
+        leader = parent_joint
+        while leader != child_joint and leader in leaders:
+            leader = leaders[leader]
+        if leader == child_joint:
+            raise ValueError(f"Joint {child_joint} would follow itself through {parent_joint}")
+        self.robot["couples"].append({"child": child_joint, "parent": parent_joint, "ratio": float(ratio)})
+
+    def pose(self, name, **joints):
+        """Name a pose by joint values in degrees or mm. Joints left out stay as assembled. A robot starts in "stand"."""
+        uid(name)
+        if name in self.robot["poses"]:
+            raise ValueError(f"Duplicate pose {name}")
+        values = {}
+        for key, value in joints.items():
+            limits = self._robot_joint(key, f"Pose {name}")["limits"]
+            values[key] = scalar(value, f"Pose {name}: {key}")
+            if limits and not limits[0] - 1e-9 <= value <= limits[1] + 1e-9:
+                raise ValueError(f"Pose {name}: {key} = {value:g} is outside its limits ({limits[0]:g}, {limits[1]:g})")
+        self.robot["poses"][name] = values
+
+    def sensor(self, name, part, *, kind="imu", at=(0, 0, 0)):
+        """A sensor on a part, its axes along the assembly axes."""
+        uid(name)
+        if name in self.robot["sensors"]:
+            raise ValueError(f"Duplicate sensor {name}")
+        one_of(kind, SENSORS, f"{name}: kind")
+        self.robot["sensors"][name] = {"name": name, "part": self._robot_part(part, name), "kind": kind, "at": vec(at)}
+
+    def _robot_part(self, key, where):
+        if isinstance(key, str) and key in self.parts:
+            return key
+        close = difflib.get_close_matches(str(key), self.parts, 1)
+        raise ValueError(f"{where}: unknown part {key!r}. "
+                         + (f"Did you mean {close[0]!r}?" if close else "Create it with part() first"))
+
+    def _robot_joint(self, key, where):
+        joint = self.robot["joints"].get(key) if isinstance(key, str) else None
+        if joint is None:
+            close = difflib.get_close_matches(str(key), self.robot["joints"], 1)
+            raise ValueError(f"{where}: unknown joint {key!r}. "
+                             + (f"Did you mean {close[0]!r}?" if close else "Declare it with joint() first"))
+        if joint["kind"] not in MOTOR_KEYS:
+            raise ValueError(f"{where}: {key} is a {joint['kind']} joint. Only a hinge or a slide has one value")
+        return joint
+
+    def has_robot_graph(self):
+        return any(self.robot.values())
+
+    def validate_robot_graph(self):
+        """Check that every part of the graph still exists. Each word has checked the rest already."""
+        graph = self.robot
+        if self.has_robot_graph() and (self.driver or any(p.motion for p in self.parts.values())):
+            raise ValueError("A design moves either with drive() and move(), or as a robot with base() and joint(). Use one of them")
+        named = [("base", graph["base"]["part"])] if graph["base"] else []
+        named += [(name, key) for name, j in graph["joints"].items() for key in (j["parent"], *j["child"]) if key != WORLD]
+        named += [("fix", key) for pair in graph["fixes"] for key in pair.values()]
+        named += [(name, sensor["part"]) for name, sensor in graph["sensors"].items()]
+        for where, key in named:
+            self._robot_part(key, where)
+
+    def robot_spec(self):
+        """The robot graph as JSON data that shares nothing with this design."""
+        self.validate_robot_graph()
+        graph = {k: list(v.values()) if k in ("joints", "sensors") else v for k, v in self.robot.items()}
+        meta = {key: {"mass_g": p.mass_g, "collide": p.collide, "weighed": p.weighed} for key, p in self.parts.items()}
+        return copy.deepcopy({**graph, "partMeta": meta})
+
+    def declared(self):
+        """What report.json holds beyond the older keys: the robot, or what other designs say about their parts."""
+        if self.has_robot_graph():
+            return {"robot": self.robot_spec()}
+        meta = {key: {k: v for k, v in (("mass_g", p.mass_g), ("collide", p.collide)) if v not in (None, "hull")}
+                for key, p in self.parts.items()}
+        meta = {key: values for key, values in meta.items() if values}
+        return {"partMeta": meta} if meta else {}
 
     def input(self, name):
         base = (self.root / "inputs").resolve()
@@ -371,6 +536,7 @@ class Design:
             for key in step["parts"]:
                 if key not in self.parts:
                     raise ValueError(f"Unknown part in step: {key}")
+        self.validate_robot_graph()
         if any(bool(p.motion) for p in self.parts.values()) != bool(self.driver):
             raise ValueError("Use drive() and move() together")
         if self.driver:
@@ -484,3 +650,4 @@ class Design:
         p.shape = solid((p.shape.cut(tool) if e["op"] == "cut" else p.shape.fuse(tool)).clean())
         if abs(old - p.shape.Volume()) < 1e-6:
             raise ValueError(f"{p.label}: sketch has no effect, check its plane, offset and depth")
+        p.weigh()

@@ -6,7 +6,6 @@ design.py runs inside the CAD engine and reads the files this module puts into i
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import os
@@ -14,7 +13,6 @@ import re
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -652,65 +650,10 @@ def convert_model(
 # Command line ------------------------------------------------------------------------------------
 
 
-class _Parser(argparse.ArgumentParser):
-    def error(self, message):
-        raise Failed(message)
-
-
-def _parse(argv):
-    parser = _Parser(prog="t3build sculta", description="Sculta bridge for T3 Build projects")
-    commands = parser.add_subparsers(dest="cmd", required=True, parser_class=_Parser)
-    commands.add_parser("status", help="Where Sculta is and which version")
-    evaluate = commands.add_parser("eval", help="Evaluate a Sculta script into a project")
-    render = commands.add_parser("render", help="PNG preview of the latest build")
-    draw = commands.add_parser("draw", help="SVG blueprint of the latest build, in mm")
-    convert = commands.add_parser("convert", help="Export the latest build to other formats")
-    for command in (evaluate, render, draw, convert):
-        command.add_argument("project", type=Path)
-    source = evaluate.add_mutually_exclusive_group(required=True)
-    source.add_argument("--script", type=Path)
-    source.add_argument("--code")
-    evaluate.add_argument("--title")
-    evaluate.add_argument("--scale", type=float, default=1.0)
-    evaluate.add_argument("--force", action="store_true", help="Replace design.py, keeping a backup")
-    render.add_argument("--out", type=Path)
-    render.add_argument("--size", type=int, default=1024)
-    render.add_argument("--view", default="quad", choices=VIEWS)
-    draw.add_argument("--out", type=Path)
-    draw.add_argument("--part")
-    convert.add_argument(
-        "--to", "--format", dest="formats", action="append", required=True, help="Repeat or separate with commas"
-    )
-    convert.add_argument("--out", type=Path, help="Folder, default <project>/exports")
-    convert.add_argument("--part")
-    return parser.parse_args(argv)
-
-
 def main(argv: list[str]) -> dict:
+    import commands
+
     try:
-        args = _parse(argv)
-        if args.cmd == "status":
-            return status()
-        if args.cmd == "eval":
-            return eval_to_project(
-                args.project,
-                script=args.script,
-                code=args.code,
-                title=args.title,
-                scale=args.scale,
-                force=args.force,
-            )
-        if args.cmd == "render":
-            return render_quad(args.project, out=args.out, size=args.size, view=args.view)
-        if args.cmd == "draw":
-            return draw_blueprint(args.project, out=args.out, part=args.part)
-        formats = [f for item in args.formats for f in item.split(",")]
-        return convert_model(args.project, formats=formats, out_dir=args.out, part=args.part)
-    except (OSError, ValueError) as exc:
+        return commands.run(["sculta", *argv])
+    except (OSError, ValueError, SystemExit) as exc:
         return {"ok": False, "error": str(exc)}
-
-
-if __name__ == "__main__":
-    answer = main(sys.argv[1:])
-    print(json.dumps(answer, ensure_ascii=False, indent=2))
-    sys.exit(0 if answer.get("ok") else 1)

@@ -7,12 +7,14 @@ the hand and the parts as they are drawn and measure the exact overlap of both.
 """
 
 import base64
+import gzip
 import json
 import re
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import manifold3d
 import numpy as np
@@ -22,8 +24,24 @@ import test_studio as studio
 
 from open3dbuilds import t3_preview
 
-ASSET = t3_preview.PANELS / "hand_mesh.json"
+ASSET, WASM = t3_preview.PANELS / "hand_mesh.json", t3_preview.PANELS / "t3_kernel.wasm"
 INDEX, THUMB = 7, 4  # bones at the ends of the two fingers that hold
+
+
+def with_kernel():
+    """A patch that gives every page the 3D kernel, or None once `t3_preview.py` does that itself."""
+    if "t3-kernel-wasm" in t3_preview.HTML_SHELL:
+        return None
+    packed = base64.b64encode(gzip.compress(WASM.read_bytes(), 9, mtime=0)).decode()
+    tag = f'<script id="t3-kernel-wasm" type="application/octet-stream">{packed}</script>\n@@EXTRA_SCRIPTS@@'
+    return mock.patch.multiple(t3_preview, HAND_JS=("kernel.js", *t3_preview.HAND_JS),
+                               HTML_SHELL=t3_preview.HTML_SHELL.replace("@@EXTRA_SCRIPTS@@", tag))  # fmt: skip
+
+
+def setUpModule():
+    if patch := with_kernel():
+        patch.start()
+        unittest.addModuleCleanup(patch.stop)
 
 
 def numbers(text, dtype):
@@ -72,6 +90,17 @@ class AssetTest(unittest.TestCase):
                 with self.subTest(curl=curl, gap=gap):
                     self.assertAlmostEqual(along[near & (owner == INDEX)].min(), gap / 2, delta=1.3)
                     self.assertAlmostEqual(along[near & (owner == THUMB)].max(), -gap / 2, delta=1.3)
+
+    def test_joints_and_rest_fit_the_key_poses(self):
+        """The kernel turns bones around these joints. It takes the pose in the file for the one with all bones at rest."""
+        joints, rest = np.array(self.rig["joints"], float), np.array(self.rig["rest"], float)
+        self.assertEqual((joints.shape, rest.shape), ((17, 3), (17, 4)))
+        np.testing.assert_allclose(np.linalg.norm(rest, axis=1), 1, atol=1e-4)
+        parent = [0, 0, 0, 2, 3, 0, 5, 6, 0, 8, 9, 0, 11, 12, 0, 14, 15]
+        at = np.c_[joints, np.ones(17)]
+        for bone in range(1, 17):
+            own, held = (np.einsum("cgij,j->cgi", self.poses[:, :, b], at[bone]) for b in (bone, parent[bone]))
+            self.assertLess(np.linalg.norm(own - held, axis=-1).max(), 0.05, f"bone {bone} comes off its joint, in mm")
 
     def test_sticks_fit_the_shader(self):
         sizes = {int(n) for n in re.findall(r"uStick[AB]\[(\d+)\]|i < (\d+); i\+\+\) \{\s+vec3 a = uStickA", t3_preview.HTML_TEMPLATE) for n in n if n}
@@ -251,12 +280,9 @@ class HoldTest(HoldCase):
         self.show(SHAFT)
         found = self.page.js("""(() => {
           const plan = planHand, ran = [];
-          planHand = (tasks, scene) => {
-            let asked = 0;
-            const counted = tasks.map(t => ({ ...t, space: (x, y, z) => { asked++; return t.space(x, y, z); } }));
-            const best = plan(counted, scene), t0 = performance.now();
-            plan(tasks, scene);
-            ran.push({ best, asked, ms: performance.now() - t0 });
+          planHand = (...task) => {
+            const t0 = performance.now(), best = plan(...task);
+            ran.push({ best, asked: T3Kernel.asked, ms: performance.now() - t0 });
             return best;
           };
           const part = crankPart().part;

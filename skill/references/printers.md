@@ -38,7 +38,7 @@ open3dbuilds build builds/desk-hook --default-slicing --clear-exclusions --desig
 | --- | --- |
 | `--only ID ...` | Put only these parts on plates, for a test print. `all` returns to everything. All other files stay complete |
 | `--color-limit N` | At most N colors on a plate. 1 separates by color, 0 means no limit |
-| `--single-color '#RRGGBB'` | One color on all plates. The canvas keeps the design colors, `--design-colors` returns to them |
+| `--single-color '#RRGGBB'` | One color on all plates. The Studio keeps the design colors, `--design-colors` returns to them |
 | `--color ID='#RRGGBB'` | Another color for one part |
 | `--walls`, `--infill`, `--layer` | The same print hints for all parts. `--default-slicing` returns to those in `design.py` |
 | `--margin` | Free edge of the bed, 9 mm if not set |

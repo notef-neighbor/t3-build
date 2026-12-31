@@ -73,7 +73,7 @@ def check_update(*, force: bool = False) -> dict:
 
 def _engine_python(install: bool = True) -> Path | None:
     try:
-        py = Path(environment.wait(None, False) if install else environment.ready() or "")
+        py = Path(environment.wait() if install else environment.ready() or "")
         return py if py.is_file() else None
     except Exception:
         return None

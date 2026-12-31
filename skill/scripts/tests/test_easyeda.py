@@ -35,6 +35,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
+from engine import main as answer  # noqa: E402
 from open3dbuilds import easyeda  # noqa: E402
 
 KICAD = Path(os.environ.get("OPEN3DBUILDS_TEST_KICAD") or "__unset_kicad_fixture__")
@@ -280,7 +281,7 @@ def lopsided():
 
 
 def run(*argv):
-    return easyeda.main([str(a) for a in argv])
+    return answer(["easyeda", *map(str, argv)])
 
 
 def read(project):

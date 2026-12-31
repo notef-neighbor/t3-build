@@ -37,7 +37,7 @@ t3build report builds/gears --title "Gears slip at 600 rpm" --summary "The drive
 
 | Command | Options | MCP |
 | --- | --- | --- |
-| `open` | `--title` `--lang ja\|en\|zh` `--fresh` `--port` `--no-browser` | yes, `no_browser` defaults to true |
+| `open` | `--title` `--lang ja\|en\|zh` `--fresh`, and the options of `studio` but `--stop` | yes, `no_browser` defaults to true |
 | `plan` | `--title` `--summary` `--size X Y Z` `--part ID=LABEL` | yes, `parts` |
 | `step` | `--say` `--next` `--set KEY=NUMBER` | yes |
 | `try` | `--limits` `--set KEY=NUMBER` | yes |
@@ -45,7 +45,16 @@ t3build report builds/gears --title "Gears slip at 600 rpm" --summary "The drive
 | `notes`, `reply NOTE TEXT` | `notes`: `--wait SECONDS` `--all` | yes, `wait` in seconds and `all` for notes |
 | `status`, `close` | | yes |
 | `init` | `--example NAME` or `--from-file FILE` | no |
-| `say TEXT`, `doing TEXT`, `replay`, `setup` | | no |
+| `say TEXT`, `doing TEXT`, `setup` | | no |
+
+- `open` creates or continues the session. If there is a `design.py`, it answers like `studio`. Otherwise, and while the CAD engine is being installed, it answers with `"studio": "closed"` and `nextAction`.
+- `look` draws the model of the last `step` without Studio or browser: `{"image","view"}`, and `stale` if `design.py` changed since. `image` is a PNG of 1400 × 1000 in `.live/shots/`. `--view` is `iso` (default), `front`, `back`, `left`, `right`, `top` or `bottom`. `--plates` draws the print plates of the last build.
+- `step` lists under `pinned` the values set with a slider or `--set`.
+
+```sh
+t3build look builds/gears --view front
+# {"image":"…/builds/gears/.live/shots/1f0c9a3e.png","view":"front"}
+```
 
 ### Publish
 
@@ -63,15 +72,49 @@ t3build report builds/gears --title "Gears slip at 600 rpm" --summary "The drive
 | `physics` | `--mode drop\|stability\|push\|mechanism\|contact-trial` `--height MM` `--tilt DEG` `--force FX FY FZ` `--part ID` `--duration S` `--friction` `--assembled`; for `mechanism`: one of `--flick` `--torque` `--rpm`, and `--free-base`; for `contact-trial`: [below](#contact-trial); `--collision auto\|sdf\|hull` | yes, `free_base`, `collision` |
 | `section` | `--plane XY\|YZ\|XZ` `--offset MM` `--normal NX NY NZ` `--origin X Y Z` `--part ID` (repeatable) `--include-reference` `-o FILE.json` `--svg FILE.svg` | `t3build_section`, see [below](#cross-section) |
 | `trajectory` | `--file FILE.json` (required) `--source LABEL` `--notes TEXT` | `t3build_trajectory`, see [below](#external-trajectory) |
-| `live-physics` | `--mode auto\|mechanism\|free` `--free-base` `--assembled` `--port` `--no-browser` `--stop` | yes, `free_base`, `no_browser` defaults to true |
-| `studio` | `--port` `--no-browser` `--stop` | yes, `no_browser` defaults to true |
+| `studio` | `--tab TAB` `--mode auto\|mechanism\|free` `--free-base` `--assembled` `--port` `--no-browser` `--stop` | yes, `tab`, `no_browser` defaults to true |
+| `live-physics` | the same | yes, `free_base`, `no_browser` defaults to true |
 
 - `--duration` defaults to 1.5 s, or 3 s for `mechanism`. `--torque` is N·m, or N if the driver slides. `--rpm` needs a rotating driver.
 - `physics` writes `try_physics.json` (§1.3) and renews `t3_preview.html`.
-- `live-physics` answers `{"ok","engine","mode","url","port","pid","project","browser"}`. If a server already runs in another mode than the one asked for, it is replaced and the port changes.
+- `live-physics` is `studio --tab try`, except that loose parts move one by one unless `--assembled` is given. Both use the same server, so `--stop` of either closes the Studio.
+- With `--tab try` the answer also has `engine` and `mode`. If the Studio runs in another mode than the one asked for, it is started again at the same address. Without live physics, for example without MuJoCo, the command fails and says why. The Studio stays open.
 
 ```sh
 t3build physics builds/gears --mode mechanism --rpm 60 --duration 2
+```
+
+#### Robots
+
+A design with `d.base` and `d.joint` is a robot. `t3build_robot_export` is one of 37 MCP tools.
+
+| Word in `design.py` | Meaning |
+| --- | --- |
+| `d.base(part, free=False)` | The part that carries the rest, fixed in space or free on the floor |
+| `d.joint(name, parent, child, kind="hinge", axis="z", at=(0,0,0), limits=None, motor=None, damping=0, frictionloss=0, armature=0)` | `kind`: `hinge`, `slide`, `ball`, `fixed`. `child` is one part or a list. `at` is a point on the axis, `limits` count from the assembled pose. `motor`: a preset, `dict(volts, stall_nm, rpm)`, or for a slide `dict(volts, stall_n, mm_s)`. Joints may close a loop |
+| `d.fix(a, b)` | One rigid piece |
+| `d.couple(child_joint, parent_joint, ratio=1)` | Gears one joint to another |
+| `d.pose(name, **joints)` | Named joint values. A robot starts in `stand`. `assembled` always exists |
+| `d.sensor(name, part, kind="imu", at=(0,0,0))` | `imu`, `force`, `torque`, `touch`, `encoder` |
+| `d.part(…, mass=GRAMS, collide="hull")` | `mass` wins over the density. `collide`: `hull`, `sdf`, `box`, `capsule`, `none` |
+
+| Command | Options | MCP |
+| --- | --- | --- |
+| `robot export` | `--out FOLDER` (default `PROJECT/robot`) `--target warp\|mjx-jax` | `t3build_robot_export` |
+
+It writes `robot.xml` (MJCF, the model that T3 Build runs), `robot.urdf`, `meshes/*.stl` and `contract.json` with motor and sensor ports, poses and hashes. Both models are compared in MuJoCo before anything is written (`parity`). `losses` names what a format or target cannot hold, `unbuiltEdits` is true if the design changed since the exported version.
+
+`/physics/info` of a robot has `mode: "robot"`, `robotTree`, `controllers` and `freeBase`. Each state has `controller`, `pose` and `joints` as `{"q","qd","target","effort"}` in degrees or mm; `effort` is the share of what the motor can give, from -1 to 1.
+
+| `POST /physics/cmd` | Effect |
+| --- | --- |
+| `{"cmd":"set_controller","mode":"hold"}` | `hold`, `limp` or `manual` |
+| `{"cmd":"set_pose","name":"crouch"}` | Moves there within 1 s and holds |
+| `{"cmd":"set_joint_target","name":"knee_l","value":40}` | Only joints with a motor. Switches to `manual` |
+
+```sh
+t3build robot export builds/walker
+# {"ok":true,"output":"…/builds/walker/robot","files":["contract.json",…,"robot.urdf","robot.xml"],"parity":{"ok":true,…},"losses":[…],…}
 ```
 
 #### Scope
@@ -87,8 +130,11 @@ Every physics answer, `try_physics.json` and `GET /physics/info` carry the same 
 | `evaluatedMetrics` | Names of the metrics that were computed |
 | `notEvaluated` | Metric → reason. **Its value elsewhere in the answer, such as `max_contact_force_N: 0`, is no result** |
 | `limitations` | Assumptions as sentences |
+| `ja` | English sentence → Japanese, for every sentence above and in `warnings`. Only in `try_physics.json`, `/physics/info` and the page data. The page looks its texts up here and translates nothing itself |
 
 For a mechanism, `mechanism` and `/physics/info` also have `inertiaEff` with `inertiaEffUnit` (`kg·m²`, or `kg` if the driver slides), `fixedParts` and `referenceParts`. Each entry of `joints` names all parts that move with it in `parts`, with `ratio`, `axis`, `pivotMm`, `massG`, `inertiaUnit` and the share of each part in `partContributions`. `part` is only the first of them.
+
+The page data has `unbuiltEdits` while `design.py`, `inputs/` or a parameter differs from the version on the page. Studio then says to build first.
 
 `try_physics.json` also has the `revision` that it was made for. The page data has `physicsStale` if that is not the revision shown. Studio then leaves its inertia, forces and scope out and asks to run physics again. A running live engine always belongs to the page.
 
@@ -194,6 +240,7 @@ t3build trajectory builds/hopper --file run.json --source "Planar contact solver
 | `circuit simulate PROJECT` | `--preset n20_6v\|dc130_5v\|ga370_12v` `--supply-v` `--pwm-duty` `--pwm-freq` `--load-torque` `--current-limit` `--duration-ms` `--no-diode` | `t3build_circuit_simulate` |
 | `circuit from-pcb PROJECT` | `--supply-v` `--load-duty` | `t3build_circuit_from_pcb` |
 | `circuit netlist PROJECT` | `--file FILE` (required), repeatable `--probe NAME` | CLI only |
+| `circuit gadget PROJECT` | `--supply-v` `--backlight-pct` `--led-on/--no-led-on` `--led-r-ohm` `--wifi-tx` `--speaker-pct` `--motor-duty-pct` `--btn-pressed` | CLI only |
 
 Use underscores in MCP option names, for example `spec_file` and `supply_v`. The CLI also accepts `--board-file` for the JSON spec. Generation writes `pcb_mfg/`. Use `--force` only to replace an existing enclosure design. Run `circuit from-pcb` after generating or importing a board in the same project.
 
@@ -230,23 +277,47 @@ Needs only the `sculta` program (`~/.local/bin/sculta` or `PATH`), not the CAD e
 
 ## HTTP
 
-Servers listen on `127.0.0.1` only and choose a free port unless `--port` is given. There is no login. Studio refuses other `Host` names, and both refuse a POST from another `Origin` (403).
+The Studio server is the only one. It listens on `127.0.0.1` and chooses a free port unless `--port` is given. There is no login. It refuses other `Host` names and a POST from another `Origin` (403).
 
-| Route | Studio | `live-physics` | Answer |
-| --- | --- | --- | --- |
-| `GET /`, `GET /ping` | yes | yes | Page, name of the server |
-| `GET /physics/info` | yes | yes | §1.6; Studio without MuJoCo: `{"available": false, "reason": "…"}` |
-| `GET /physics/stream` | yes | yes, also `/stream` | Server-sent events at 60 Hz, §1.4 |
-| `POST /physics/cmd` | yes | yes, also `/cmd` | §1.5; 400 bad request, 409 not possible in this mode |
-| `GET /live-status` | yes | no | What the agent does, version, unread notes, §3.1 |
-| `POST /note` | yes | no | `{"part","label","point","text"}` → `{"ok": true, "id": "n_…"}` |
-| `GET /download/PATH` | yes | no | A file of the latest version |
-| `GET studio/` (Canvas server) | — | — | `302` redirect to live Studio (`503` if Studio cannot start) |
-| `/easyeda/*`, `/sculta/*`, `GET /artifact/PATH` | yes | no | [Below](#studio-easyeda-and-sculta) |
+| Route | Answer |
+| --- | --- |
+| `GET /`, `GET /ping` | Page, name of the server |
+| `GET /physics/info` | §1.6; without MuJoCo: `{"available": false, "reason": "…"}` |
+| `GET /physics/stream` | Server-sent events at 60 Hz, §1.4 |
+| `POST /physics/cmd` | §1.5; 400 bad request, 409 not possible in this mode |
+| `GET /live-status` | What the agent does, version, unread notes, §3.1. `unbuiltEdits: true` while the design differs from the newest version |
+| `POST /note` | `{"part","label","point","text"}` → `{"ok": true, "id": "n_…"}` |
+| `POST /param` | `{"key","value"}` → `{"ok": true, "id": "n_…", "value": 28}` |
+| `POST /fea/move-site` | A strength study with its load at another place, [below](#move-the-load-of-a-strength-study) |
+| `GET /download/PATH` | A file of the latest version |
+| `/easyeda/*`, `/sculta/*`, `GET /artifact/PATH` | [Below](#studio-easyeda-and-sculta) |
+
+`POST /param` is what a slider in the `Editor` sends. It stores the value in `settings.json`, where it wins over the default in `design.py`, and leaves a note `{"id","key","label","value","was"}` for the agent. It does not rebuild the model. 400: unknown key, no number, or outside the limits of `d.param`.
 
 ```sh
 curl -X POST -d '{"cmd":"drive","value":true}' http://127.0.0.1:PORT/physics/cmd
 # {"ok":true,"mode":"mechanism"}
+```
+
+### Move the load of a strength study
+
+`POST /fea/move-site` solves a study of the newest version again with its load at another place. The Studio sends it when somebody drops the force arrow somewhere else. It changes no file.
+
+| Field | Meaning |
+| --- | --- |
+| `study`* | `1` or `"study-1"`, the first study of the version |
+| `loadOriginMm`* | `[x, y, z]` on the surface of the part, in assembly coordinates. The load takes a region of about a fingertip around it |
+| `loadDir` | Direction of the force, any length but zero. Default: as in the study |
+| `loadN` | Size in N, 0.000001 to 1000000. Default: as in the study |
+| `revision` | What the page shows. The answer is 409 when the design has changed since |
+
+The answer has everything that `studies` in `report.json` has for the new load: `peak`, `p95`, `safetyFactor`, `verdict`, `yieldLoadKg`, `weakestDir`, `weakestRatio`, `loadOriginMm`, `loadOutlineMm`, `warnings`, `ja`. In addition it has `study`, `version`, `force` (N), `displacement` (mm), `solveMs` and `basis`. With `basis` the page computes every other size and direction at this place by itself, without another request.
+
+The first request for a study takes up to a few seconds, later ones well under a second. Status codes: 400 malformed, not on the surface, or on the fixed face. 403 foreign `Origin` or `Host`. 404 no such study, or one of an older release. 409 other revision. 500 the calculation failed.
+
+```sh
+curl -X POST -d '{"study":"study-1","loadOriginMm":[30,7,2],"loadDir":[0,0,-1],"loadN":20}' http://127.0.0.1:PORT/fea/move-site
+# {"ok":true,"study":"study-1","version":"v001","peak":10.314,"yieldLoadKg":8.9,…,"basis":{…},"solveMs":6.3}
 ```
 
 ### Studio: EasyEDA and Sculta
@@ -278,6 +349,43 @@ The routes behind the tabs `PCB` and `Sculta`. Bodies are JSON objects; `*` is r
 curl -X POST -d '{"heights":{"U1":3.2},"rebuild":true}' http://127.0.0.1:PORT/easyeda/update-heights
 # {"ok":true,"updated":["U1"],"summary":{…},"built":"v002","printWarnings":[]}
 ```
+
+## Commands and defaults
+
+`scripts/commands.py` is the only place that defines a command, an option, a choice or a default. The command line, the MCP tools and the bodies of the Studio routes are read through it. A Studio body uses the name of the Python argument in camelCase (`pwmDuty`, `flybackDiode`) and may not name a file on this computer.
+
+| Default | Value everywhere |
+| --- | --- |
+| Friction (`physics`, `Try it` live and offline) | 0.6 |
+| `circuit simulate` duration | 12 ms |
+| `circuit simulate` | preset `n20_6v`, duty 75 %, 2000 Hz, load 18 mN·m, limit 1500 mA, supply by the preset |
+| `circuit from-pcb` load duty | 65 % |
+| `circuit gadget` | 5 V, backlight 60 %, LED on with 330 Ω |
+| `pcb generate` template | None given: an imported board is kept, otherwise `pwm_motor_controller` |
+| `firmware step` | 1 tick of 60 ms, 3.28 V, 95 mA |
+
+## Published geometry and strength
+
+`versions/vNNN/files/scene.npz` holds the mesh of every part, references included, as `<id>.vertices` (`float32`, mm, assembly coordinates, Z up) and `<id>.faces` (`uint32`). `report.json` next to it has the metadata. Physics, sections, pictures and the Studio read these two and do not run `design.py`. Versions of older releases are read from their GLB, page and STL files. If a part is in none of them, physics asks for a new build.
+
+Each entry of `studies` has `verdict` (`pass`, `review`, `marginal`, `weak`, `notEvaluated`), `verdictText`, `reason`, `yieldMpa`, `safetyFactor`, `filteredSafetyFactor`, `peakPctStrength` and `targetSf`, and `ja` in `report.json` and the page data. **For a material without a known yield strength `verdict` is `notEvaluated`, and `yieldMpa` and the factors are `null`.** Stress and deflection are still computed.
+
+## Changes in 0.6.0 (2027-01-01)
+
+- New: robots with `d.base`, `d.joint`, `d.fix`, `d.couple`, `d.pose`, `d.sensor`, and `mass` and `collide` of `d.part`. `robot export` and `t3build_robot_export`, `set_controller`, `set_pose` and `set_joint_target`, see [above](#robots).
+- New: joint tree in the Studio with one row for `_l` and `_r`, and robot controls in `Try it`. The page data has `robotTree` and `unbuiltEdits`, `/live-status` has `unbuiltEdits`.
+- New: `fix_label` and `load_label` of `d.stress`. Picking, strength and free fall on the page run in `t3_kernel.wasm`, written in Rust without dependencies. The hand in `Try it` has four grips.
+- Changed: a page draws at most 48,000 triangles in all and 8,000 per part, so that robots stay light. Files for printing and physics keep every triangle.
+- **Breaking:** a study of a material without a known strength no longer assumes 42 MPa, see above. `straddlesTarget` in the page data is gone, `verdict: "review"` says the same.
+- **Breaking:** the JSON in `versions/*/index.html` has only `report`. The meshes are in `files/scene.npz`.
+- New: `POST /fea/move-site`, see [above](#move-the-load-of-a-strength-study). The strength tabs have a force arrow, a load slider, the weakest direction and a section, also in `t3_preview.html` without a server.
+- Changed: meshes and scripts of a page are gzip in `<script id="scene-lists">` and `<script id="studio-js">`. In `scene-data` a mesh list is `[from, bytes]` of the first one, no longer Base64.
+- Changed: one default per parameter, see [above](#commands-and-defaults). `Try it` used a friction of 0.65 and the `Circuit` tab simulated 3 ms.
+- Changed: a wrong command line ends with exit code 1 (was 2) and is refused before the CAD engine starts. Errors of `circuit`, `pcb` and `firmware` are `{"ok": false, "error": "…"}`.
+- New: `ja` in `scope`, `circuit gadget`.
+- Removed: the canvas, its page and its server. `open` shows the Studio. The command `replay` is gone, send `t3_preview.html` instead.
+- New: `look` draws without a browser. Parameter sliders in the `Editor` with `POST /param`. `studio --tab`.
+- Changed: `live-physics` is the `Try it` tab of the Studio and has no server of its own.
 
 ## Changes in 0.5.2 (2026-12-31)
 

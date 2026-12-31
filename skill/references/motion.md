@@ -8,7 +8,7 @@
 
 ## Motion
 
-`d.drive` defines the motion that the person can play on the canvas, `d.move` says how each part follows.
+`d.drive` defines the motion that the person can play in the Studio, `d.move` says how each part follows.
 
 ```python
 import cadquery as cq
@@ -29,7 +29,7 @@ def build(d):
 - `d.move(key, slide=(0,0,0), axis=(0,0,1), pivot=(0,0,0), degrees=0)`. First the rotation about `axis` through `pivot`, then the shift, both in the assembled model. Only the end is given, the way there is even.
 - Gears: turn both, with opposite signs and the ratio of their teeth. `loop=True` needs an end that looks like the start.
 
-`build` moves the parts through `samples` positions (2 to 181) and stops when two of them overlap by more than 0.0001 mm³. The canvas then shows where. `step` only checks the assembled position.
+`build` moves the parts through `samples` positions (2 to 181) and stops when two of them overlap by more than 0.0001 mm³. The error says where. `step` only checks the assembled position.
 
 - Choose the steps smaller than the narrowest feature. For gears avoid a whole number of teeth per step, or every sample looks alike.
 - Something thin can still slip through between two positions. Add a `d.check` or `d.clearance` for critical gaps.
@@ -112,5 +112,6 @@ def build(d):
 - `force` is the total in N, `young` is in MPa, `size` is the element size in mm.
 - `fixed` and `loaded` name the outermost flat faces: `-x +x -y +y -z +z`. To use only a piece, give a box: `["+z", [xmin, ymin, zmin], [xmax, ymax, zmax]]`.
 - The result is the largest displacement and the stress in each element. Halve `size` and compare. If the displacement changes much, the mesh is too coarse. The peak stress at a sharp corner or at the support always grows and means little.
+- The studio compares the stress with the yield strength of the part's `material`. For a material that it does not know, it says so and gives no verdict. The names it knows are in `reason`.
 - It assumes a solid, even material that springs back. Layers, infill, screws, impact, buckling and creep are not in it. Printed parts can break at a fraction of the calculated load across the layers.
 - Give the assumptions with the number, and never turn it into a promise or a safety factor. Where a failure could hurt someone, a qualified person has to check it.

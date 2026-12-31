@@ -17,6 +17,13 @@ from pathlib import Path
 
 import numpy as np
 
+from commands import BY_WORDS
+
+from .answer import Say, japanese, join
+from .robot import ASSEMBLED, CompiledRobot, Joint, loose_graph, mechanism_graph, part_pose, robot_graph, spaced, surface
+from .robot import load_model as _compile_model
+from .scene import Body, joint_relations, load
+
 
 # MuJoCo's log configuration is process-wide. Overlapping live and batch
 # simulations must restore the original file setting only after the last exit.
@@ -73,15 +80,25 @@ _write_replay = write_json
 PAYLOAD_REF_RE = re.compile(r"^(pcb$|comp_|port_|cut_)")
 
 
+def unbuilt_warnings(project) -> list:
+    """A warning if the source changed after the version that a run will show, else nothing."""
+    from .pipeline import revision, unbuilt_source_edits
+
+    if not unbuilt_source_edits(project):
+        return []
+    built = revision(project)
+    return [Say(f"The source was edited after {built} was built, so this result shows the older shape. Run `t3build build` first.",
+                f"{built} を作った後にソースが編集されています。この結果は編集前の形のものです。先に `t3build build` を実行してください。")]
+
+
 def load_scene(project: Path) -> dict:
     """Read a single revision, including motions in assembly coordinates."""
-    from . import scene
-
-    loaded = scene.load(project)
+    loaded = load(project)
     fields = ("id", "label", "color", "process", "density", "explode", "motion", "mesh")
-    parts = [{key: part[key] for key in fields} for part in loaded["parts"]]
+    parts = [{key: part[key] for key in (*fields, "mass_g", "collide", "weighed") if key in part} for part in loaded["parts"]]
+    robot = dict(robot=loaded["robot"]) if loaded["robot"] else {}
     return dict(title=loaded["title"], parts=parts, driver=loaded["driver"],
-                steps=loaded["steps"], version=loaded["version"])
+                steps=loaded["steps"], version=loaded["version"], **robot)
 
 
 def _load_parts(project):
@@ -108,20 +125,20 @@ class MechanismModel:
     travel: tuple | None = None  # qpos address, dof and speed in m/s of the kinematic base
     probes: dict | None = None  # geom ids, qpos addresses and dofs, one row per probe
     shapes: dict = field(default_factory=dict)  # part id -> "sdf" or "hull"
+    robot: CompiledRobot | None = None
+    frames: dict = field(default_factory=dict)  # part id -> body and link origin, for part_pose()
 
 
 def _links(scene):
     """Bodies of the mechanism. Parts with the same motion are rigidly coupled into one."""
     links = []
-    for p in scene["parts"]:
-        motion = p.get("motion")
-        if not motion or p["process"] == "reference":
-            continue
+    for joint in joint_relations(scene["parts"]):
+        site, motion = joint.a, joint.value
         link = next((l for l in links if l["motion"] == motion), None)
         if link is None:
-            link = dict(id=p["id"], motion=motion, dynamic=[], joints=[])
+            link = dict(id=site.body, motion=motion, axis=site.normal, pivot=site.at, dynamic=[], joints=[])
             links.append(link)
-        link["dynamic"].append(p["id"])
+        link["dynamic"].append(site.body)
     for link in links:
         # Include visual markers in the link description, never in its inertia.
         link["reference"] = [p["id"] for p in scene["parts"]
@@ -132,18 +149,18 @@ def _links(scene):
         if frames:
             f = np.array(frames, float)
             components = [(key, np.eye(3)[i], f[:, i+2] / 1000) for i, key in enumerate("xyz")]
-            components.append(("rot", motion["axis"], np.radians(f[:, 1])))
+            components.append(("rot", link["axis"], np.radians(f[:, 1])))
         else:
             slide = np.array(motion["slide"], float)
             length = float(np.linalg.norm(slide))
             components = [("slide", slide / (length or 1), [length / 1000]),
-                          ("rot", motion["axis"], [math.radians(motion["degrees"])])]
+                          ("rot", link["axis"], [math.radians(motion["degrees"])])]
         for key, axis, values in components:
             if not any(values):
                 continue
             hinge = key == "rot"
             j = dict(name=f'j_{link["id"]}_{key}', part=link["id"], axis=axis, parts=link["dynamic"],
-                     referenceParts=link["reference"], pivot=motion["pivot"],
+                     referenceParts=link["reference"], pivot=link["pivot"],
                      type="hinge" if hinge else "slide", Q=float(values[-1]),
                      unit="deg" if hinge else "mm", scale=180/math.pi if hinge else 1000.)
             if frames:
@@ -212,16 +229,14 @@ def describe_mechanism_links(scene: dict) -> dict:
 
 def _part_contribution(part, joint):
     """Mass and share of one part in the inertia at its joint."""
-    # Mirrored meshes have a negative volume and inertia.
-    props, sign = part["mesh"].mass_properties, math.copysign(1, part["mesh"].volume)
-    kg_per_mm3 = sign * part["density"] * 1e-6
-    mass = inertia = kg_per_mm3 * float(props.volume)
+    body = Body.of(part)
+    mass = inertia = body.mass / 1000
     if joint["type"] == "hinge":
         axis = np.asarray(joint["axis"], float)
-        arm = np.cross(axis, np.asarray(props.center_mass) - joint["pivot"])
-        # Rotation about the centre of mass plus the parallel-axis term, from mm² to m².
-        inertia = kg_per_mm3 * float(axis @ props.inertia @ axis + props.volume * (arm @ arm)) * 1e-6
-    return dict(id=part["id"], massG=round(mass * 1000, 3), inertia=inertia, inertiaUnit=_inertia_unit(joint)), mass
+        arm = np.cross(axis, body.com - joint["pivot"])
+        # Rotation about the centre of mass plus the parallel-axis term, from g·mm² to kg·m².
+        inertia = float(axis @ body.inertia @ axis + body.mass * (arm @ arm)) * 1e-9
+    return dict(id=part["id"], massG=round(body.mass, 3), inertia=inertia, inertiaUnit=_inertia_unit(joint)), mass
 
 
 MAX_SWEEP_PHASES = 48
@@ -236,7 +251,6 @@ SPEED_WINDOW_S = .05
 
 COLLISION_MODES = ("auto", "sdf", "hull")
 CONVEX_FILL = .96  # share of its convex hull that a part fills. Below it, the hull hides a real cavity
-SDF_OPTIONS = dict(sdf_iterations="12", sdf_initpoints="40")
 
 
 @dataclass
@@ -375,15 +389,19 @@ def _part_collision_type(mesh, collision_mode) -> str:
 
 
 def _collision_types(parts, collision_mode, warnings, *, meet=False):
-    """Geom type per part id. `meet` tells that these parts can touch each other."""
+    """Collision shape per part id. `meet` tells that these parts can touch each other."""
     types = {p["id"]: _part_collision_type(p["mesh"], collision_mode) for p in parts}
     if meet and "sdf" in types.values():
         # Against an SDF, MuJoCo tests only the vertices of a mesh: a plain box sinks through a flat floor.
         types = {p["id"]: _part_collision_type(p["mesh"], "sdf") for p in parts}
     if collision_mode != "hull":
-        warnings += [f"{p['id']} is not a watertight solid, so it collides as its convex hull, which fills holes and "
-                     "pockets. Repair its mesh for exact SDF collision." for p in parts if not p["mesh"].is_volume]
-    return types
+        warnings += [Say(f"{p['id']} is not a watertight solid, so it collides as its convex hull, which fills holes and "
+                         "pockets. Repair its mesh for exact SDF collision.",
+                         f"{p['id']} は閉じた立体ではないため、穴やくぼみが埋まる凸包で衝突を計算します。正確な SDF で計算するにはメッシュを修復してください。")
+                     for p in parts if not p["mesh"].is_volume]
+    # What d.part(collide=) names wins over the choice for the whole run.
+    stated = {p["id"]: p["collide"] for p in parts if p.get("collide", "hull") != "hull"}
+    return {pid: "hull" if kind == "mesh" else kind for pid, kind in {**types, **stated}.items()}
 
 
 def _inside_mesh(mesh, points):
@@ -414,17 +432,31 @@ def _blocked_zone_warnings(trial, parts, shapes):
             if hollow[0] or hollow.mean() >= .5:
                 blocked[bool(p["mesh"].is_volume)].append(p["id"])
     start = "Target zone lies inside the convex hull cavity of {}; probes cannot enter under hull collision. "
-    return [start.format(", ".join(blocked[solid])) + advice for solid, advice in (
-        (True, "Re-run with --collision auto or --collision sdf."),
-        (False, "Repair the mesh so that it is watertight and re-run with --collision auto.")) if blocked[solid]]
+    start_ja = "目標範囲が {} の凸包で埋まったくぼみの中にあります。凸包の衝突ではプローブが入れません。"
+    return [Say(start.format(", ".join(blocked[solid])) + advice, start_ja.format(", ".join(blocked[solid])) + advice_ja)
+            for solid, advice, advice_ja in (
+                (True, "Re-run with --collision auto or --collision sdf.",
+                 "--collision auto か --collision sdf で計算し直してください。"),
+                (False, "Repair the mesh so that it is watertight and re-run with --collision auto.",
+                 "メッシュを閉じた立体に修復し、--collision auto で計算し直してください。")) if blocked[solid]]
+
+
+PAIRS = {pair: Say(pair, ja) for pair, ja in {
+    "mechanism parts <-> mechanism parts": "機構の部品 × 機構の部品", "base <-> floor": "ベース × 床", "parts <-> floor": "部品 × 床",
+    "moving parts <-> probes": "動く部品 × プローブ", "fixed parts <-> probes": "固定部品 × プローブ",
+    "probes <-> floor": "プローブ × 床", "probe <-> probe": "プローブ × プローブ", "CAD parts <-> CAD parts": "CAD 部品 × CAD 部品",
+    "CAD parts <-> floor": "CAD 部品 × 床", "dynamic parts <-> floor": "動く部品 × 床",
+    "dynamic parts <-> reference parts": "動く部品 × 参照部品", "part <-> part": "部品 × 部品",
+    "reference parts <-> everything": "参照部品 × すべて", "jointed parts <-> each other": "関節でつながる部品どうし"}.items()}
 
 
 def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, assembled=False,
-                     trial: _ContactTrial | None = None, probe_count=0, shapes: dict | None = None) -> dict:
+                     trial: _ContactTrial | None = None, probe_count=0, shapes: dict | None = None,
+                     robot: CompiledRobot | None = None) -> dict:
     """What a run evaluates and what it leaves out. The only place that states this.
 
-    `source` is the input as kind, value, unit and summary. `shapes` tells per part id whether it
-    collides as "sdf" or "hull". Parts that are not named collide as their hull.
+    `source` is the input as kind, value, unit and summary. `shapes` names the collision shape per part
+    id. Parts that are not named collide as their hull. `robot` is the model if its joints move.
     """
     import mujoco
 
@@ -434,10 +466,12 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
     fixed = layout["fixedParts"]
     moving = [p["id"] for p in dynamic if p["id"] not in fixed]
     driver = next((j for j in layout["joints"] if j["driver"]), None)
-    pairs, excluded, skipped, limits = [], [], {}, ["Rigid bodies only: parts never bend, compress, wear or break."]
+    pairs, excluded, skipped, limits = [], [], {}, [
+        Say("Rigid bodies only: parts never bend, compress, wear or break.",
+            "剛体だけを計算します。部品は曲がらず、縮まず、摩耗も破損もしません。")]
 
-    def exclude(pair, reason):
-        excluded.append(dict(pair=pair, reason=reason))
+    def exclude(pair, reason, ja):
+        excluded.append(dict(pair=PAIRS[pair], reason=Say(reason, ja)))
 
     motion = ["max_displacement_mm", "settled", "stable"]
     tilt = ["tipped", "max_tilt_deg", "final_tilt_deg"]
@@ -447,32 +481,45 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
         if driver["type"] == "hinge":
             joints += spin
         else:
-            skipped.update(dict.fromkeys(spin, "The driver slides and has no speed of rotation."))
-        limits.append("Joints follow their designed ratios exactly: no backlash, bearing friction or motor limits.")
+            skipped.update(dict.fromkeys(spin, Say("The driver slides and has no speed of rotation.",
+                                                    "駆動は直動なので、回転数はありません。")))
+        limits.append(Say("Joints follow their designed ratios exactly: no backlash, bearing friction or motor limits.",
+                          "関節は設計どおりの比で正確に動きます。ガタ、軸受の摩擦、モーターの限界は含みません。"))
     contacts = True
     if mode == "mechanism":
         exclude("mechanism parts <-> mechanism parts",
-                "Joint ratios only. Teeth, surfaces and stops made of geometry do not touch.")
-        skipped["partToPartContact"] = "Parts of a mechanism move through each other. Only joint ratios couple them."
+                "Joint ratios only. Teeth, surfaces and stops made of geometry do not touch.",
+                "関節の比だけで動きます。歯、面、形状で作ったストッパーは接触しません。")
+        skipped["partToPartContact"] = Say(
+            "Parts of a mechanism move through each other. Only joint ratios couple them.",
+            "機構の部品どうしはすり抜けます。関節の比だけで連動します。")
         if free_base:
             pairs.append("base <-> floor")
-            limits.append("Floor contact covers the whole assembly on its free base, moving parts included.")
+            limits.append(Say("Floor contact covers the whole assembly on its free base, moving parts included.",
+                              "床との接触は、固定していないベースに載った全体（動く部品を含む）で計算します。"))
             metrics = joints + motion + ["max_contact_force_N"] + tilt
         else:
             contacts = False
-            exclude("parts <-> floor", "The base is fixed in space and there is no floor.")
-            skipped["max_contact_force_N"] = ("Collisions are off with a fixed base. "
-                                              "The reported 0 is not a measurement.")
-            skipped.update(dict.fromkeys(tilt, "The base is fixed in space and cannot tip."))
+            exclude("parts <-> floor", "The base is fixed in space and there is no floor.",
+                    "ベースは空間に固定され、床はありません。")
+            skipped["max_contact_force_N"] = Say(
+                "Collisions are off with a fixed base. The reported 0 is not a measurement.",
+                "ベース固定では衝突を計算しません。表示される 0 は測定値ではありません。")
+            skipped.update(dict.fromkeys(tilt, Say("The base is fixed in space and cannot tip.",
+                                                    "ベースは空間に固定され、倒れません。")))
             metrics = joints + motion
     elif mode == "contact-trial":
         pairs += ["moving parts <-> probes"] * bool(moving) + ["fixed parts <-> probes"] * bool(fixed)
         pairs += ["probes <-> floor"] + ["probe <-> probe"] * (probe_count > 1)
         exclude("CAD parts <-> CAD parts",
-                "Joint ratios only, so that hubs and shafts that overlap do not eject each other.")
-        exclude("CAD parts <-> floor", "The assembly is held at its height in the design.")
-        skipped["partToPartContact"] = "Only probes collide. CAD parts pass through each other."
-        skipped.update(dict.fromkeys(tilt, "The assembly is held upright and cannot tip."))
+                "Joint ratios only, so that hubs and shafts that overlap do not eject each other.",
+                "関節の比だけで動かします。重なったハブと軸が弾き合うのを防ぐためです。")
+        exclude("CAD parts <-> floor", "The assembly is held at its height in the design.",
+                "全体は設計した高さに保たれます。")
+        skipped["partToPartContact"] = Say("Only probes collide. CAD parts pass through each other.",
+                                           "衝突するのはプローブだけです。CAD 部品どうしはすり抜けます。")
+        skipped.update(dict.fromkeys(tilt, Say("The assembly is held upright and cannot tip.",
+                                                "全体は直立に保たれ、倒れません。")))
         metrics = (joints if driver else []) + motion + [
             "max_contact_force_N", "maxContactForceN", "maxPartContactForceN", "maxFloorContactForceN", "touchedByPart",
             "touchedProbes", "finalSpeedMmS", "trajectoryMm"]
@@ -480,170 +527,169 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
         if trial and trial.zone is not None:
             metrics += capture
         else:
-            skipped.update(dict.fromkeys(capture, "No target_zone_mm was given."))
+            skipped.update(dict.fromkeys(capture, Say("No target_zone_mm was given.",
+                                                       "目標範囲（target_zone_mm）が指定されていません。")))
         drive = source["value"]["drive"]
         if drive and drive["kind"] == "rpm":
-            limits.append("The drive for a set rpm gives at most 400 × inertiaEff. A heavy probe slows or stalls it, "
-                          "see finalRpm. Give a torque to model a motor.")
-        limits.append("Probes are rigid stand-ins with a small rolling resistance. No soft or foam compression, no "
-                      "adhesion and no elastic deformation of several bodies.")
-        limits.append("Contact forces are the largest at a single contact point. A flat face shares its load over "
-                      "several. max_contact_force_N and maxContactForceN include the floor and other probes, "
-                      "maxPartContactForceN only counts CAD parts.")
-        limits.append(f"Final speeds are the mean over the last {SPEED_WINDOW_S * 1000:g} ms.")
+            limits.append(Say("The drive for a set rpm gives at most 400 × inertiaEff. A heavy probe slows or stalls it, "
+                              "see finalRpm. Give a torque to model a motor.",
+                              "回転数を指定した駆動の力は最大で 400 × inertiaEff です。重いプローブでは遅くなるか止まります"
+                              "（finalRpm を参照）。モーターを再現するにはトルクを指定してください。"))
+        limits.append(Say("Probes are rigid stand-ins with a small rolling resistance. No soft or foam compression, no "
+                          "adhesion and no elastic deformation of several bodies.",
+                          "プローブは、わずかな転がり抵抗を持つ剛体の代用品です。柔らかい物や発泡材の圧縮、粘着、"
+                          "複数の物体の弾性変形は計算しません。"))
+        limits.append(Say("Contact forces are the largest at a single contact point. A flat face shares its load over "
+                          "several. max_contact_force_N and maxContactForceN include the floor and other probes, "
+                          "maxPartContactForceN only counts CAD parts.",
+                          "接触力は 1 つの接触点での最大値です。平らな面では荷重が複数の点に分かれます。max_contact_force_N と "
+                          "maxContactForceN は床や他のプローブとの接触も含み、maxPartContactForceN は CAD 部品との接触だけです。"))
+        window = f"{SPEED_WINDOW_S * 1000:g} ms"
+        limits.append(Say(f"Final speeds are the mean over the last {window}.", f"最後の速さは、終わりの {window} の平均です。"))
         if trial and trial.zone_part:
             metrics += ["zoneRelativeEndMm", "zoneRelativeSpeedMmS"]
-            limits.append(f"The target zone moves with {trial.zone_part}, and a probe settles relative to that part.")
+            limits.append(Say(f"The target zone moves with {trial.zone_part}, and a probe settles relative to that part.",
+                              f"目標範囲は {trial.zone_part} と一緒に動きます。プローブが静止したかどうかも、その部品を基準に見ます。"))
         elif trial and trial.speed and trial.zone is not None:
-            limits.append("The target zone stays in place while the assembly travels.")
+            limits.append(Say("The target zone stays in place while the assembly travels.",
+                              "全体が移動しても、目標範囲は動きません。"))
+    elif robot:
+        root = robot.layout.links[0].parts
+        moving, fixed = ([p["id"] for p in dynamic if (p["id"] in root) == still] for still in (False, True))
+        pairs.append("part <-> part")
+        exclude("jointed parts <-> each other", "They overlap around their joint by design, so their limits are d.joint(limits=) only.",
+                "関節のまわりで重なる設計なので、可動範囲は d.joint(limits=) だけで決まります。")
+        excluded += robot.excluded
+        metrics = motion + ["max_contact_force_N", "maxJointError", "peakEffort"]
+        if robot.graph.floor is None:
+            exclude("parts <-> floor", "The base is fixed in space and there is no floor.", "ベースは空間に固定され、床はありません。")
+            skipped.update(dict.fromkeys(tilt, Say("The base is fixed in space and cannot tip.", "ベースは空間に固定され、倒れません。")))
+        else:
+            pairs.append("parts <-> floor")
+            metrics += tilt
+        limits.append(Say("Each motor holds its joint with a PD controller inside a straight line from stall force to free speed. "
+                          "No heat, battery sag, gear backlash, bearing play or sensor noise.",
+                          "各モーターは、停動の力から無負荷の速さまでの直線の範囲で、PD 制御により関節を保ちます。"
+                          "発熱、電池の電圧低下、歯車のガタ、軸受の遊び、センサーのノイズは含みません。"))
+        guessed = [j.name for j in robot.motors if j.motor["estimated"]]
+        if guessed:
+            limits.append(Say(f"The rotor inertia is an estimate for: {', '.join(guessed)}. Set d.joint(armature=) to state it.",
+                              f"回転子の慣性は推定値です: {', '.join(guessed)}。d.joint(armature=) で指定できます。"))
     else:
         moving, fixed = [p["id"] for p in dynamic], []
         pairs.append("dynamic parts <-> floor")
         if any(not PAYLOAD_REF_RE.match(pid) for pid in reference):
             pairs.append("dynamic parts <-> reference parts")
-        if assembled or len(dynamic) < 2:
-            if len(dynamic) > 1:
-                exclude("part <-> part", "The assembled parts form one rigid group.")
-            skipped["partToPartContact"] = ("The assembled parts form one rigid group." if len(dynamic) > 1 else
-                                            "There is only one physical part.")
+        if assembled and len(dynamic) > 1:
+            exclude("part <-> part", "The assembled parts form one rigid group.", "組み立てた部品を 1 つの剛体として扱います。")
+            skipped["partToPartContact"] = excluded[-1]["reason"]
+        elif len(dynamic) < 2:
+            skipped["partToPartContact"] = Say("There is only one physical part.", "実体のある部品は 1 つだけです。")
         else:
             pairs.append("part <-> part")
         if driver:
-            skipped["jointMotion"] = "Joints are ignored here. Use mode mechanism to move them."
+            skipped["jointMotion"] = Say("Joints are ignored here. Use mode mechanism to move them.",
+                                         "ここでは関節を無視します。動かすには mechanism モードを使ってください。")
         metrics = motion + ["max_contact_force_N"] + tilt
+    if scene.get("robot") and not robot:
+        skipped["jointMotion"] = Say("The joints of the robot are locked here. Use mode stability, push or drop without assembled.",
+                                     "ここではロボットの関節を固定しています。動かすには stability・push・drop モードを assembled なしで使ってください。")
     if reference and "dynamic parts <-> reference parts" not in pairs:
-        exclude("reference parts <-> everything", "Reference parts are only shown. They have no mass and no contact.")
+        exclude("reference parts <-> everything", "Reference parts are only shown. They have no mass and no contact.",
+                "参照部品は表示だけです。質量も接触もありません。")
     if source["kind"] == "interactive":
         # The same quantities under their names in the live stream.
-        metrics += ["phase", "rpm", "torqueNm", "grabN"]
+        metrics += ["grabN"] if robot else ["phase", "rpm", "torqueNm", "grabN"]
         live = dict(contactN="max_contact_force_N", tilt="max_tilt_deg")
         metrics += [key for key, name in live.items() if name in metrics]
         skipped.update({key: skipped[name] for key, name in live.items() if name in skipped})
-    skipped["elasticDeformation"] = "The solver is rigid-body only. Use d.stress() for the load on a single part."
+    skipped["elasticDeformation"] = Say("The solver is rigid-body only. Use d.stress() for the load on a single part.",
+                                        "この計算は剛体だけです。部品 1 つの荷重は d.stress() で計算してください。")
     used = dict(sdf=[], hull=[])
     if contacts:
         shapes = shapes or {}
         for p in dynamic:
-            used[shapes.get(p["id"], "hull")].append(p["id"])
-        concave = dict(sdf=[], hull=[])
+            used.setdefault(shapes.get(p["id"], "hull"), []).append(p["id"])
+        concave = {}
         for p in scene["parts"]:
             if (p["process"] != "reference" or p["id"] in shapes) and _is_concave(p["mesh"]):
-                concave[shapes.get(p["id"], "hull")].append(p["id"])
+                concave.setdefault(shapes.get(p["id"], "hull"), []).append(p["id"])
         if used["hull"]:
-            limits.append("Convex parts collide as their convex hull, which is their real shape.")
-        if concave["sdf"]:
-            limits.append("Exact rigid-body SDF collision keeps the holes, pockets and gaps open in: "
-                          + ", ".join(concave["sdf"]) + ".")
-        if concave["hull"]:
-            limits.append("Convex hull collision fills the holes, pockets and gaps of: "
-                          + ", ".join(concave["hull"]) + ".")
-    return dict(
+            limits.append(Say("Convex parts collide as their convex hull, which is their real shape.",
+                              "くぼみの無い部品は凸包で衝突を計算します。実際の形と同じです。"))
+        for kind, text, ja in (
+            ("sdf", "Exact rigid-body SDF collision keeps the holes, pockets and gaps open in",
+             "穴、くぼみ、すき間を残した正確な形（SDF）で衝突を計算する部品"),
+            ("hull", "Convex hull collision fills the holes, pockets and gaps of", "穴、くぼみ、すき間が凸包で埋まる部品"),
+        ):
+            if kind in concave:
+                names = ", ".join(concave[kind])
+                limits.append(Say(f"{text}: {names}.", f"{ja}: {names}。"))
+        for kind, text, ja in (("box", "collide as the box that fits them", "合う大きさの箱で衝突を計算する部品"),
+                               ("capsule", "collide as the capsule that fits them", "合う大きさのカプセルで衝突を計算する部品"),
+                               ("none", "touch nothing", "何にも触れない部品")):
+            if used.get(kind):
+                names = ", ".join(used[kind])
+                limits.append(Say(f"Parts that {text}, as d.part(collide=) says: {names}.", f"d.part(collide=) の指定により、{ja}: {names}。"))
+    scope = dict(
         mode=mode, solver=f"MuJoCo {mujoco.__version__}", bodyModel="rigid", input=source,
         parts=dict(moving=moving, fixed=fixed, reference=reference),
-        contacts=dict(evaluated=contacts, pairs=pairs, excluded=excluded, collisionShapes=used),
+        contacts=dict(evaluated=contacts, pairs=[PAIRS[pair] for pair in pairs], excluded=excluded, collisionShapes=used),
         evaluatedMetrics=metrics, notEvaluated=skipped, limitations=limits,
     )
+    return {**scope, "ja": japanese(scope)}
 
 
-def _run_input(mode, drive, driver, *, height_mm, tilt_deg, force, target_part, trial, probe_count):
-    """The input of a batch run for its scope. `drive` is flick, rpm or torque with its value."""
+def _run_input(mode, drive, driver, *, height_mm, tilt_deg, force, target_part, trial, probe_count, held=None):
+    """The input of a batch run for its scope. `drive` is flick, rpm or torque with its value.
+
+    `held` tells of a robot in which pose its motors hold it, and whether its base is free.
+    """
     kind, value = drive
-    unit, notes = None, []
+    unit, notes, newtons = None, [], ", ".join(f"{v:g}" for v in force)
     if driver:
         if kind == "flick":
-            text = "One flick of the driver"
+            text = Say("One flick of the driver", "駆動を 1 回はじく")
         elif kind == "rpm":
-            unit, text = "rpm", f"Driver held at {value:g} rpm"
+            unit, text = "rpm", Say(f"Driver held at {value:g} rpm", f"駆動を {value:g} rpm に保つ")
         else:
             unit = "N·m" if driver["type"] == "hinge" else "N"
-            text = f"Constant {value:g} {unit} on the driver"
+            text = Say(f"Constant {value:g} {unit} on the driver", f"駆動に一定の {value:g} {unit}")
     if mode == "contact-trial":
         value = dict(drive=dict(kind=kind, value=value, unit=unit) if driver else None, probeCount=probe_count,
                      sweepPhases=trial.phases, travelSpeedMmS=trial.speed)
         kind, unit = mode, None
         notes = [text] if driver else []
         if trial.speed:
-            notes.append(f"assembly travels at {trial.speed:g} mm/s")
-        notes.append(f"{probe_count} {trial.shape} probe{'s' * (probe_count > 1)}")
+            notes.append(Say(f"assembly travels at {trial.speed:g} mm/s", f"全体が {trial.speed:g} mm/s で移動"))
+        shape = dict(sphere="球", box="箱", capsule="カプセル")[trial.shape]
+        notes.append(Say(f"{probe_count} {trial.shape} probe{'s' * (probe_count > 1)}", f"{shape}のプローブ {probe_count} 個"))
         if trial.phases > 1:
-            notes.append(f"{trial.phases} start phases")
+            notes.append(Say(f"{trial.phases} start phases", f"開始角度 {trial.phases} 通り"))
         if trial.zone_part:
-            notes.append(f"target zone moves with {trial.zone_part}")
+            notes.append(Say(f"target zone moves with {trial.zone_part}", f"目標範囲は {trial.zone_part} と一緒に動く"))
         text = notes.pop(0)
     elif mode == "drop":
-        kind, value, unit, text = "drop", height_mm, "mm", f"Dropped from {height_mm:g} mm"
+        kind, value, unit = "drop", height_mm, "mm"
+        text = Say(f"Dropped from {height_mm:g} mm", f"高さ {height_mm:g} mm から落下")
     elif mode == "stability":
-        kind, value, unit, text = "tilt", tilt_deg, "deg", f"Standing on a floor tilted by {tilt_deg:g}°"
+        kind, value, unit = "tilt", tilt_deg, "deg"
+        text = Say(f"Standing on a floor tilted by {tilt_deg:g}°", f"{tilt_deg:g}° 傾いた床に置く")
+        if held and not held["free"]:
+            text = Say("Held by its fixed base", "固定したベースで支える")
+        elif held and not tilt_deg:
+            text = Say("Standing on a level floor", "水平な床に立つ")
     elif mode == "push":
         kind, value, unit = "push", list(force), "N"
-        text = f"Pushed with {', '.join(f'{v:g}' for v in force)} N on {target_part or 'all parts'}"
+        text = Say(f"Pushed with {newtons} N on {target_part or 'all parts'}", f"{target_part or 'すべての部品'} を {newtons} N で押す")
+    if held:
+        notes.append(Say(f"motors hold the pose {held['pose']}", f"モーターが姿勢 {held['pose']} を保つ"))
     if tilt_deg and mode != "stability":
-        notes.append(f"gravity tilted by {tilt_deg:g}°")
+        notes.append(Say(f"gravity tilted by {tilt_deg:g}°", f"重力を {tilt_deg:g}° 傾ける"))
     if any(force) and mode != "push":
-        notes.append(f"pushed with {', '.join(f'{v:g}' for v in force)} N")
+        notes.append(Say(f"pushed with {newtons} N", f"{newtons} N で押す"))
     follows = dict(targetZonePart=trial.zone_part) if trial and trial.zone_part else {}
-    return dict(kind=kind, value=value, unit=unit, summary=", ".join([text, *notes]), **follows)
-
-
-def _vec(v):
-    return " ".join(str(float(x)) for x in v)
-
-
-def _compile_model(xml, parts):
-    import mujoco
-
-    try:
-        return mujoco.MjModel.from_xml_string(ET.tostring(xml, encoding="unicode"))
-    except ValueError as exc:
-        message = str(exc)
-        if "mjMINVAL" in message or "inertia of moving bodies" in message:
-            for part in parts:
-                pid = part["id"]
-                if f"'b_{pid}'" in message or f"'m_{pid}'" in message:
-                    size = " × ".join(f"{v:.6g}" for v in part["mesh"].extents)
-                    raise ValueError(
-                        f"Part {pid} ({size} mm) has too little mass or inertia for MuJoCo. "
-                        "Check the units. If the STL was exported in meters, re-import with --scale 1000."
-                    ) from exc
-        raise
-
-
-def _compile_scene(xml, parts, warnings):
-    """Compile, and give up the exact inertia or SDF of a part that MuJoCo refuses, never silently.
-
-    Returns the model and the collision shape per part id.
-    """
-    geoms = {geom.get("mesh"): geom for geom in xml.iter("geom") if geom.get("mesh")}
-    while True:
-        sdf = [geom for geom in geoms.values() if geom.get("type") == "sdf"]
-        for key, value in SDF_OPTIONS.items():
-            if sdf:
-                xml.find("option").set(key, value)
-            else:
-                xml.find("option").attrib.pop(key, None)
-        try:
-            model = _compile_model(xml, parts)
-        except ValueError as exc:
-            message = str(exc)
-            reason = message.splitlines()[0]
-            named = [name for name, geom in geoms.items() if any(
-                re.search(rf"(?<!\w){re.escape(key)}(?!\w)", message) for key in (name, geom.get("name")))]
-            exact = [mesh for mesh in xml.findall("./asset/mesh[@inertia]") if mesh.get("name") in named]
-            refused = [geom for geom in sdf if geom.get("mesh") in named]
-            if exact and (not refused or re.search("inertia|volume|orient", message)):
-                del exact[0].attrib["inertia"]
-                warnings.append(f"{exact[0].get('name')}: exact inertia rejected, using default ({reason})")
-                continue
-            if named and not refused or not sdf:
-                raise
-            # An error without a name can come from any SDF. If it does not, the next round raises it.
-            for geom in refused[:1] or sdf:
-                geom.set("type", "mesh")
-                warnings.append(f"{geom.get('mesh').removeprefix('m_')}: SDF collision rejected, using its convex hull, "
-                                f"which fills holes and pockets ({reason})")
-            continue
-        return model, {name.removeprefix("m_"): "sdf" if geom.get("type") == "sdf" else "hull"
-                       for name, geom in geoms.items()}
+    return dict(kind=kind, value=value, unit=unit, summary=join([text, *notes]), **follows)
 
 
 def _add_probes(world, trial, parts, links, z):
@@ -651,27 +697,30 @@ def _add_probes(world, trial, parts, links, z):
     if trial.positions is None:
         moving = {pid for link in links for pid in link["dynamic"]}
         below = [p for p in parts if p["id"] in moving] or parts[:1]
-        centers, masses = zip(*map(_mass_properties, below))
-        x, y, _ = np.average(centers, axis=0, weights=masses)
+        bodies = [Body.of(p) for p in below]
+        x, y, _ = np.average([b.com for b in bodies], axis=0, weights=[b.mass for b in bodies])
         trial.positions = [np.array([x, y, trial.height - z])]
     add = ET.SubElement
     # Resistance to twist and roll grows with the size. A perfect sphere would else roll for ever.
-    friction = _vec((trial.friction, .1 * trial.height / 1000, .02 * trial.height / 1000))
+    friction = spaced((trial.friction, .1 * trial.height / 1000, .02 * trial.height / 1000))
     for i, position in enumerate(trial.positions):
         name = f"probe_{i}"
-        body = add(world, "body", name=name, pos=_vec((position + [0, 0, z]) / 1000))
+        body = add(world, "body", name=name, pos=spaced((position + [0, 0, z]) / 1000))
         add(body, "freejoint", name="j_" + name)
-        add(body, "inertial", pos="0 0 0", mass=str(trial.mass_g / 1000), diaginertia=_vec(trial.inertia))
+        add(body, "inertial", pos="0 0 0", mass=str(trial.mass_g / 1000), diaginertia=spaced(trial.inertia))
         # MuJoCo uses the larger friction of two geoms unless one has priority.
-        geom = add(body, "geom", name=name, type=trial.shape, size=_vec(np.array(trial.half) / 1000),
+        geom = add(body, "geom", name=name, type=trial.shape, size=spaced(np.array(trial.half) / 1000),
                    contype="4", conaffinity="7", priority="1", condim="6", friction=friction, solref="0.002 1")
         if trial.shape == "capsule":
             geom.set("zaxis", "1 0 0")  # lies on the floor along X
 
 
-def build_mechanism(scene: dict, tmp_dir: Path, *, friction=0.6, free_base=False,
-                    trial: _ContactTrial | None = None, collision="hull") -> MechanismModel:
-    """The jointed model. A contact trial adds a floor and probes, and also takes a rigid assembly."""
+def build_mechanism(scene: dict, tmp_dir: Path | None = None, *, friction=0.6, free_base=False,
+                    trial: _ContactTrial | None = None, collision="hull", target="warp") -> MechanismModel:
+    """The jointed model. A contact trial adds a floor and probes, and also takes a rigid assembly.
+
+    `tmp_dir` is unused: the meshes stay in memory.
+    """
     import mujoco
 
     links = _links(scene) if scene.get("driver") else []
@@ -679,84 +728,46 @@ def build_mechanism(scene: dict, tmp_dir: Path, *, friction=0.6, free_base=False
         raise ValueError("This project has no mechanism")
     parts = [p for p in scene["parts"] if p["process"] != "reference"]
     z = -min(float(p["mesh"].bounds[0, 2]) for p in parts)
-    shift = _vec((0, 0, z / 1000))
     spec = scene["driver"]
     joints, driver = _drive_joints(links, spec) if links else ([], None)
     base = bool(free_base or trial and trial.speed)
     # Contact groups: 1 floor, 2 CAD parts, 4 probes. CAD parts never meet each other, only the free
     # base meets the floor, and probes meet everything.
     part_bits, floor_affinity = (("2", "4"), "4") if trial else (("2", "1"), "2") if free_base else (("0", "0"), None)
-    xml = ET.Element("mujoco")
-    add = ET.SubElement
-    add(xml, "compiler", angle="radian")
-    if trial:
-        # Probes of a millimetre need short steps, and contact work far below the default tolerance.
-        add(xml, "option", timestep="0.0005", integrator="implicitfast", tolerance="1e-12")
-    else:
-        add(xml, "option", timestep="0.002", integrator="implicitfast")
-    asset = add(xml, "asset")
-    world = add(xml, "worldbody")
-    equality = add(xml, "equality")
-    friction_vec = f"{friction} 0.005 0.0001"
-    parent = world
-    if floor_affinity:
-        add(world, "geom", name="floor", type="plane", size="3 3 0.01",
-            contype="1", conaffinity=floor_affinity, friction=friction_vec)
-    if base:
-        parent = add(world, "body", name="base", pos=shift)
-        if free_base:
-            add(parent, "freejoint", name="j_base")
-        else:
-            # The base follows its speed whatever it hits: 100 times the mass of the assembly.
-            weight = sum(_mass_properties(p)[1] for p in parts) / 1000
-            add(parent, "joint", name="j_travel", type="slide", axis=_vec(trial.direction), armature=str(100 * weight))
-        if all(p.get("motion") for p in parts):
-            # A free parent must have positive mass even without any base parts.
-            add(parent, "inertial", pos="0 0 0", mass="1e-6", diaginertia="1e-9 1e-9 1e-9")
-        shift = "0 0 0"
-
-    bodies = {}
-    for link in links:
-        body = add(parent, "body", name="b_" + link["id"], pos=shift)
-        for pid in link["parts"]:
-            bodies[pid] = body
-        for j in link["joints"]:
-            j["element"] = add(body, "joint", name=j["name"], type=j["type"], axis=_vec(j["axis"]))
-            if j["type"] == "hinge":
-                j["element"].set("pos", _vec(np.array(link["motion"]["pivot"]) / 1000))
-    if driver and driver["part"] is None:
-        body = add(parent, "body", name="b__driver", pos=shift)
-        add(body, "inertial", pos="0 0 0", mass="0.001", diaginertia="1e-6 1e-6 1e-6")
-        driver["element"] = add(body, "joint", name="j__driver", type="hinge", axis="0 0 1")
-
+    carrier = "free" if free_base else None
+    if trial and trial.speed:
+        # The base follows its speed whatever it hits: 100 times the mass of the assembly.
+        carrier = Joint("j_travel", "slide", trial.direction, armature=100 * sum(Body.of(p).mass for p in parts) / 1000)
+    # Probes of a millimetre need short steps, and contact work far below the default tolerance.
+    option = dict(timestep="0.0005", tolerance="1e-12") if trial else dict(timestep="0.002")
     warnings = []
     # With a fixed base nothing collides, so the shape does not matter.
-    types = _collision_types(parts, collision if floor_affinity else "hull", warnings)
-    for i, p in enumerate(parts):
-        path = Path(tmp_dir) / f"part_{i}.stl"
-        p["mesh"].export(str(path))
-        pid = p["id"]
-        add(asset, "mesh", name="m_" + pid, file=str(path.resolve()), scale="0.001 0.001 0.001",
-            inertia="exact")
-        add(bodies.get(pid, parent), "geom", name="g_" + pid, type=types[pid], mesh="m_" + pid,
-            pos="0 0 0" if pid in bodies else shift, density=str(p["density"] * 1000),
-            contype=part_bits[0], conaffinity=part_bits[1], friction=friction_vec)
-    if trial:
-        _add_probes(world, trial, parts, links, z)
-
-    for j in joints:
-        element = j.pop("element")
-        if j is driver:
-            if not spec["loop"]:
-                element.attrib.update(limited="true", range=_vec(sorted([0, j["Q"]])),
-                                      solreflimit="0.004 1", solimplimit="0.99 0.9999 0.0001")
+    types = _collision_types(parts, collision, warnings) if floor_affinity else {}
+    graph = mechanism_graph(
+        parts, links, joints, driver, loop=bool(spec and spec["loop"]), lift_mm=z, carrier=carrier, shapes=types, option=option,
+        geom=dict(contype=part_bits[0], conaffinity=part_bits[1], friction=surface(friction)), target=target,
+        floor=dict(size="3 3 0.01", contype="1", conaffinity=floor_affinity, friction=surface(friction)) if floor_affinity else None)
+    robot = graph.compile()
+    if driver:
+        spin = spec.get("spin")
+        rates = {j["name"]: 1. if j is driver else float(j["track"][1][0]) / driver["Q"] if "track" in j else j["ratio"]
+                 for j in joints}
+        inertia = robot.layout.effective_inertia(rates)
+        if spin:
+            s = math.degrees(driver["Q"]) / spec["span"]
+            damping, impulse = spin["damping"] / s**2, spin["impulse"] / s
         else:
-            add(equality, "joint", name="eq_" + j["name"], joint1=j["name"], joint2=driver["name"],
-                polycoef=f'0 {j["ratio"]} 0 0 0', solref="0.004 1", solimp="0.99 0.9999 0.0001")
-
-    model, shapes = _compile_scene(xml, parts, warnings)
+            # A slide's nominal launch speed scales with its stroke (in metres).
+            damping, impulse = inertia, inertia * (7.33 if driver["type"] == "hinge" else abs(driver["Q"]) / 0.6)
+        driver.update(limited=not spec["loop"], inertiaEff=inertia, damping=damping, impulse=impulse,
+                      speed=driver["Q"] / spec["seconds"])
+        robot.tree.find(f".//joint[@name='{driver['name']}']").set("damping", str(damping))
+    if trial:
+        _add_probes(robot.tree.find("worldbody"), trial, parts, links, z)
+    model = robot.load(_compile_model)
     data = mujoco.MjData(model)
-    m = MechanismModel(model, data, links, joints, driver, z, warnings, base, shapes=shapes)
+    m = MechanismModel(model, data, links, joints, driver, z, [*warnings, *robot.warnings], base, shapes=robot.shapes,
+                       robot=robot, frames=robot.frames(model))
     if trial:
         found = [model.joint(f"j_probe_{i}") for i in range(len(trial.positions))]
         m.probes = dict(geom=[model.geom(f"probe_{i}").id for i in range(len(found))],
@@ -765,36 +776,17 @@ def build_mechanism(scene: dict, tmp_dir: Path, *, friction=0.6, free_base=False
         if trial.speed:
             slide = model.joint("j_travel")
             m.travel = int(slide.qposadr[0]), int(slide.dofadr[0]), trial.speed / 1000
-    if not driver:
-        mujoco.mj_forward(model, data)
-        return m
     by_id = {p["id"]: p for p in parts}
     for j in joints:
         shares = [_part_contribution(by_id[pid], j) for pid in j["parts"]]
-        j.update(contributions=[share for share, _ in shares], massG=round(sum(kg for _, kg in shares) * 1000, 3))
-        jid = model.joint(j["name"]).id
-        j.update(qadr=int(model.jnt_qposadr[jid]), dof=int(model.jnt_dofadr[jid]))
+        joint = model.joint(j["name"])
+        j.update(contributions=[share for share, _ in shares], massG=round(sum(kg for _, kg in shares) * 1000, 3),
+                 qadr=int(joint.qposadr[0]), dof=int(joint.dofadr[0]))
         if j is not driver:
             j["eq"] = model.equality("eq_" + j["name"]).id
-    update_couplings(m)
+    if driver:
+        update_couplings(m)
     mujoco.mj_forward(model, data)
-    r = np.zeros(model.nv)
-    for j in joints:
-        r[j["dof"]] = 1 if j is driver else model.eq_data[j["eq"], 1]
-    mr = np.empty_like(r)
-    mujoco.mj_mulM(model, data, mr, r)
-    inertia = float(r @ mr)
-    spin = spec.get("spin")
-    if spin:
-        s = math.degrees(driver["Q"]) / spec["span"]
-        damping, impulse = spin["damping"] / s**2, spin["impulse"] / s
-    else:
-        # A slide's nominal launch speed scales with its stroke (in metres).
-        speed = 7.33 if driver["type"] == "hinge" else abs(driver["Q"]) / 0.6
-        damping, impulse = inertia, inertia * speed
-    driver.update(limited=not spec["loop"], inertiaEff=inertia, damping=damping, impulse=impulse,
-                  speed=driver["Q"] / spec["seconds"])
-    model.dof_damping[driver["dof"]] = damping
     return m
 
 
@@ -891,10 +883,6 @@ def _joint_state(m):
                             qd=float(m.data.qvel[j["dof"]]) * j["scale"]) for j in m.joints}
 
 
-def _body_pose(data, bid):
-    return dict(origin=(data.xpos[bid] * 1000).tolist(), quat=data.xquat[bid].tolist())
-
-
 def mechanism_state(m: MechanismModel, scene: dict) -> dict:
     import mujoco
     from .geometry import at
@@ -904,10 +892,10 @@ def mechanism_state(m: MechanismModel, scene: dict) -> dict:
     phase = float(m.data.qpos[m.driver["qadr"]]) / m.driver["Q"] if m.driver else 0.
     poses = {}
     for link in m.links:
-        pose = _body_pose(m.data, m.model.body("b_" + link["id"]).id)
+        pose = part_pose(m.data, m.frames[link["id"]])
         for pid in link["parts"]:
             poses[pid] = pose.copy()
-    fixed = (_body_pose(m.data, m.model.body("base").id) if m.base else
+    fixed = (part_pose(m.data, (m.model.body("base").id, np.zeros(3))) if m.base else
              dict(origin=[0., 0., m.z_shift_mm], quat=[1., 0., 0., 0.]))
     carried = fixed["origin"] if m.travel else [0, 0, m.z_shift_mm]
     for p in scene["parts"]:
@@ -931,29 +919,21 @@ def _quat_tilt_deg(q):
     return math.degrees(math.acos(zz))
 
 
-def _mass_properties(p):
-    mesh = p["mesh"]
-    volume = abs(float(mesh.volume)) if mesh.is_volume else float(np.prod(mesh.extents) * 0.5)
-    try:
-        com = np.asarray(mesh.center_mass if mesh.is_volume else mesh.centroid, float)
-    except ValueError:
-        com = mesh.bounds.mean(axis=0)
-    return com, max(volume / 1000, 0.01) * p["density"]
-
-
 @dataclass
 class _FreeModel:
     model: object
     data: object
     z_shift_mm: float
-    # Each free body rotates around its assembly or part COM in CAD coordinates.
-    bodies: dict
+    bodies: dict  # part id -> body and link origin, for part_pose()
     riders: dict
     warnings: list[str]
-    shapes: dict  # part id -> "sdf" or "hull"
+    shapes: dict  # part id -> collision shape
+    robot: CompiledRobot
+    pose: str | None = None  # of an articulated robot
 
 
-def _build_free(scene, tmp_dir, *, friction, assembled, height_mm, collision="hull"):
+def _build_free(scene, tmp_dir=None, *, friction, assembled, height_mm, collision="hull"):
+    """Every part as a loose body, or all of them as one. `tmp_dir` is unused: the meshes stay in memory."""
     import mujoco
 
     parts = scene["parts"]
@@ -961,73 +941,137 @@ def _build_free(scene, tmp_dir, *, friction, assembled, height_mm, collision="hu
     if not dynamic:
         raise ValueError("No physical parts found to simulate")
     z = height_mm - min(float(p["mesh"].bounds[0, 2]) for p in dynamic)
-    xml = ET.Element("mujoco")
-    add = ET.SubElement
     warnings = []
-    solid = [p for p in parts if p["process"] != "reference" or not PAYLOAD_REF_RE.match(p["id"])]
+    payload = [p["id"] for p in parts if p["process"] == "reference" and PAYLOAD_REF_RE.match(p["id"])]
+    solid = [p for p in parts if p["id"] not in payload]
     types = _collision_types(solid, collision, warnings,
                              meet=len(solid) > len(dynamic) or len(dynamic) > 1 and not assembled)
-    # Two SDF surfaces sink into each other at the coarse step and with the soft contact of hulls.
-    timestep, solref = ("0.0005", "0.004 1") if "sdf" in types.values() else ("0.002", "0.01 0.8")
-    add(xml, "option", timestep=timestep, integrator="implicitfast")
-    asset = add(xml, "asset")
-    world = add(xml, "worldbody")
-    friction_vec = f"{friction:.3f} 0.005 0.0001"
-    add(world, "geom", name="floor", type="plane", size="2 2 0.01",
-        friction=friction_vec, solref="0.01 0.8")
-    props = {}
-    payload = []
-    for i, p in enumerate(parts):
-        pid = p["id"]
-        if p["process"] == "reference" and PAYLOAD_REF_RE.match(pid):
-            payload.append(pid)
-            continue
-        props[pid] = _mass_properties(p)
-        com = props[pid][0]
-        path = tmp_dir / f"part_{i}.stl"
-        p["mesh"].copy().apply_translation(-com).export(str(path))
-        add(asset, "mesh", name="m_" + pid, file=str(path.resolve()), scale="0.001 0.001 0.001")
-        if p["process"] == "reference":
-            add(world, "geom", name="ref_" + pid, type=types[pid], mesh="m_" + pid,
-                pos=_vec((com + [0, 0, z]) / 1000), friction=friction_vec)
-
+    # Two SDF surfaces sink into each other with the soft contact of hulls.
+    solref, rough = "0.004 1" if "sdf" in types.values() else "0.01 0.8", dict(friction=surface(friction))
     groups = [dynamic] if assembled and len(dynamic) > 1 else [[p] for p in dynamic]
-    origins = {}
-    for group in groups:
-        key = group[0]["id"]
-        name = "assembly" if len(group) > 1 else "b_" + key
-        centers, masses = zip(*(props[p["id"]] for p in group))
-        center = np.average(centers, axis=0, weights=np.maximum(masses, 0.1))
-        pos = np.round((center + [0, 0, z]) / 1000, 6)
-        body = add(world, "body", name=name, pos=_vec(pos))
-        add(body, "freejoint", name="j_assembly" if len(group) > 1 else "j_" + key)
-        for p in group:
-            pid = p["id"]
-            origins[pid] = (name, pos * 1000 - [0, 0, z] if len(group) > 1 else center)
-            rel = np.round((props[pid][0] - center) / 1000, 6)
-            add(body, "geom", name="g_" + pid, type=types[pid], mesh="m_" + pid, pos=_vec(rel),
-                density=f'{p["density"] * 1000:.1f}', friction=friction_vec, solref=solref)
-    model, shapes = _compile_scene(xml, dynamic, warnings)
+    robot = loose_graph(
+        solid, [[p["id"] for p in group] for group in groups], lift_mm=z, shapes=types, geom=dict(rough, solref=solref),
+        static=[p["id"] for p in solid if p["process"] == "reference"], static_geom=rough,
+        floor=dict(rough, size="2 2 0.01", solref="0.01 0.8")).compile()
+    model = robot.load(_compile_model)
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
-    bodies = {pid: (model.body(name).id, center) for pid, (name, center) in origins.items()}
+    frames = robot.frames(model)
+    bodies = {p["id"]: frames[p["id"]] for p in dynamic}
     carrier = dynamic[0]["id"] if assembled else "shell_bottom"
     riders = {pid: carrier for pid in payload if carrier in bodies}
+    warnings += robot.warnings
     penetration = max((-float(c.dist) * 1000 for c in data.contact), default=0.)
     if penetration > 0.5:
-        warnings.append(f"Initial contact penetration is {penetration:.2f} mm. Convex collision "
-                        "shapes can eject nested parts. Use --assembled for joined assemblies.")
-    return _FreeModel(model, data, z, bodies, riders, warnings, shapes)
+        warnings.append(Say(f"Initial contact penetration is {penetration:.2f} mm. Convex collision "
+                            "shapes can eject nested parts. Use --assembled for joined assemblies.",
+                            f"開始時に部品が {penetration:.2f} mm 重なっています。凸包の衝突では、入れ子の部品が弾き出されることがあります。"
+                            "つながった組立品には --assembled を使ってください。"))
+    return _FreeModel(model, data, z, bodies, riders, warnings, robot.shapes, robot)
+
+
+def compile_robot(scene, *, friction=0.6, collision=None, target="warp") -> CompiledRobot:
+    """The one model of a design with joints, for exports and for robots that stand.
+
+    `collision` replaces the hull of the parts. By default each part keeps the shape of its d.part(collide=).
+    """
+    if not scene.get("robot"):
+        if not has_mechanism(scene):
+            raise ValueError("Nothing moves in this design, so there is no robot. Connect its parts with d.base() and d.joint()")
+        robot = build_mechanism(scene, friction=friction, target=target).robot
+        robot.losses.append(dict(format="mjcf", item="contacts", reason=(
+            "Parts of a design with d.drive() move through each other. d.joint() describes parts that touch.")))
+        return robot
+    parts, warnings = [p for p in scene["parts"] if p["process"] != "reference"], []
+    shapes = _collision_types(parts, collision, warnings, meet=True) if collision else None
+    robot = robot_graph(scene, friction=friction, shapes=shapes, target=target).compile()
+    robot.warnings[:0] = warnings
+    return robot
+
+
+def _build_robot(scene, *, friction, collision=None, height_mm=0.):
+    """The robot with its joints, held by its motors in the pose "stand", or else in the first one."""
+    import mujoco
+
+    robot = compile_robot(scene, friction=friction, collision=collision)
+    model = robot.load(_compile_model)
+    data, poses = mujoco.MjData(model), robot.graph.poses
+    pose = "stand" if "stand" in poses else next(iter(poses), None)
+    robot.place(model, data, pose, height_mm)
+    frames, bodies, riders = robot.frames(model), {}, {}
+    for p in scene["parts"]:
+        pid = p["id"]
+        if p["process"] != "reference":
+            bodies[pid] = frames[pid]
+        elif pid in frames or PAYLOAD_REF_RE.match(pid):
+            near = robot.layout.of[pid].parts if pid in frames else [robot.base]
+            riders.update({pid: other for other in near[::-1] if robot.graph.parts[other].inertial[0]})
+    return _FreeModel(model, data, float(robot.graph.shift[2]) + height_mm, bodies, riders, list(robot.warnings), robot.shapes,
+                      robot, pose)
+
+
+def robot_joints(sim) -> dict:
+    """Angle in degrees or travel in mm of each joint that has one value, and where its motor wants it."""
+    found = {}
+    for link in sim.robot.layout.links:
+        for joint, _ in link.joints:
+            if joint.kind != "ball":
+                at = sim.model.joint(joint.name)
+                found[joint.name] = dict(type=joint.kind, unit=joint.unit, q=float(sim.data.qpos[at.qposadr[0]]) / joint.si,
+                                         qd=float(sim.data.qvel[at.dofadr[0]]) / joint.si)
+    for i, joint in enumerate(sim.robot.motors):
+        found[joint.name].update(target=float(sim.data.ctrl[i * sim.robot.inputs]) / joint.si,
+                                 effort=float(sim.data.actuator_force[i]) / joint.motor["force"])
+    return found
+
+
+FALLEN_DEG = 45.
+CALM = dict(tilt=1., speed=15.)  # degrees from the final tilt and mm/s, below which a robot has recovered
+
+
+class _StandLog:
+    """How well the motors hold a robot in its pose, and how it takes a push."""
+
+    def __init__(self, sim, force, window):
+        self.sim, self.force, self.window, self.rows = sim, force, window, []
+        self.base = sim.bodies[sim.robot.base][0]
+        self.moving = sorted({bid for bid, _ in sim.bodies.values()})
+        self.effort = self.error = 0.
+
+    def record(self, t, tilt, joints):
+        data = self.sim.data
+        speed = float(np.linalg.norm(data.cvel[self.moving, 3:6], axis=1).max()) * 1000
+        self.rows.append((t, tilt, speed, float(data.xipos[self.base, 2])))
+        driven = [j for j in joints.values() if "target" in j]
+        self.effort = max([self.effort, *(abs(j["effort"]) for j in driven)])
+        self.last_errors = {j: abs(v["q"] - v["target"]) for j, v in joints.items() if "target" in v}
+        self.error = max([self.error, *self.last_errors.values()])
+
+    def report(self):
+        robot, rows = self.sim.robot, np.array(self.rows)
+        t, tilt, speed, height = rows.T
+        free = robot.graph.floor is not None
+        # Kneeling down keeps the base upright, so its height counts too.
+        fell = bool(free and (tilt.max() > FALLEN_DEG or height[-1] < .6 * height[0]))
+        end = self.window[1] if any(self.force) else 0.
+        calm = (abs(tilt - tilt[-1]) < CALM["tilt"]) & (speed < CALM["speed"])
+        restless = np.flatnonzero(~calm & (t >= end))
+        rest = float(t[restless[-1] + 1] if len(restless) and restless[-1] + 1 < len(t) else end)
+        recovered = bool(calm[-1] and not fell)
+        push = dict(forceN=list(self.force), startS=round(self.window[0], 3), endS=round(self.window[1], 3), recovered=recovered,
+                    recoveryS=round(rest - end, 3) if recovered else None) if any(self.force) else None
+        return dict(pose=self.sim.pose, controller="hold", base=robot.base, freeBase=free, dof=int(self.sim.model.nv),
+                    motors=len(robot.motors), massKg=round(sum(link.inertial[0] for link in robot.layout.links), 6),
+                    maxTiltDeg=round(float(tilt.max()), 3), finalTiltDeg=round(float(tilt[-1]), 3), fell=fell,
+                    standing=bool(free and recovered), push=push, maxJointError=round(self.error, 4),
+                    finalJointError=round(max(self.last_errors.values(), default=0.), 4),
+                    peakEffort=round(self.effort, 4), joints=robot_joints(self.sim))
 
 
 def _free_poses(free, scene):
-    poses = {}
-    for pid, (bid, center) in free.bodies.items():
-        pose = _body_pose(free.data, bid)
-        pose["origin"] = (pose["origin"] - free.data.xmat[bid].reshape(3, 3) @ center).tolist()
-        poses[pid] = pose
+    poses = {pid: part_pose(free.data, frame) for pid, frame in free.bodies.items()}
     for p in scene["parts"]:
-        if p["process"] == "reference":
+        if p["id"] not in poses:
             poses[p["id"]] = poses.get(free.riders.get(p["id"]), dict(
                 origin=[0., 0., free.z_shift_mm], quat=[1., 0., 0., 0.]))
     return poses
@@ -1114,8 +1158,10 @@ def _swept_below_floor(m, scene):
             low = min(float((p["mesh"].vertices @ mat[2, :3] + mat[2, 3]).min())
                       for mat in (at(p["motion"], t) for t in np.linspace(0, 1, 25))) + m.z_shift_mm
             if low < -.1:
-                warnings.append(f"{p['id']} passes {-low:.1f} mm below the floor on its way and can crush "
-                                "probes against it. The floor lies at the lowest point of the assembled pose.")
+                warnings.append(Say(f"{p['id']} passes {-low:.1f} mm below the floor on its way and can crush "
+                                    "probes against it. The floor lies at the lowest point of the assembled pose.",
+                                    f"{p['id']} は動く途中で床より {-low:.1f} mm 下を通り、プローブを床に押しつぶすことがあります。"
+                                    "床は、組み立てた姿勢のいちばん低い点にあります。"))
     return warnings
 
 
@@ -1160,8 +1206,10 @@ def _scatter_probes(m, trial):
     if m.driver:
         update_couplings(m)
     if crowded:
-        m.warnings.append(f"No free place found in probe_region_mm for {', '.join(crowded)}. They may overlap a part or "
-                          "another probe. Enlarge the region or use fewer or smaller probes.")
+        m.warnings.append(Say(f"No free place found in probe_region_mm for {', '.join(crowded)}. They may overlap a part or "
+                              "another probe. Enlarge the region or use fewer or smaller probes.",
+                              f"{', '.join(crowded)} を置く空きが probe_region_mm の中にありません。部品や他のプローブと重なることがあります。"
+                              "範囲を広げるか、プローブを減らすか小さくしてください。"))
 
 
 FORCE_KEYS = ("maxPartContactForceN", "maxFloorContactForceN", "maxContactForceN")
@@ -1195,9 +1243,11 @@ class _TrialLog:
                 obstacle, probe = sorted(map(int, contact.geom), key=lambda g: g in self.probe_of)
                 name = m.model.geom(obstacle).name.removeprefix("g_")
                 hull = m.shapes.get(name) == "hull"
-                self.warnings.append(
+                self.warnings.append(Say(
                     f"probe_{self.probe_of[probe]} starts inside {name}. It is pushed out, so its forces and path mean "
-                    f"nothing. {'The convex collision shape also fills holes and pockets. ' * hull}Move the probe.")
+                    f"nothing. {'The convex collision shape also fills holes and pockets. ' * hull}Move the probe.",
+                    f"probe_{self.probe_of[probe]} は {name} の内側から始まり、押し出されます。その力と軌跡に意味はありません。"
+                    f"{'凸包の衝突形状は穴やくぼみも埋めます。' * hull}プローブを動かしてください。"))
 
     def touch(self, geom1, geom2, force):
         for geom, other in ((geom1, geom2), (geom2, geom1)):
@@ -1217,8 +1267,9 @@ class _TrialLog:
             return self.positions
         # mj_step leaves the body poses one step behind qpos.
         mujoco.mj_kinematics(self.m.model, data)
-        # The frame of a body is the CAD frame of its parts. Row vectors, so this is the inverse rotation.
-        return (self.positions + shift - data.xpos[self.zone_body] * 1000) @ data.xmat[self.zone_body].reshape(3, 3)
+        # Row vectors, so this is the inverse rotation.
+        turn, (_, origin) = data.xmat[self.zone_body].reshape(3, 3), self.m.frames[self.trial.zone_part]
+        return (self.positions + shift - data.xpos[self.zone_body] * 1000) @ turn + origin
 
     def record(self, step, t):
         data, probes = self.m.data, self.m.probes
@@ -1239,8 +1290,10 @@ class _TrialLog:
         if self.paths[0][-1][0] != self.t:
             self._sample()  # stopped early
         if not self.warnings and self.depth > .25 * self.trial.smallest:
-            self.warnings = [f"Probes were pressed {self.depth:.2f} mm deep into a surface. They are too small for this "
-                             "speed or pinched, so the forces are unreliable."]
+            self.warnings = [Say(f"Probes were pressed {self.depth:.2f} mm deep into a surface. They are too small for this "
+                                 "speed or pinched, so the forces are unreliable.",
+                                 f"プローブが面に {self.depth:.2f} mm 押し込まれました。この速さには小さすぎるか、挟まれています。"
+                                 "力の値は信頼できません。")]
         zone, probes, attached = self.trial.zone, [], self.trial.zone_part is not None
         (t0, *start), (t1, *end) = self.recent[0], self.recent[-1]
         # Displacement in the frame of the part, so a rotating part carries its probes at rest too.
@@ -1311,6 +1364,7 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
     collision "sdf" follows the real surface of the parts, "hull" fills their holes and pockets, and
     "auto" uses SDF for concave parts only. The default is auto in a contact trial, else hull.
     """
+    given = dict(locals())
     from .pipeline import revision as project_revision
 
     try:
@@ -1326,19 +1380,17 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
     mechanism = mode in ("mechanism", "contact-trial")
     if sum((torque_nm is not None, rpm is not None, bool(flick))) > 1:
         raise ValueError("Select at most one of torque_nm, rpm and flick")
-    if duration_s is None:
-        duration_s = 3. if mechanism else 1.5
     fx, fy, fz = map(float, force_n)
     for name, value in (("force", fx), ("force", fy), ("force", fz), ("height", height_mm),
                         ("tilt", tilt_deg), ("duration", duration_s), ("friction", friction),
                         ("torque", torque_nm), ("rpm", rpm)):
-        if value is None and name in ("torque", "rpm"):
+        if value is None and name in ("duration", "torque", "rpm"):
             continue
         if not math.isfinite(value):
             raise ValueError(f"{name} must be finite")
     if height_mm < 0 or friction < 0:
         raise ValueError("height and friction must be non-negative")
-    if duration_s <= 0:
+    if duration_s is not None and duration_s <= 0:
         raise ValueError("duration must be positive")
     if mode == "contact-trial":
         if free_base:
@@ -1347,29 +1399,33 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
                                target_zone_mm, sweep_phases, travel_speed_mm_s, travel_dir, settle_speed_mm_s,
                                target_zone_part, probe_count, probe_region_mm, probe_seed)
         if probe_count is not None and not trial.scatter and trial.positions and probe_count != len(trial.positions):
-            notes.append("probe_count was ignored: without probe_region_mm, probe_positions_mm sets the "
-                         f"{len(trial.positions)} probes.")
+            notes.append(Say("probe_count was ignored: without probe_region_mm, probe_positions_mm sets the "
+                             f"{len(trial.positions)} probes.",
+                             f"probe_count は無視しました。probe_region_mm が無い時は probe_positions_mm の {len(trial.positions)} 個を使います。"))
         friction = trial.friction  # every contact of a trial has a probe, whose friction has priority
     else:
-        given = dict(
-            probe_shape=probe_shape != "sphere", probe_size_mm=np.atleast_1d(probe_size_mm).tolist() not in ([2.], [None]),
-            probe_positions_mm=probe_positions_mm is not None, probe_mass_g=probe_mass_g is not None,
-            probe_friction=probe_friction not in (.35, None), probe_count=probe_count is not None,
-            probe_region_mm=probe_region_mm is not None, probe_seed=bool(probe_seed),
-            target_zone_mm=target_zone_mm is not None, target_zone_part=target_zone_part is not None,
-            sweep_phases=sweep_phases not in (1, None), travel_speed_mm_s=bool(travel_speed_mm_s),
-            travel_dir=travel_dir is not None and list(travel_dir) != [1, 0, 0],
-            settle_speed_mm_s=settle_speed_mm_s not in (5, None))
-        ignored = [name for name, value in given.items() if value]
+        trial_only = [p for p in BY_WORDS["physics"].params if p.group == "contact-trial"]
+        ignored = [p.arg for p in trial_only
+                   if given[p.arg] is not None and np.asarray(given[p.arg]).tolist() not in (p.default, p.value(p.default))]
         if ignored:
-            notes.append(f"{', '.join(ignored)} only apply to mode contact-trial and were ignored in mode {mode}.")
+            notes.append(Say(f"{', '.join(ignored)} only apply to mode contact-trial and were ignored in mode {mode}.",
+                             f"{', '.join(ignored)} は contact-trial モード専用のため、{mode} モードでは無視しました。"))
     if mode == "mechanism" and not free_base and collision in ("auto", "sdf"):
-        notes.append(f"collision {collision} was ignored: with a fixed base the parts of a mechanism touch nothing.")
-    collision = collision or ("auto" if trial else "hull")
+        notes.append(Say(f"collision {collision} was ignored: with a fixed base the parts of a mechanism touch nothing.",
+                         f"collision {collision} は無視しました。ベース固定では、機構の部品は何にも触れません。"))
     project = Path(project).resolve()
     # Read before the scene, so that an edit during the run makes the result count as stale.
-    revision = project_revision(project)
+    revision, unbuilt = project_revision(project), unbuilt_warnings(project)
+    notes += unbuilt
     scene = load_scene(project)
+    if mode == "mechanism" and scene.get("robot"):
+        raise ValueError("This design is a robot whose joints have their own motors. Use mode stability, push or drop, "
+                         "or move its joints in the live simulation")
+    articulated = bool(scene.get("robot") and not mechanism and not assembled)
+    if not articulated:
+        collision = collision or ("auto" if trial else "hull")
+    if duration_s is None:
+        duration_s = 3. if mechanism else 5. if articulated else 1.5
     title, parts = scene["title"], scene["parts"]
     dynamic = [p for p in parts if p["process"] != "reference"]
     if not dynamic:
@@ -1379,19 +1435,19 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
     if trial and trial.zone_part is not None and not any(p["id"] == trial.zone_part for p in dynamic):
         raise ValueError(f"Unknown target_zone_part: {trial.zone_part}")
     if not any((fx, fy, fz)):
-        if mode == "push":
+        if mode == "push" and not articulated:
             fx = 2.
-        if mode == "stability" and not tilt_deg:
+        if mode == "stability" and not tilt_deg and not articulated:
             tilt_deg = 15.
     if mechanism:
         fx = fy = fz = 0.
-    with _no_log_file(), tempfile.TemporaryDirectory(prefix="o3d_mujoco_") as tmp:
+    with _no_log_file():
         drive = (("torque", torque_nm) if torque_nm is not None else
                  ("rpm", rpm) if rpm is not None else ("flick", None))
         input_kind = drive[0]
         driver = None
         if mechanism:
-            sim = build_mechanism(scene, Path(tmp), friction=friction, free_base=free_base, trial=trial,
+            sim = build_mechanism(scene, friction=friction, free_base=free_base, trial=trial,
                                   collision=collision)
             driver = sim.driver
             if rpm is not None and driver and driver["type"] == "slide":
@@ -1400,20 +1456,33 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
                 raise ValueError("This project has no mechanism to drive")
             body_ids = {p["id"]: sim.model.geom("g_" + p["id"]).bodyid[0] for p in dynamic}
         else:
-            sim = _build_free(scene, Path(tmp), friction=friction, assembled=assembled,
-                              height_mm=height_mm if mode == "drop" else 0.5, collision=collision)
+            if articulated:
+                sim = _build_robot(scene, friction=friction, collision=collision, height_mm=height_mm if mode == "drop" else 0.)
+                if sim.robot.graph.floor is None:
+                    if mode == "drop":
+                        raise ValueError(f'The base of this robot is fixed in space. Only d.base("{sim.robot.base}", free=True) can fall')
+                elif target_part is None:
+                    target_part = sim.robot.base
+                if mode == "push" and not any((fx, fy, fz)):
+                    # A nudge that a robot with a sound pose and motors should survive.
+                    fx = round(.05 * 9.81 * sum(link.inertial[0] for link in sim.robot.layout.links), 4)
+                force_start, force_end = .2 * duration_s, .2 * duration_s + .2
+            else:
+                sim = _build_free(scene, friction=friction, assembled=assembled,
+                                  height_mm=height_mm if mode == "drop" else 0.5, collision=collision)
+                force_start = 0.25 if mode == "stability" else 0.10
+                force_end = 0.65 if mode == "stability" else max(0.5, duration_s * 0.7)
             body_ids = {pid: bid for pid, (bid, _) in sim.bodies.items()}
-            targets = {body_ids[target_part]} if target_part is not None else set(body_ids.values())
-            force_start = 0.25 if mode == "stability" else 0.10
-            force_end = 0.65 if mode == "stability" else max(0.5, duration_s * 0.7)
+            targets = {body_ids[target_part]} if target_part is not None else {bid for bid in body_ids.values() if bid}
         sim.warnings += notes
         if trial and trial.scatter:
             _scatter_probes(sim, trial)
         probe_count = len(trial.positions) if trial else 0
         source = _run_input(mode, drive, driver, height_mm=height_mm, tilt_deg=tilt_deg, force=(fx, fy, fz),
-                            target_part=target_part, trial=trial, probe_count=probe_count)
+                            target_part=target_part, trial=trial, probe_count=probe_count,
+                            held=articulated and dict(pose=sim.pose or ASSEMBLED, free=sim.robot.graph.floor is not None))
         scope = simulation_scope(scene, mode, source, free_base=free_base, assembled=assembled, trial=trial,
-                                 probe_count=probe_count, shapes=sim.shapes)
+                                 probe_count=probe_count, shapes=sim.shapes, robot=sim.robot if articulated else None)
         model, data, z_shift_mm = sim.model, sim.data, sim.z_shift_mm
         _set_gravity(model, tilt_deg)
         mujoco.mj_forward(model, data)
@@ -1422,8 +1491,9 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         dyn_meta, centers = [], {}
         for p in dynamic:
             pid = p["id"]
-            centers[pid], mass = _mass_properties(p)
-            dyn_meta.append(dict(id=pid, label=p["label"], mass_g=round(mass, 2),
+            body = Body.of(p)
+            centers[pid] = body.com
+            dyn_meta.append(dict(id=pid, label=p["label"], mass_g=round(body.mass, 2),
                                  com_orig_mm=centers[pid]))
         reference_centers = {p["id"]: p["mesh"].center_mass for p in parts if p["process"] == "reference"}
         part_max_speed = dict.fromkeys(centers, 0.)
@@ -1434,6 +1504,9 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         tilt_bodies = set(body_ids.values())
         if mechanism:
             tilt_bodies = {model.body("base").id if free_base else 0}
+        elif articulated:
+            tilt_bodies = {body_ids[sim.robot.base]}
+        stand = _StandLog(sim, (fx, fy, fz), (force_start, force_end)) if articulated else None
         if trial:
             sim.warnings += _swept_below_floor(sim, scene) + _blocked_zone_warnings(trial, dynamic, sim.shapes)
 
@@ -1491,7 +1564,7 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
                         continue
                     if not mechanism and step % round(.016 / dt):
                         continue
-                state = mechanism_state(sim, scene) if mechanism else {}
+                state = mechanism_state(sim, scene) if mechanism else dict(joints=robot_joints(sim)) if stand else {}
                 poses = state.pop("poses") if mechanism else _free_poses(sim, scene)
                 if not mechanism:
                     poses = {pid: poses[pid].copy() for pid in (*centers, *sim.riders)}
@@ -1516,6 +1589,8 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
                 contact = _contact_force(model, data, log)
                 max_contact_f = max(max_contact_f, contact)
                 max_tilt = max(max_tilt, tilt)
+                if stand:
+                    stand.record(t_now, tilt, state["joints"])
                 if mechanism:
                     state["torqueNm"] = torque
                 frames.append(dict(t=round(t_now, 3), tilt=round(tilt, 1),
@@ -1529,12 +1604,16 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         for i, count in enumerate(warning_counts):
             if count:
                 name = mujoco.mjtWarning(i).name.removeprefix("mjWARN_")
-                instability.append(f"MuJoCo {name} ({count}): simulation may be unstable.")
+                instability.append(Say(f"MuJoCo {name} ({count}): simulation may be unstable.",
+                                       f"MuJoCo {name}（{count} 回）: 計算が不安定かもしれません。"))
         if peak_rpm > 50000:
-            instability.append(f"Unrealistic peak speed {peak_rpm:,.0f} RPM exceeds 50,000 RPM.")
+            instability.append(Say(f"Unrealistic peak speed {peak_rpm:,.0f} RPM exceeds 50,000 RPM.",
+                                   f"最高回転数 {peak_rpm:,.0f} RPM は 50,000 RPM を超え、現実的ではありません。"))
         if max_error > 0.05:
-            instability.append(f"Maximum coupling error {max_error:.4g} exceeds 0.05.")
+            instability.append(Say(f"Maximum coupling error {max_error:.4g} exceeds 0.05.",
+                                   f"連動の最大誤差 {max_error:.4g} が 0.05 を超えています。"))
         warnings = list(dict.fromkeys(sim.warnings + instability))
+        scope["ja"].update(japanese(warnings))
         last_poses = frames[-1]["poses"]
         part_results = []
         total_mass_g = sum(pm["mass_g"] for pm in dyn_meta)
@@ -1558,7 +1637,8 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
             )
 
         com_total = (weighted_com / max(total_mass_g, 1e-6)).tolist()
-        final_tilt = frames[-1]["tilt"] if mechanism else max(pr["final_tilt_deg"] for pr in part_results)
+        # The limbs of a robot may point anywhere, so its base decides.
+        final_tilt = frames[-1]["tilt"] if mechanism or stand else max(pr["final_tilt_deg"] for pr in part_results)
         tipped = bool(final_tilt > 35.0 or max_tilt > 45.0)
         final_speed = max(
             float(np.linalg.norm(data.cvel[body_ids[pm["id"]], 3:6]) * 1000.0) for pm in dyn_meta
@@ -1574,13 +1654,14 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         # A trial asks what happens to the probes, so there only the solver can be unstable.
         stable = not instability if trial else bool(settled and (mechanism or not tipped))
 
+        standing = stand and stand.report()
         payload = {
             "ok": True,
             "engine": f"MuJoCo {mujoco.__version__}",
             "title": title,
             "mode": mode,
             "revision": revision,
-            "collision": collision,
+            "collision": collision or "per part",
             "scope": scope,
             "assembled": assembled,
             "duration_s": round(replay_s, 2),
@@ -1592,8 +1673,9 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
             "z_shift_mm": round(float(z_shift_mm), 2),
             "total_mass_g": round(total_mass_g, 2),
             "center_of_mass_mm": [round(float(v), 2) for v in com_total],
-            "stable": stable,
+            "stable": stable and not (standing and standing["fell"]),
             "warnings": warnings,
+            "unbuiltEdits": bool(unbuilt),
             "settled": settled,
             "tipped": tipped,
             "max_tilt_deg": round(max_tilt, 1),
@@ -1618,6 +1700,8 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
             )
         if trial:
             payload["contactTrial"] = _trial_report(trial, trials)
+        if stand:
+            payload["robot"] = standing
 
     out_json = project / "try_physics.json"
     _write_replay(out_json, payload)

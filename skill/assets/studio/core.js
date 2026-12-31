@@ -19,17 +19,12 @@ function decIdx(s, bytes) {
   return bytes === 2 ? new Uint16Array(buf) : new Uint32Array(buf);
 }
 
-for (const p of DATA.parts) {
-  p.v = decF32(p.vb);
-  p.f = decIdx(p.fb, p.fi);
-  p.e = decF32(p.eb);
-}
-for (const st of DATA.studies || []) {
-  st.v = decF32(st.vb);
-  st.d = decF32(st.db);
-  st.f = decIdx(st.fb, st.fi);
-  st.s = decF32(st.sb);
-  st.e = decF32(st.eb);
+// The page unpacked these before this script ran (BOOT_JS in t3_preview.py). A mesh list is [from, bytes] in one block.
+const { lists: LISTS, kernel: KERNEL_UP } = globalThis.T3Boot;
+const meshList = (at, Type) => at ? new Type(LISTS, at[0], at[1] / Type.BYTES_PER_ELEMENT) : new Type(0);
+for (const x of [...DATA.parts, ...DATA.studies || []]) {
+  Object.assign(x, { v: meshList(x.vb, Float32Array), f: meshList(x.fb, x.fi === 2 ? Uint16Array : Uint32Array), e: meshList(x.eb, Float32Array) });
+  if (x.sb) Object.assign(x, { d: meshList(x.db, Float32Array), s: meshList(x.sb, Float32Array) });
 }
 
 document.getElementById('ver-pill').textContent = DATA.version || 'v1';
@@ -39,7 +34,7 @@ const T = (ja, en) => JAPANESE ? ja : en;
 // Short words that several places show or replace while the page runs.
 const WORDS_JA = {
   Travel: '移動量', Angle: '角度', Speed: '速さ', Force: '力', Torque: 'トルク', Grab: 'つかむ力', Drive: '入力', Driven: '出力',
-  Tilt: '傾き', Contact: '接触', Impact: '衝撃', Gravity: '重力', Auto: '自動', Stop: '停止', Flick: 'はじく', Drop: '落とす',
+  Tilt: '傾き', Contact: '接触', Impact: '衝撃', Effort: '負荷', Gravity: '重力', Auto: '自動', Stop: '停止', Flick: 'はじく', Drop: '落とす',
   Pause: '一時停止', Resume: '再開', Restart: '戻す',
 };
 const ui = word => T(WORDS_JA[word] || word, word);
@@ -95,11 +90,6 @@ const V3 = {
 };
 const Q = {
   norm: q => { const l = Math.hypot(q[0],q[1],q[2],q[3]) || 1; return [q[0]/l,q[1]/l,q[2]/l,q[3]/l]; },
-  mul: (a, b) => [
-    a[0]*b[0]-a[1]*b[1]-a[2]*b[2]-a[3]*b[3], a[0]*b[1]+a[1]*b[0]+a[2]*b[3]-a[3]*b[2],
-    a[0]*b[2]-a[1]*b[3]+a[2]*b[0]+a[3]*b[1], a[0]*b[3]+a[1]*b[2]-a[2]*b[1]+a[3]*b[0],
-  ],
-  conj: q => [q[0], -q[1], -q[2], -q[3]],
   rot(q, v) {
     const [w,x,y,z] = q;
     const tx=2*(y*v[2]-z*v[1]), ty=2*(z*v[0]-x*v[2]), tz=2*(x*v[1]-y*v[0]);
@@ -212,6 +202,7 @@ uniform vec3 uEye;
 uniform vec3 uObjCenter;
 uniform float uObjRad;
 uniform float uClipZ; // world height in mm above which nothing is drawn; 1e9 = off
+uniform vec4 uCut; // section of a strength study: nothing is drawn where xyz·place > w; all 0 = off
 uniform float uHand;   // how much of the hand of Try it is there; 0 = no shadow
 uniform vec4 uStickA[13], uStickB[13]; // that hand as rounded sticks: place and radius of both ends
 out vec4 frag;
@@ -237,7 +228,7 @@ float pastHand(vec3 p) {
 }
 
 void main() {
-  if (vWorld.z > uClipZ) discard;
+  if (vWorld.z > uClipZ || dot(vWorld, uCut.xyz) > uCut.w) discard;
   if (uMode == 1) { frag = vec4(vCol, uAlpha); return; }
   if (uMode == 4) {
     // Architectural grid with smooth radial depth fade (keeps major axes legible without clutter)
@@ -330,6 +321,7 @@ const U = {
   oc: gl.getUniformLocation(prog, 'uObjCenter'),
   orad: gl.getUniformLocation(prog, 'uObjRad'),
   clip: gl.getUniformLocation(prog, 'uClipZ'),
+  cut: gl.getUniformLocation(prog, 'uCut'),
   hand: gl.getUniformLocation(prog, 'uHand'),
   stickA: gl.getUniformLocation(prog, 'uStickA'),
   stickB: gl.getUniformLocation(prog, 'uStickB'),
@@ -380,45 +372,20 @@ function upload3dScreenPng(dataUrl) {
   img.src = dataUrl;
 }
 
+// Every corner of a mesh in one color.
+const oneColor = (corners, rgb) => { const col = new Float32Array(corners * 3); for (let i = 0; i < col.length; i++) col[i] = rgb[i % 3]; return col; };
 function makeVao(pos, nor, col) {
-  const vao = gl.createVertexArray();
-  gl.bindVertexArray(vao);
-  const mk = (loc, arr) => {
+  const vao = gl.createVertexArray(), buffers = [0, 1, 2].map(loc => {
+    gl.bindVertexArray(vao);
     const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
-    gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
     return b;
-  };
-  mk(0, pos); mk(1, nor); mk(2, col);
+  });
   gl.bindVertexArray(null);
-  return { vao, count: pos.length / 3 };
+  return fillVao({ vao, buffers }, pos, nor, col);
 }
-
-function buildTriMesh(verts, faces, faceColsOrRgb) {
-  const nTri = faces.length / 3;
-  const pos = new Float32Array(nTri * 9), nor = new Float32Array(nTri * 9), col = new Float32Array(nTri * 9);
-  const perFace = Array.isArray(faceColsOrRgb[0]);
-  for (let i = 0; i < nTri; i++) {
-    const i0 = faces[i*3]*3, i1 = faces[i*3+1]*3, i2 = faces[i*3+2]*3;
-    const ax=verts[i0],ay=verts[i0+1],az=verts[i0+2], bx=verts[i1],by=verts[i1+1],bz=verts[i1+2], cx=verts[i2],cy=verts[i2+1],cz=verts[i2+2];
-    let nx=(by-ay)*(cz-az)-(bz-az)*(cy-ay), ny=(bz-az)*(cx-ax)-(bx-ax)*(cz-az), nz=(bx-ax)*(cy-ay)-(by-ay)*(cx-ax);
-    const l = Math.hypot(nx, ny, nz) || 1; nx/=l; ny/=l; nz/=l;
-    const rgb = perFace ? faceColsOrRgb[i] : faceColsOrRgb;
-    const o = i * 9;
-    pos[o]=ax;pos[o+1]=ay;pos[o+2]=az; pos[o+3]=bx;pos[o+4]=by;pos[o+5]=bz; pos[o+6]=cx;pos[o+7]=cy;pos[o+8]=cz;
-    for (let k=0;k<3;k++) {
-      nor[o+k*3]=nx;nor[o+k*3+1]=ny;nor[o+k*3+2]=nz;
-      col[o+k*3]=rgb[0];col[o+k*3+1]=rgb[1];col[o+k*3+2]=rgb[2];
-    }
-  }
-  return makeVao(pos, nor, col);
+function fillVao(gpu, ...lists) {
+  lists.forEach((list, i) => { gl.bindBuffer(gl.ARRAY_BUFFER, gpu.buffers[i]); gl.bufferData(gl.ARRAY_BUFFER, list, gl.STATIC_DRAW); });
+  return Object.assign(gpu, { count: lists[0].length / 3 });
 }
-
-function buildEdgeVao(edgeFloats, rgb) {
-  const n = edgeFloats.length / 3;
-  const nor = new Float32Array(n * 3).fill(1);
-  const col = new Float32Array(n * 3);
-  for (let i = 0; i < n; i++) { col[i*3]=rgb[0]; col[i*3+1]=rgb[1]; col[i*3+2]=rgb[2]; }
-  return makeVao(edgeFloats, nor, col);
-}
-
+const buildEdgeVao = (edges, rgb) => makeVao(edges, new Float32Array(edges.length).fill(1), oneColor(edges.length / 3, rgb));

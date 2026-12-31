@@ -6,7 +6,6 @@ alone, and export_outline() writes the outline back for EasyEDA.
 
 from __future__ import annotations
 
-import argparse
 import datetime
 import http.client
 import io
@@ -2646,46 +2645,6 @@ def export_outline(project, *, part=None, out_dir=None, push=False, replace=Fals
 # ---------------------------------------------------------------- command line
 
 
-def main(argv: list[str]) -> dict | None:
-    parser = argparse.ArgumentParser(prog="t3build easyeda", description="Circuit boards and their enclosures")
-    commands = parser.add_subparsers(dest="command", required=True)
-    p = commands.add_parser("status", help="Is EasyEDA Pro connected? Starts nothing")
-    p.add_argument("project", nargs="?", type=Path)
-    p = commands.add_parser("pull", help="Read the board that is open in EasyEDA Pro")
-    p.add_argument("project", type=Path)
-    p.add_argument("--window", metavar="ID")
-    p.add_argument("--start-bridge", action="store_true")
-    p.add_argument("--enclosure", action="store_true", help="Also write design.py")
-    p = commands.add_parser("import", help="Read a saved board: .epro, .epro2, EasyEDA Std JSON, .kicad_pcb, STEP")
-    p.add_argument("project", type=Path)
-    p.add_argument("--file", type=Path, required=True)
-    p.add_argument("--board", metavar="NAME")
-    p.add_argument("--thickness", type=float, metavar="MM")
-    p.add_argument("--enclosure", action="store_true", help="Also write design.py")
-    p = commands.add_parser("enclosure", help="Write design.py with a two-part case")
-    p.add_argument("project", type=Path)
-    p.add_argument("--lid", choices=("auto", "screw", "snap"), default="auto")
-    p.add_argument("--force", action="store_true", help="Replace design.py and keep a copy")
-    p = commands.add_parser("export-outline", help="Write the board outline as DXF, JSON and script for EasyEDA")
-    p.add_argument("project", type=Path)
-    p.add_argument("--part", metavar="ID")
-    p.add_argument("--out", type=Path, metavar="DIR")
-    p.add_argument("--push", action="store_true", help="Draw it into the open board. Never saves")
-    p.add_argument("--replace", action="store_true", help="With --push: remove the outline that is there")
-    p.add_argument("--window", metavar="ID")
-    args = parser.parse_args(argv)
-    try:
-        if args.command == "status":
-            return status()
-        if args.command == "pull":
-            return pull(args.project, window=args.window, start=args.start_bridge, scaffold=args.enclosure)
-        if args.command == "import":
-            result = import_pcb(args.project, args.file, board=args.board, thickness=args.thickness)
-            return _with_enclosure(args.project.resolve(), result) if args.enclosure else result
-        if args.command == "enclosure":
-            return scaffold_enclosure(args.project, lid=args.lid, force=args.force)
-        return export_outline(
-            args.project, part=args.part, out_dir=args.out, push=args.push, replace=args.replace, window=args.window
-        )
-    except Exception as exc:
-        raise SystemExit(f"{type(exc).__name__}: {exc}") from exc
+def import_board(project, *, file, board=None, thickness=None, enclosure=False) -> dict:
+    result = import_pcb(project, file, board=board, thickness=thickness)
+    return _with_enclosure(project, result) if enclosure else result

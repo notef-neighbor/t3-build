@@ -1,5 +1,4 @@
-// Start on Editor (or Try it when opened directly with ?tab=try or DATA.defaultTab)
-const askedTab = new URLSearchParams(location.search).get('tab') || DATA.defaultTab;
+const askedTab = new URLSearchParams(location.search).get('tab');
 switchTab(['try', 'build', 'pcb', 'circuit', 'firmware', 'sculta', ...(DATA.studies || []).map(s => s.id)].includes(askedTab) ? askedTab : 'editor');
 restorePage();
 paintPins();
@@ -19,6 +18,7 @@ function showStatus(status) {
     if (text.textContent !== line) { text.textContent = line; banner.title = line; }
   }
   if (!status) return;
+  if (Boolean(status.unbuiltEdits) !== DATA.unbuiltEdits) { DATA.unbuiltEdits = Boolean(status.unbuiltEdits); paintBuildNotes(); }
   const updPill = document.getElementById('upd-pill');
   if (updPill) {
     const upd = status.update;

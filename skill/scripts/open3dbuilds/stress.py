@@ -1,13 +1,34 @@
-"""Optional small-strain isotropic linear elasticity. N, mm, MPa."""
+"""Optional small-strain isotropic linear elasticity. N, mm, MPa.
+
+The stiffness of a study is factorised once. Three loads of 1 N at the loaded site then give, for every
+tetrahedron, the six numbers of a quadratic form Q with vm² = fᵀQf, and for every node a displacement that is
+linear in f. So any force at that site is a multiplication, on the page too, and a load that moves to
+another site is one more solve with the same factors.
+"""
 
 from __future__ import annotations
 
+import base64
+from collections import OrderedDict
+import gzip
 import math
+from numbers import Real
 from pathlib import Path
+import re
 import signal
 import threading
+import time
 
 import numpy as np
+
+from .answer import Say, japanese
+from .scene import study_relations
+
+PAIRS = np.array([[0, 1, 2, 0, 0, 1], [0, 1, 2, 1, 2, 2]])  # the order xx, yy, zz, xy, xz, yz in Q
+KGF = 9.80665  # N per kg of load
+WEAKER = 1.25  # how much more stress another direction must cause to be worth a warning. 1.1 to 1.5 is sensible
+MOVED_SHARE = 0.02  # a moved load covers at most this part of the surface, on a palm-sized case about a fingertip
+CACHED_MODELS = 2  # factorised studies kept in memory. A large one takes about 0.4 GB
 
 
 def tetrahedra(path, size):
@@ -46,44 +67,296 @@ def tetrahedra(path, size):
                 signal.signal(signal.SIGPIPE, prev_sigpipe)
 
 
-def patch(mesh, selector):
-    side = selector if isinstance(selector, str) else selector[0]
-    if side not in ("+x", "-x", "+y", "-y", "+z", "-z"):
-        raise ValueError("Fixed and loaded faces must be +/-x, +/-y or +/-z")
-    axis = "xyz".index(side[1])
+class StudyNotFound(ValueError):
+    """The project has no such study, or not with the mesh that a new solve needs."""
+
+
+def patch(mesh, site):
+    """The boundary triangles of a Site: the outermost flat face in the direction of its normal."""
+    axis = int(np.argmax(np.abs(site.normal)))
     edges = mesh.boundary_facets()
     xyz = mesh.p.T[mesh.facets[:, edges].T]
-    val = (np.max if side[0] == "+" else np.min)(mesh.p[axis])
+    val = (np.max if site.normal[axis] > 0 else np.min)(mesh.p[axis])
     mask = (abs(xyz[:, :, axis] - val) < 1e-5).all(axis=1)
-    if not isinstance(selector, str):
+    if site.patch:
+        low, high = site.patch
         center = xyz.mean(1)
-        mask &= ((center >= selector[1]) & (center <= selector[2])).all(1)
+        mask &= ((center >= low) & (center <= high)).all(1)
     if not mask.any():
-        raise ValueError(f"No triangular faces on patch {selector}. Select a planar extremum.")
+        side = f"{'+' if site.normal[axis] > 0 else '-'}{'xyz'[axis]}"
+        raise ValueError(f"No triangular faces on patch {[side, *(site.patch or ())]}. Select a planar extremum.")
     return edges[mask]
 
 
-def solve(path, case, volume):
-    from skfem import (
-        Basis,
-        ElementTetP2,
-        ElementVector,
-        FacetBasis,
-        LinearForm,
-        MeshTet,
-        asm,
-        condense,
-        solve,
-    )
-    from skfem.helpers import sym_grad
-    from skfem.models.elasticity import (
-        lame_parameters,
-        linear_elasticity,
-        linear_stress,
-    )
-    from skfem.quadrature import get_quadrature
-    from skfem.refdom import RefTet
+# Typical yield strength in MPa. Printed parts scatter widely around it.
+YIELD_MPA = {
+    "PLA": 45.0,
+    "PETG": 42.0,
+    "ABS": 38.0,
+    "ASA": 40.0,
+    "NYLON": 55.0,
+    "PA12": 48.0,
+    "TPU": 20.0,
+    "BIRCH PLYWOOD": 40.0,
+    "PLYWOOD": 35.0,
+    "ALUMINUM": 240.0,
+    "STEEL": 250.0,
+}
+TARGET_SF = 2.0
+VERDICTS = {
+    "pass": Say("Estimated pass", "合格の見込み"),
+    "review": Say("Review required", "要確認"),
+    "marginal": Say("Marginal", "余裕が小さい"),
+    "weak": Say("Likely weak", "強度不足の恐れ"),
+    "notEvaluated": Say("Strength not evaluated", "強度は未評価"),
+}
 
+
+def strength(material, peak, p95) -> dict:
+    """Yield, safety factor and verdict for the stresses of a study. Without a known yield there is no verdict."""
+    peak, p95, name = max(float(peak), 1e-4), max(float(p95), 1e-4), (material or "").strip()
+    # The peak decides. The filtered stress leaves single hot corners of the mesh out and is only a reference.
+    filtered = max(p95, 0.72 * peak)
+    limit = YIELD_MPA.get(name.upper())
+    result = dict(yieldMpa=limit, targetSf=TARGET_SF, filteredStress=round(filtered, 2), safetyFactor=None,
+                  filteredSafetyFactor=None, peakPctStrength=None)  # fmt: skip
+    if limit is None:
+        known = ", ".join(YIELD_MPA)
+        verdict, reason = "notEvaluated", Say(
+            f"No yield strength is known for {f'the material {name!r}' if name else 'this part, because it names no material'}, "
+            f"so stress and deflection are calculated, but not whether the part holds. Known materials: {known}.",
+            f"{f'材料 {name!r}' if name else '材料が指定されていないため、この部品'} の降伏強度が分かりません。応力とたわみは計算しましたが、"
+            f"耐えられるかどうかは判定していません。強度が分かる材料: {known}。",
+        )
+    else:
+        factor, reference = limit / peak, limit / filtered
+        verdict = (
+            "pass" if factor >= TARGET_SF else "review" if reference >= TARGET_SF else "marginal" if factor >= 1 else "weak"
+        )
+        reason = "" if verdict != "review" else Say(
+            f"Only the filtered value ({reference:.2f}×) reaches {TARGET_SF:.1f}×. The peak does not. "
+            "Inspect the peak corner before printing.",
+            f"目標の {TARGET_SF:.1f}× に届くのは平滑化した値（{reference:.2f}×）だけで、最大応力では届きません。印刷の前に、応力が最大の角を確かめてください。",
+        )
+        result.update(safetyFactor=round(factor, 2), filteredSafetyFactor=round(reference, 2),
+                      peakPctStrength=round(min(999.0, 100 * peak / limit), 1))  # fmt: skip
+    result.update(verdict=verdict, verdictText=VERDICTS[verdict], reason=reason)
+    return {**result, "ja": japanese(result)}
+
+
+# The load as a variable --------------------------------------------------------------------------------
+
+
+def von_mises(q, force):
+    """The stress of each row of Q for a force, or for each row of many forces."""
+    f = np.asarray(force, float)
+    return np.sqrt(np.maximum((f[..., PAIRS[0]] * f[..., PAIRS[1]] * (1, 1, 1, 2, 2, 2)) @ q.T, 0))
+
+
+def weakest(q):
+    """(direction, MPa per N): the unit force that causes the highest stress anywhere, the largest eigenvalue of all Q."""
+    values, vectors = np.linalg.eigh(q[:, [[0, 3, 4], [3, 1, 5], [4, 5, 2]]])
+    worst = int(values[:, -1].argmax())
+    return vectors[worst, :, -1], math.sqrt(values[worst, -1])
+
+
+def _area_vectors(triangles):
+    return np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]) / 2
+
+
+class Model:
+    """A study without its load: mesh, support and, after factorise(), everything that a solve needs."""
+
+    def __init__(self, nodes, cells, case):
+        from skfem import Basis, ElementTetP2, ElementVector, MeshTet
+
+        self.mesh = MeshTet(nodes.T.copy(), cells.T.copy()).remove_unused_nodes()
+        self.fixed, self.loaded = (patch(self.mesh, relation.a) for relation in study_relations(case))
+        if np.intersect1d(self.fixed, self.loaded).size:
+            raise ValueError("Fixed and loaded faces overlap")
+        self.size = case["size"]
+        self.element = ElementVector(ElementTetP2())
+        self.basis = Basis(self.mesh, self.element, intorder=2)
+
+    def factorise(self, young, poisson):
+        from scipy.sparse.linalg import splu
+        from skfem import Basis, asm
+        from skfem.models.elasticity import lame_parameters, linear_elasticity, linear_stress
+        from skfem.quadrature import get_quadrature
+        from skfem.refdom import RefTet
+
+        lame = lame_parameters(young, poisson)
+        stiffness = asm(linear_elasticity(*lame), self.basis).tocsr()
+        self.held = self.basis.get_dofs(facets=self.fixed).all()
+        self.free = self.basis.complement_dofs(self.held)
+        # Positive definite, so no pivoting is needed. This ordering halves time and memory of the default one.
+        self.factors = splu(stiffness[self.free][:, self.free].tocsc(), permc_spec="MMD_AT_PLUS_A",
+                            diag_pivot_thresh=0.0, options={"SymmetricMode": True})  # fmt: skip
+        self.support = stiffness[self.held]
+        axis = np.empty(self.basis.N, int)
+        for i, dofs in enumerate(self.basis.split_indices()):
+            axis[dofs] = i
+        self.held_axis = axis[self.held]
+        # One stress tensor at the centroid of each tetrahedron.
+        self.centroids = Basis(self.mesh, self.element, quadrature=get_quadrature(RefTet, 1))
+        self.stress = linear_stress(*lame)
+        self._surface()
+
+    def _surface(self):
+        mesh = self.mesh
+        self.surface = mesh.boundary_facets()
+        self.owner = mesh.f2t[0, self.surface]
+        faces = mesh.facets[:, self.surface].T.copy()
+        # Facet indices are sorted, so orient each face away from its tetrahedron's fourth node.
+        apex = mesh.t[:, self.owner].sum(axis=0) - faces.sum(axis=1)
+        corners = mesh.p.T[faces]
+        inward = np.einsum("ij,ij->i", _area_vectors(corners), mesh.p.T[apex] - corners[:, 0]) > 0
+        faces[inward] = faces[inward][:, [0, 2, 1]]
+        self.faces = faces
+
+    def press(self, facets):
+        """1 N along x, y and z, spread evenly over the facets → (Q per tetrahedron, displacement[dof, load], reaction[load])."""
+        from skfem import FacetBasis, LinearForm, asm
+        from skfem.helpers import sym_grad
+
+        spread = FacetBasis(self.mesh, self.element, facets=facets, intorder=2)
+        area = spread.dx.sum()
+        loads = np.stack([asm(LinearForm(lambda v, w, i=i: v[i] / area), spread) for i in range(3)], axis=1)
+        moved = np.zeros_like(loads)
+        moved[self.free] = self.factors.solve(loads[self.free])
+        pull = self.support @ moved - loads[self.held]
+        reaction = np.stack([np.bincount(self.held_axis, pull[:, i], 3) for i in range(3)])
+        if not np.isfinite(moved).all() or np.linalg.norm(reaction + np.eye(3), axis=1).max() > 1e-5:
+            raise ValueError("Unbalanced reactions. Review constraints and mesh.")
+        sigma = np.stack([self.stress(sym_grad(self.centroids.interpolate(u))).mean(axis=-1) for u in moved.T])
+        sigma -= np.eye(3)[:, :, None] * np.trace(sigma, axis1=1, axis2=2)[:, None, None] / 3
+        return 1.5 * np.einsum("aije,aije->ea", sigma[PAIRS[0]], sigma[PAIRS[1]]), moved, reaction
+
+    def at_nodes(self, moved):
+        """[node, load, axis] of the displacement at the corners of the tetrahedra."""
+        return moved[self.basis.nodal_dofs].transpose(1, 2, 0)
+
+    def site(self, facets):
+        """Centre, area and contour, as segments, of a region of the surface."""
+        corners = self.mesh.p.T[self.mesh.facets[:, facets].T]
+        areas = np.linalg.norm(_area_vectors(corners), axis=1)
+        edges, uses = np.unique(self.mesh.facets[:, facets].T[:, [[0, 1], [1, 2], [0, 2]]].reshape(-1, 2),
+                                axis=0, return_counts=True)  # fmt: skip
+        return dict(origin=(areas @ corners.mean(axis=1) / areas.sum()).tolist(), area=float(areas.sum()),
+                    outline=np.round(self.mesh.p.T[edges[uses == 1]], 3).tolist())  # fmt: skip
+
+    def footprint(self, point):
+        """The facets under a load that moved to a point: connected, facing alike, and not on the support."""
+        from scipy.sparse import csr_matrix
+        from scipy.sparse.csgraph import connected_components
+        from trimesh.triangles import closest_point
+
+        nodes = self.mesh.p.T
+        gap = np.maximum(nodes.min(axis=0) - point, point - nodes.max(axis=0)).max()
+        corners = nodes[self.faces]
+        away = np.full(len(corners), np.inf)
+        if gap <= self.size:
+            away = np.linalg.norm(closest_point(corners, np.tile(point, (len(corners), 1))) - point, axis=1)
+        # The exact part may bulge out of its mesh, but never by the size of an element.
+        if away.min() > self.size:
+            raise ValueError("loadOriginMm is not on the surface of the part")
+        held = np.isin(self.surface, self.fixed)
+        free = np.where(held, np.inf, away)
+        hit = int(free.argmin())
+        if free[hit] > away.min() + 1e-6:
+            raise ValueError("loadOriginMm is on the fixed face, where a load does nothing")
+        normals = _area_vectors(corners)
+        areas = np.linalg.norm(normals, axis=1)
+        normals /= areas[:, None]
+        alike = np.flatnonzero(~held & (normals @ normals[hit] > 0.7))  # within 45°, never the back of a thin wall
+        rows = np.repeat(np.arange(len(alike)), 3)
+        touch = csr_matrix((np.ones(len(rows)), (rows, self.faces[alike].ravel())), (len(alike), len(nodes)))
+        _, group = connected_components(touch @ touch.T, directed=False)
+        alike = alike[group == group[np.searchsorted(alike, hit)]]
+        distance = np.where(alike == hit, -1, np.linalg.norm(corners[alike].mean(axis=1) - point, axis=1))
+        near = alike[distance.argsort(kind="stable")]
+        wanted = min(self.site(self.loaded)["area"], MOVED_SHARE * areas.sum())
+        return self.surface[near[: np.searchsorted(areas[near].cumsum(), wanted) + 1]]
+
+
+# What the numbers mean --------------------------------------------------------------------------------
+
+
+def _entry(code, say, **more):
+    return {"code": code, **more, "en": str(say), "ja": say.ja}
+
+
+def _load_kg(stress_per_newton, limit):
+    """The estimated load at which yielding starts, to two significant figures."""
+    return float(f"{limit / stress_per_newton / KGF:.2g}") if limit else None
+
+
+def _plain(value, digits=2):
+    value = float(f"{value:.{digits}g}")
+    return f"{value:,.0f}" if value >= 10 ** (digits - 1) else f"{value:g}"
+
+
+def assess(case, model, q, facets, force) -> dict:
+    """Everything that a force on these facets says about the part."""
+    force = np.asarray(force, float)
+    newtons = float(np.linalg.norm(force))
+    towards, von = force / newtons, von_mises(q, force)
+    peak = float(von.max())
+    judged = strength(case.get("material"), peak, np.percentile(von, 95))
+    limit, fix, load = judged["yieldMpa"], model.site(model.fixed), model.site(facets)
+    weak, weak_peak = weakest(q)
+    # A force and its opposite cause the same stress. Prefer the one that the study leans to.
+    lean = weak @ towards
+    weak = weak * np.sign(lean if abs(lean) > 1e-6 else weak[np.abs(weak).argmax()])
+    ratio = weak_peak * newtons / peak
+    holds, weak_holds = _load_kg(peak / newtons, limit), _load_kg(weak_peak, limit)
+    notice, warnings = "", []
+    if ratio >= WEAKER:
+        way = ", ".join(f"{x + 0.0:.2f}" for x in np.round(weak, 2))
+        notice = Say(
+            f"This place is weaker in another direction. Along ({way}) the same force causes {ratio:.1f}× the stress"
+            + (f", and the part starts to yield around ~{_plain(weak_holds)} kg (estimate)." if limit else "."),
+            f"この場所には、もっと弱い向きがあります。({way}) の向きでは、同じ力で応力が {ratio:.1f} 倍になります。"
+            + (f"その向きでは約 {_plain(weak_holds)} kg で変形し始めます（目安）。" if limit else ""),
+        )
+        warnings.append(_entry("weaker_direction", notice, params=dict(
+            direction=weak.tolist(), ratio=round(ratio, 2), yieldLoadKg=weak_holds)))  # fmt: skip
+    result = dict(
+        judged,
+        peak=peak,
+        p95=float(np.percentile(von, 95)),
+        appliedLoadN=round(newtons, 4),
+        appliedLoadKg=round(newtons / KGF, 4),
+        peakPct=round(100 * peak / limit, 1) if limit else None,
+        yieldLoadKg=holds,
+        yieldText=Say(f"Starts to yield around ~{_plain(holds)} kg (estimate)", f"約 {_plain(holds)} kg で変形し始める（目安）")
+        if limit else "",
+        weakestDir=weak.tolist(),
+        weakestPeakMpaPerN=weak_peak,
+        weakestRatio=round(ratio, 2),
+        weakestYieldLoadKg=weak_holds,
+        weakestNotice=notice,
+        loadOriginMm=load["origin"],
+        loadDir=towards.tolist(),
+        loadAreaMm2=load["area"],
+        loadOutlineMm=load["outline"],
+        loadLabel=case.get("load_label") or Say("Load", "荷重"),
+        fixOriginMm=fix["origin"],
+        fixOutlineMm=fix["outline"],
+        fixLabel=case.get("fix_label") or Say("Fixed", "固定"),
+        disclaimer=Say(
+            "Calculated estimate, not verified by a test. The peak depends on the mesh, and the weakness between "
+            "printed layers, infill and impact are not modeled.",
+            "計算による目安で、実物の試験では確かめていません。最大応力はメッシュの細かさで変わり、"
+            "印刷の層の間の弱さ・充填率・衝撃は計算に入っていません。",
+        ),
+        notEvaluated=[] if limit else [_entry("unknown_yield_strength", judged["reason"], what="yieldLoadKg")],
+        warnings=warnings,
+    )  # fmt: skip
+    return {**result, "ja": japanese(result)}
+
+
+def solve(path, case, volume):
     E, nu, h = case["young"], case["poisson"], case["size"]
     force = np.array(case["force"])
     if not (E > 0 and -1 < nu < 0.499 and h > 0 and np.linalg.norm(force) > 0):
@@ -104,68 +377,194 @@ def solve(path, case, volume):
         raise mesh_limit(f"{len(cells)} tetrahedra exceed the 20000 element limit", len(cells) / 20000)
     if len(cells) < 2:
         raise ValueError(f"{study} ({part}): {len(cells)} tetrahedra. Try a smaller size={h / 2:g} mm.")
-    mesh = MeshTet(xyz.T.copy(), cells.T.copy()).remove_unused_nodes()
-    fixed, loaded = patch(mesh, case["fixed"]), patch(mesh, case["loaded"])
-    if np.intersect1d(fixed, loaded).size:
-        raise ValueError("Fixed and loaded faces overlap")
-    element = ElementVector(ElementTetP2())
-    basis = Basis(mesh, element, intorder=2)
+    model = Model(xyz, cells, case)
+    basis = model.basis
     if basis.N > 85000:
         raise mesh_limit(f"{basis.N} degrees of freedom exceed the 85000 memory limit", basis.N / 85000)
-    fb = FacetBasis(mesh, element, facets=loaded, intorder=2)
-    D = basis.get_dofs(facets=fixed).all()
-    area = fb.dx.sum()
-    if abs(basis.dx.sum() / volume - 1) > 0.04:
+    error = float(abs(basis.dx.sum() / volume - 1))
+    if error > 0.04:
         raise ValueError("Volume mesh deviates by >4% from CAD. Refine the study.")
-    lam, mu = lame_parameters(E, nu)
-    K = asm(linear_elasticity(lam, mu), basis)
-
-    @LinearForm
-    def load(v, w):
-        return sum(force[j] * v[j] for j in range(3)) / area
-
-    F = asm(load, fb)
-    u = solve(*condense(K, F, D=D))
-    residual = K @ u - F
-    reactions = np.zeros_like(F)
-    reactions[D] = residual[D]
-    reaction = [float(reactions[dofs].sum()) for dofs in basis.split_indices()]
-    if not np.isfinite(u).all() or np.linalg.norm(force + reaction) > np.linalg.norm(force) * 1e-5:
-        raise ValueError("Unbalanced reactions. Review constraints and mesh.")
-    # Evaluate one stress tensor at each tetrahedron centroid.
-    bc = Basis(mesh, element, quadrature=get_quadrature(RefTet, 1))
-    sigma = linear_stress(lam, mu)(sym_grad(bc.interpolate(u))).mean(axis=-1)
-    dev = sigma - np.eye(3)[:, :, None] * np.trace(sigma, axis1=0, axis2=1) / 3
-    von = np.sqrt(1.5 * np.sum(dev * dev, axis=(0, 1)))
-    nodes = mesh.p.T
-    surf = mesh.boundary_facets()
-    tris = mesh.facets[:, surf].T.copy()
-    # Facet indices are sorted, so orient each face away from its tetrahedron's fourth node.
-    apex = mesh.t[:, mesh.f2t[0, surf]].sum(axis=0) - tris.sum(axis=1)
-    a, b, c = (nodes[tris[:, i]] for i in range(3))
-    inward = np.einsum("ij,ij->i", np.cross(b - a, c - a), nodes[apex] - a) > 0
-    tris[inward] = tris[inward][:, [0, 2, 1]]
-    values = von[mesh.f2t[0, surf]]
-    disp = u[basis.nodal_dofs].T
-    max_disp = np.linalg.norm(u.reshape(-1, 3), axis=1).max()
+    model.factorise(E, nu)
+    q, moved, reaction = model.press(model.loaded)
+    judged = assess(case, model, q, model.loaded, force)
+    unit, nodes, mesh = model.at_nodes(moved), model.mesh.p.T, model.mesh
     result = dict(
         case,
         elements=len(cells),
         dofs=int(basis.N),
-        area=float(area),
-        reaction=reaction,
-        displacement=float(max_disp),
-        peak=float(von.max()),
-        p95=float(np.percentile(von, 95)),
-        volumeError=float(abs(basis.dx.sum() / volume - 1)),
+        area=judged["loadAreaMm2"],
+        reaction=(force @ reaction).tolist(),
+        displacement=float(np.linalg.norm((moved @ force).reshape(-1, 3), axis=1).max()),
+        volumeError=error,
         method="Quadratic tetrahedra / centroid von Mises / linear static",
+        **judged,
     )
     data = {
         "vertices": nodes,
-        "faces": tris,
-        "disp": disp,
-        "stress": values,
-        "fixedCenter": nodes[mesh.facets[:, fixed]].mean(axis=(0, 1)).tolist(),
-        "loadCenter": nodes[mesh.facets[:, loaded]].mean(axis=(0, 1)).tolist(),
+        "faces": model.faces,
+        "disp": np.einsum("nfa,f->na", unit, force),
+        "stress": von_mises(q, force)[model.owner],
+        "fixedCenter": nodes[mesh.facets[:, model.fixed]].mean(axis=(0, 1)).tolist(),
+        "loadCenter": nodes[mesh.facets[:, model.loaded]].mean(axis=(0, 1)).tolist(),
+        # For any other force or place: see pack_mesh, pack_basis and move_load_site.
+        "tets": mesh.t.T.astype(np.uint32),
+        "faceTet": model.owner.astype(np.uint32),
+        "q": q,
+        "unitDisp": unit.astype(np.float32),
     }
     return result, data
+
+
+# For the page ------------------------------------------------------------------------------------------
+
+
+def _packed(level, **arrays):
+    """Little endian arrays, one after the other in one gzip stream. `layout` has [type, first byte, length] of each."""
+    layout, raw = {}, b""
+    for name, array in arrays.items():
+        layout[name] = [array.dtype.str, len(raw), array.size]
+        raw += array.tobytes()
+    return {"layout": layout, "gz": base64.b64encode(gzip.compress(raw, level, mtime=0)).decode("ascii")}
+
+
+def unpack(packed) -> dict:
+    raw = gzip.decompress(base64.b64decode(packed["gz"]))
+    return {name: np.frombuffer(raw, kind, count, first) for name, (kind, first, count) in packed["layout"].items()}
+
+
+def pack_mesh(data, level=9) -> dict:
+    """The tetrahedra of a study with their outer faces, for cuts through the inside. It stays the same when the load moves.
+
+    A node is at `low + step * nodes`. `faceTet` is the tetrahedron, and so the row of Q, behind each face.
+    """
+    nodes = np.asarray(data["vertices"], float)
+    low = nodes.min(axis=0)
+    step = np.ptp(nodes, axis=0) / 65535
+    ids = {name: np.asarray(data[name]).ravel().astype("<u2" if len(nodes) < 65536 else "<u4") for name in ("tets", "faces")}
+    return {"nodeCount": len(nodes), "tetCount": len(data["tets"]), "low": low.tolist(), "step": step.tolist(),
+            **_packed(level, nodes=np.rint((nodes - low) / step).astype("<u2").ravel(),
+                      faceTet=np.asarray(data["faceTet"]).astype("<u2"), **ids)}  # fmt: skip
+
+
+def pack_basis(q, unit_disp, level=9) -> dict:
+    """Stress and displacement for every force at one site, in 16 bits per number.
+
+    With g = frame · f, the force in N in the axes in which the part is measured, `Q = q * qScale[0]` and `U = u * uScale[load]`:
+
+        vm² = Q0 g0² + Q1 g1² + Q2 g2² + 2 (Q3 g0 g1 + Q4 g0 g2 + Q5 g1 g2)     MPa², per tetrahedron
+        displacement[axis] = Σ g[load] U[load][axis]                               mm, per node
+
+    `q` has 6 numbers per tetrahedron and `u` 3 loads × 3 axes per node, the order that `fea_open` of the kernel takes.
+    Everything stays in the frame: give the kernel g instead of f. Its `fea_weakest` would then answer in the frame
+    and per unit of g, so take the direction from `weakestDir`.
+    A long part is thousands of times stiffer along its length than across. Without the frame, 16 bits would
+    lose the small stress of a pull along it.
+    """
+    _, axes = np.linalg.eigh(q.sum(axis=0)[[[0, 3, 4], [3, 1, 5], [4, 5, 2]]])
+    full = np.einsum("ia,eij,jb->eab", axes, q[:, [[0, 3, 4], [3, 1, 5], [4, 5, 2]]], axes)
+    most = np.sqrt(np.einsum("eaa->ea", full).max(axis=0))
+    # Q is positive semidefinite, so with its diagonal every number is at most 1.
+    turned = (full / np.outer(most, most))[:, PAIRS[0], PAIRS[1]]
+    moved = np.einsum("nfa,fg->nga", unit_disp, axes / most)
+    reach = np.abs(moved).max(axis=(0, 2)) / 32767
+    return {"tetCount": len(q), "nodeCount": len(unit_disp), "frame": (most[:, None] * axes.T).tolist(),
+            "qScale": [1 / 32767], "uScale": reach.tolist(),
+            **_packed(level, q=np.rint(turned * 32767).astype("<i2"),
+                      u=np.rint(moved / reach[:, None]).astype("<i2"))}  # fmt: skip
+
+
+def unpack_basis(packed):
+    """(frame, Q, U[node, load, axis]) in the axes of the frame, as the page computes them."""
+    arrays = unpack(packed)
+    u = arrays["u"].reshape(-1, 3, 3) * np.array(packed["uScale"])[:, None]
+    return np.array(packed["frame"]), arrays["q"].reshape(-1, 6) * packed["qScale"][0], u
+
+
+# A load that moves ---------------------------------------------------------------------------------------
+
+_models = OrderedDict()  # (version folder, study number) -> (case, Model), the last used one at the end
+_models_lock = threading.Lock()
+
+
+def _numbers(name, value, count):
+    items = value if isinstance(value, (list, tuple, np.ndarray)) else [value]
+    try:
+        if len(items) == count and all(isinstance(x, Real) and not isinstance(x, bool) and math.isfinite(x) for x in items):
+            return np.array([float(x) for x in items])
+    except OverflowError:  # an integer beyond every float
+        pass
+    raise ValueError(f"{name} must be {'a finite number' if count == 1 else f'{count} finite numbers'}")
+
+
+def _published(project, study):
+    """(version folder, number) of a study: 1 or "study-1" is the first one of the newest version."""
+    from .pipeline import versions
+
+    found = re.fullmatch(r"(?:study-)?0*([1-9]\d{0,3})", str(study)) if type(study) in (int, str) else None
+    if type(study) is not int and not found:
+        raise ValueError('study must be a number from 1, or its name such as "study-1"')
+    built = versions(Path(project).resolve())
+    if not found or not built or not (built[-1] / f"files/study-{int(found[1]):02d}.npz").is_file():
+        raise StudyNotFound(f"The newest version has no strength study {study}")
+    return built[-1], int(found[1])
+
+
+def _model(version, number):
+    from .pipeline import read_json
+
+    if (version, number) not in _models:
+        report = read_json(version / "files/report.json")
+        case = report["studies"][number - 1]
+        material = next((p.get("material") for p in report["parts"] if p["id"] == case.get("id")), None)
+        case = {**case, "material": case.get("material") or material}
+        with np.load(version / f"files/study-{number:02d}.npz") as data:
+            # gmsh would end the whole Studio when it runs in one of its threads, so the mesh is only read.
+            if "tets" not in data:
+                raise StudyNotFound("This version was built before loads could be moved. Build the project again")
+            nodes, cells = data["vertices"], data["tets"].astype(np.int64)
+        while len(_models) >= CACHED_MODELS:  # first, because two large ones and a third may not fit
+            _models.popitem(last=False)
+        model = Model(nodes, cells, case)
+        model.factorise(case["young"], case["poisson"])
+        _models[version, number] = case, model
+    _models.move_to_end((version, number))
+    return _models[version, number]
+
+
+def move_load_site(project, study, load_origin_mm, load_dir=None, load_n=None) -> dict:
+    """The study with its load at another place of the part. The first call prepares the study, which takes seconds."""
+    origin = _numbers("loadOriginMm", load_origin_mm, 3)
+    towards = None if load_dir is None else _numbers("loadDir", load_dir, 3)
+    if towards is not None:
+        if not towards.any():
+            raise ValueError("loadDir must not be zero")
+        towards /= np.abs(towards).max()  # so that no square overflows
+    newtons = None if load_n is None else float(_numbers("loadN", load_n, 1)[0])
+    if newtons is not None and not 1e-6 <= newtons <= 1e6:
+        raise ValueError("loadN must be between 0.000001 and 1000000")
+    version, number = _published(project, study)
+    with _models_lock:
+        case, model = _model(version, number)
+        start = time.perf_counter()
+        facets = model.footprint(origin)
+        q, moved, _ = model.press(facets)
+    given = np.array(case["force"], float)
+    towards = given if towards is None else towards
+    force = towards / np.linalg.norm(towards) * (np.linalg.norm(given) if newtons is None else newtons)
+    result = assess(case, model, q, facets, force)
+    before, now = model.site(model.loaded)["area"], result["loadAreaMm2"]
+    if abs(now / before - 1) > 0.1:
+        result["warnings"].append(_entry("load_area", Say(
+            f"The moved load presses on {_plain(now, 3)} mm², the load of the study on {_plain(before, 3)} mm². "
+            "A smaller area alone raises the stress near the load.",
+            f"移した荷重が押す面積は {_plain(now, 3)} mm²、元の荷重は {_plain(before, 3)} mm² です。面積が小さいだけでも、荷重の近くの応力は上がります。",
+        ), params=dict(areaMm2=now, studyAreaMm2=before)))  # fmt: skip
+    return {
+        "study": f"study-{number}",
+        "version": version.name,
+        **result,
+        "force": force.tolist(),
+        "displacement": float(np.linalg.norm((moved @ force).reshape(-1, 3), axis=1).max()),
+        "basis": pack_basis(q, model.at_nodes(moved), level=1),
+        "solveMs": round((time.perf_counter() - start) * 1000, 1),
+    }

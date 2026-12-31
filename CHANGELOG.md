@@ -9,6 +9,8 @@ Versioning follows `MAJOR.MINOR.PATCH` and stays in lockstep across `VERSION`, `
 
 Publication-grade engineering schematics in `t3-pcb v0.2.2` — standard IEEE/IEC electronic symbols, real orthogonal wiring & junctions, 4-sided functional ICs, and automatic functional grouping rendered from a single canonical Rust schematic engine to both KiCad 7 (`.kicad_sch`) and Studio (`schematic.svg`).
 
+![Before v0.5.0 vs After v0.5.1 — BMI088 LGA-16 Breakout Schematic](docs/media/v051-schematic-before-after.png)
+
 ### Added & Changed
 - **Canonical Readable Schematic Engine (`scripts/t3_pcb/src/schematic.rs` + `src/schematic/`, `t3-pcb v0.2.2`)**:
   - Replaced the flat vertical netlist box dump with a single 2.54 mm-grid schematic layout engine shared by **both** `kicad.rs` (`.kicad_sch` + `T3.kicad_sym`) and `svg.rs` (`schematic.svg`).

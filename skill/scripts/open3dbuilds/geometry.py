@@ -431,12 +431,13 @@ def lay_out(d):
             p.info.update(contactArea=base, overhangArea=area, overhangStart=start)
             if ids is None or p.id in ids:
                 jobs.append(p.info)
-    from .printers import preflight
+    from .printers import preflight, warning_texts
 
     for job in jobs:
         job["plateColor"] = d.settings.get("singleColor") or job["color"]
     count, plan = layout(jobs, d.settings, d.gap, d.machine)
     for key, (index, mat) in plan.items():
         d.parts[key].info.update(bed=index, placement=mat)
-    d.warnings = preflight(jobs, d.settings, d.machine, d.t) if jobs else []
+    d.print_hints = preflight(jobs, d.settings, d.machine, d.t, parts=d.parts) if jobs else []
+    d.warnings = warning_texts(d.print_hints, d.parts, d.t)
     return count

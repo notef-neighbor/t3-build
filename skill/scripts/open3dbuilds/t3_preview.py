@@ -58,10 +58,6 @@ YIELD_MPA = {
     "STEEL": 250.0,
 }
 
-# The hints of `printers.preflight` about parts that fail without supports, in both of its languages.
-NEEDS_SUPPORT = re.compile(r"no flat first layer|hang free|无可靠首层|悬空面")
-# Hints that a brim, another orientation or a lower part answers.
-OTHER_GEOMETRY = re.compile(r"small first layer|close to the rated height|首层接触小|接近机型的标称高度")
 MAX_INLINE_SVG = 300_000
 
 
@@ -95,15 +91,6 @@ def _cut_downloads(files_dir: Path, parts) -> list[dict]:
                     "desc": desc,
                 })
     return found
-
-
-def _plate_hint(print_warnings) -> str:
-    """What the check of the plates found. It is no slicer, so it never promises a finished print."""
-    if any(NEEDS_SUPPORT.search(w) for w in print_warnings):
-        return "Opens in Bambu Studio, PrusaSlicer & OrcaSlicer. Enable supports there before you print"
-    if any(OTHER_GEOMETRY.search(w) for w in print_warnings):
-        return "Opens in Bambu Studio, PrusaSlicer & OrcaSlicer. Check the print warnings before you print"
-    return "No geometry issues detected — preview in your slicer before printing"
 
 
 def _b64(arr: np.ndarray, dtype) -> str:
@@ -324,43 +311,6 @@ def _board_counts(project: Path) -> dict | None:
     return {key: len(re.findall(rf'"type"\s*:\s*"{kind}"', text)) for key, kind in (("traces", "pcb_trace"), ("vias", "pcb_via"))}
 
 
-def _order_download(pcb, mfg, circuit, lang):
-    # Match the PCB panel: the imported board and the KiCad file in the pack may have different names.
-    source = (pcb or {}).get("source") or {}
-    kicad = mfg.get("files", {}).get("kicadPcb", {}).get("name")
-    names = {name for name in (source.get("board") or source.get("file"), Path(kicad).stem if kicad else None) if name}
-    sim = circuit.get("lastSim") or {}
-    circuit_failed = sim.get("verdict") == "fail" and (
-        not sim.get("board") or not names or sim["board"] in names
-    )
-    circuit_shorted = circuit_failed and any(
-        c.get("id") == "power_short" and c.get("status") == "fail"
-        for c in (sim.get("checks") or [])
-    )
-    pcb_blocked = circuit_failed or mfg.get("packReady") is False
-    circuit_warning = ("⚠️ 回路エラー — 通電・発注禁止（調査用 ZIP）" if lang == "ja"
-                       else "⚠️ Circuit Fail — Do not order (Inspect ZIP)")
-    preflight_warning = ("⚠️ 基板チェック未通過 — 確認用 ZIP" if lang == "ja"
-                         else "⚠️ DRC/Preflight Fail — Inspect ZIP only")
-    short_desc = ("電源が短絡しています。通電・発注しないでください" if lang == "ja"
-                  else "SHORT CIRCUIT — do not power or order this board")
-    normal_desc = "Gerbers, LCSC BOM, Pick & Place CPL & KiCad project"
-    return {
-        "path": "pcb_mfg/jlcpcb_order_pack.zip",
-        "url": "/artifact/pcb_mfg/jlcpcb_order_pack.zip",
-        "group": "pcb",
-        "blocked": pcb_blocked,
-        "circuitFailed": circuit_failed,
-        "primary": not pcb_blocked,
-        "label": circuit_warning if circuit_failed else preflight_warning if pcb_blocked else "JLCPCB Order Pack (ZIP)",
-        "circuitWarning": circuit_warning,
-        "preflightWarning": preflight_warning,
-        "shortDesc": short_desc,
-        "normalDesc": normal_desc,
-        "desc": short_desc if circuit_shorted else normal_desc,
-    }
-
-
 def _collect_scene_data(
     project: Path,
     live_server: bool = False,
@@ -371,7 +321,10 @@ def _collect_scene_data(
 ):
     import trimesh
 
+    from .exports import shopping_list
     from .pipeline import versions
+    from .pcb_gen import order_state
+    from .printers import plate_hint
     from .studio_tools import board_summary, circuit_summary, firmware_summary, sculta_source
 
     project = Path(project).resolve()
@@ -392,6 +345,8 @@ def _collect_scene_data(
     resolved_version = "live"
     downloads = []
     print_warnings = []
+    print_hints = []
+    shopping_parts = None
     params = {}
 
     ver = Path(version_dir) if version_dir is not None else (vers[-1] if vers else None)
@@ -408,6 +363,8 @@ def _collect_scene_data(
         driver = report.get("driver")
         params = report.get("params") or {}
         print_warnings = [str(w) for w in report.get("printWarnings") or []]
+        print_hints = list(report.get("printHints") or [])
+        shopping_parts = report.get("parts", [])
         if report.get("bed"):
             machine_bed = [float(x) for x in report["bed"]]
         if report.get("machine") and isinstance(report["machine"], dict):
@@ -424,7 +381,7 @@ def _collect_scene_data(
                 "url": f"/download/files/{pf.name}",
                 "label": lbl,
                 "group": "print",
-                "desc": _plate_hint(print_warnings),
+                "desc": plate_hint(print_hints, print_warnings),
             })
         cut_files = _cut_downloads(files_dir, report.get("parts", []))
         if (ver / "kit.zip").is_file():
@@ -603,6 +560,7 @@ def _collect_scene_data(
         supplies = d.supplies
         notes = d.notes
         print_warnings = [str(w) for w in getattr(d, "warnings", None) or []]
+        print_hints = list(getattr(d, "print_hints", None) or [])
         boxes = np.array([p.mesh.bounds for p in d.parts.values() if p.process != "reference"])
         if len(boxes):
             size = [round(float(x), 1) for x in (boxes[:, 1].max(axis=0) - boxes[:, 0].min(axis=0))]
@@ -639,10 +597,9 @@ def _collect_scene_data(
     pcb = board_summary(project)
     circuit = circuit_summary(project)
     if ver is not None and (project / "pcb_mfg" / "jlcpcb_order_pack.zip").is_file():
-        from .pcb_gen import mfg_summary
-
-        mfg = (pcb or {}).get("mfg") or mfg_summary(project)
-        downloads.append(_order_download(pcb, mfg, circuit, lang))
+        # Its words and the name it is saved under come from `order`, which can change while the page is open.
+        downloads.append({"path": "pcb_mfg/jlcpcb_order_pack.zip", "url": "/artifact/pcb_mfg/jlcpcb_order_pack.zip",
+                          "group": "pcb"})
     return {
         "title": title,
         "lang": lang,
@@ -658,11 +615,14 @@ def _collect_scene_data(
         "machine": {"name": machine_name, "bed": machine_bed},
         "downloads": downloads,
         "printWarnings": print_warnings,
+        "printHints": print_hints,
+        "shopping": shopping_list(shopping_parts if shopping_parts is not None else parts_data, supplies),
         "liveServer": live_server,
         "parts": parts_data,
         "studies": studies_data,
         "physics": _last_physics(project / "try_physics.json"),
         "pcbSpec": pcb,
+        "order": order_state(project),
         "boardCounts": _board_counts(project),
         "boardImages": {} if live_server else _board_images(project),
         "sculta": sculta_source(project),
@@ -3474,20 +3434,29 @@ function activeStudy() {
 let buildSubTab = 'steps'; // 'steps' | 'parts'
 let sheetCollapsed = false;
 
-// What the check of the plates found per part. printers.py words it as "<part> · <hint>, <hint>".
-// Hints without a part, like the one about several colors, are no reason to stop.
-const RISKS = {
-  flat: { find: /no flat first layer|无可靠首层/, support: true, one: 'has no flat side on the bed. Rotate the part flat or enable supports in your slicer.', many: 'have no flat side on the bed. Rotate the parts flat or enable supports in your slicer.', ja: 'はベッドに平らに付く面がありません。向きを変えるか、スライサーでサポートを付けてください。' },
-  hang: { find: /hang free|悬空面/, support: true, one: 'has areas that hang in the air. Enable supports in your slicer.', many: 'have areas that hang in the air. Enable supports in your slicer.', ja: 'に宙に浮く面があります。スライサーでサポートを付けてください。' },
-  small: { find: /small first layer|首层接触小/, support: false, one: 'touches the bed only in a small spot. Add a brim in your slicer.', many: 'touch the bed only in a small spot. Add a brim in your slicer.', ja: 'はベッドに付く面が小さめです。スライサーでブリムを付けてください。' },
+// Structured print diagnostics from printers.preflight(). Global notices (part == null) never block a print.
+const RISK_SAY = {
+  no_flat_base: { support: true, one: 'has no flat side on the bed. Rotate the part flat or enable supports in your slicer.', many: 'have no flat side on the bed. Rotate the parts flat or enable supports in your slicer.', ja: 'はベッドに平らに付く面がありません。向きを変えるか、スライサーでサポートを付けてください。' },
+  support: { support: true, one: 'has areas that hang in the air. Enable supports in your slicer.', many: 'have areas that hang in the air. Enable supports in your slicer.', ja: 'に宙に浮く面があります。スライサーでサポートを付けてください。' },
+  brim: { support: false, one: 'touches the bed only in a small spot. Add a brim in your slicer.', many: 'touch the bed only in a small spot. Add a brim in your slicer.', ja: 'はベッドに付く面が小さめです。スライサーでブリムを付けてください。' },
 };
-const printRisks = (DATA.printWarnings || []).flatMap(w => {
-  const p = printParts.filter(q => w.startsWith(q.label + ' · ')).sort((a, b) => b.label.length - a.label.length)[0];
-  if (!p) return [];
-  const hint = w.slice(p.label.length + 3), kinds = Object.keys(RISKS).filter(k => RISKS[k].find.test(hint));
-  return (kinds.length ? kinds : [null]).map(kind => ({ part: p, kind, hint }));
-});
-const needSupports = [...new Set(printRisks.filter(r => RISKS[r.kind]?.support).map(r => r.part))];
+const _printById = new Map(printParts.map(p => [p.id, p]));
+const _seenRisk = new Set();
+const printRisks = (DATA.printHints && DATA.printHints.length)
+  ? DATA.printHints.flatMap(h => {
+      const p = h.part ? _printById.get(h.part) : null;
+      if (!p) return [];
+      const kind = h.code === 'no_flat_base' ? 'no_flat_base' : (RISK_SAY[h.action] ? h.action : null);
+      const dedup = kind ? `${p.id}|${kind}` : `${p.id}|${h.code || ''}|${h.text || ''}`;
+      if (_seenRisk.has(dedup)) return [];
+      _seenRisk.add(dedup);
+      return [{ part: p, kind, hint: h.text || '' }];
+    })
+  : (DATA.printWarnings || []).flatMap(w => {
+      const p = printParts.filter(q => w.startsWith(q.label + ' · ')).sort((a, b) => b.label.length - a.label.length)[0];
+      return p ? [{ part: p, kind: null, hint: w.slice(p.label.length + 3) }] : [];
+    });
+const needSupports = [...new Set(printRisks.filter(r => RISK_SAY[r.kind]?.support).map(r => r.part))];
 const NAMED = 3;
 const joinNames = (parts, ja = JAPANESE) => parts.map(p => p.label).join(ja ? '、' : ', ');
 const someNames = (parts, ja = JAPANESE) => joinNames(parts.slice(0, NAMED), ja) + (parts.length > NAMED ? (ja ? ` ほか ${parts.length - NAMED} 点` : ` +${parts.length - NAMED} more`) : '');
@@ -3499,7 +3468,7 @@ function riskNames(parts, kind) {
 }
 function printWarnHtml() {
   if (!printRisks.length) return '';
-  const lines = Object.entries(RISKS).map(([kind, say]) => {
+  const lines = Object.entries(RISK_SAY).map(([kind, say]) => {
     const parts = printRisks.filter(r => r.kind === kind).map(r => r.part);
     return parts.length ? `<li>${riskNames(parts, kind)}${T(say.ja, ` ${parts.length > 1 ? say.many : say.one}`)}</li>` : '';
   }).join('') + printRisks.filter(r => !r.kind).map(r => `<li><b>${esc(r.part.label)}</b>: ${esc(r.hint)}</li>`).join('');
@@ -3755,23 +3724,16 @@ function renderDrawer() {
             return `<div class="dl-item cut"><b title="${name}">${name}</b>${cutFilesHtml(d.part)}</div>`;
           }
           const href = d.url || `/download/${d.path}`;
-          // A simulation or preflight can also finish after this page was loaded.
-          const warning = d.group !== 'pcb' ? '' : circuitFailed() ? d.circuitWarning
-            : d.blocked ? d.label : pcbPack()?.packReady === false ? d.preflightWarning : '';
-          const label = esc(warning || d.label);
-          const desc = d.group === 'pcb' && typeof circuitShorted === 'function' && circuitShorted()
-            ? (d.shortDesc || SHORTED()) : (d.normalDesc || d.desc || '');
-          const style = warning ? 'blocked' : i === 0 || d.primary ? 'primary' : '';
-          const dlAttr = d.group === 'pcb'
-            ? ` download="${circuitFailed() ? 'INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip' : 'jlcpcb_order_pack.zip'}"`
-            : ' download';
+          const pack = d.group === 'pcb' ? orderPack() : null;
+          const label = esc(pack ? pack.label : d.label), desc = pack ? pack.desc : d.desc || '';
+          const style = pack ? pack.style : i === 0 || d.primary ? 'primary' : '';
           if (DATA.liveServer) {
-            return `<a class="dl-item ${style}" href="${esc(href)}"${dlAttr}><b>${label}</b><span>${esc(desc)}</span></a>`;
+            return `<a class="dl-item ${style}" href="${esc(href)}" download="${esc(pack ? pack.file : '')}"><b>${label}</b><span>${esc(desc)}</span></a>`;
           }
           if (isKit(d)) {
             return `<button type="button" class="dl-item primary" id="dl-offline-kit"><b>${esc(d.label)}</b><span>${esc(d.desc || '')}</span></button>`;
           }
-          return `<div class="dl-item disabled ${warning ? 'blocked' : ''}"><b>${label}</b><span>${esc(desc || 'Open in Studio to download')}</span></div>`;
+          return `<div class="dl-item disabled ${pack?.style === 'blocked' ? 'blocked' : ''}"><b>${label}</b><span>${esc(desc || 'Open in Studio to download')}</span></div>`;
         }).join('') + (DATA.liveServer
           ? ''
           : hasOfflineKit
@@ -3779,22 +3741,7 @@ function renderDrawer() {
             : '<div class="caption" style="padding:4px 8px;margin:0">Run <code>t3build studio</code> to enable direct file downloads.</div>')
       : `<div class="caption" style="padding:6px 8px;margin:0">Build once (<code>t3build build</code>) to generate ${hasBed ? '3MF' : 'DXF'}, STEP &amp; kit files.</div>`;
 
-    const groupedBuy = new Map();
-    for (const p of DATA.parts.filter(x => x.process === 'buy')) {
-      const mat = p.material && !/^(PLA|PETG|TPU|ABS|ASA|Nylon|Resin)$/i.test(p.material) ? p.material : '';
-      const key = `${(p.label || p.id || '').trim().toLowerCase()}|${mat.toLowerCase()}`;
-      const prev = groupedBuy.get(key);
-      if (prev) prev.count += 1;
-      else groupedBuy.set(key, { label: mat && !(p.label || '').toLowerCase().includes(mat.toLowerCase()) ? `${p.label} (${mat})` : p.label, rawLabel: (p.label || '').trim().toLowerCase(), count: 1 });
-    }
-    const buyLabels = new Set([...groupedBuy.values()].map(g => g.rawLabel));
-    const supplyItems = (DATA.supplies || [])
-      .map(s => typeof s === 'string' ? { label: s.trim(), qty: '' } : { label: String(s.label || s.name || s).trim(), qty: s.qty != null ? String(s.qty) : '' })
-      .filter(s => s.label && !buyLabels.has(s.label.toLowerCase()));
-    const buyItems = [
-      ...[...groupedBuy.values()].map(g => ({ label: g.label, qty: `×${g.count}` })),
-      ...supplyItems.map(s => ({ label: s.label, qty: s.qty })),
-    ];
+    const buyItems = DATA.shopping || [];
     const shopHtml = `<div class="shop-box"><h4>Shopping list</h4>${
       buyItems.length
         ? buyItems.map(b => `<div class="kv"><span>${esc(b.label)}</span>${b.qty ? `<b>${esc(b.qty)}</b>` : ''}</div>`).join('')

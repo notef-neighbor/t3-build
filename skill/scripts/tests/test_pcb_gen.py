@@ -450,26 +450,114 @@ class TestPcbGen(unittest.TestCase):
             custom.write_text(json.dumps(pcb_gen.BOARD_TEMPLATES["sensor_breakout"]))
             self.assertTrue(pcb_gen.main(["generate", tmp, "--spec-file", str(custom), "--no-simulate"])["ok"])
 
-    def test_order_download_uses_current_board_and_preflight(self):
-        from open3dbuilds.t3_preview import _order_download
+    def pack(self, tmp, **sim):
+        """A generated board. `sim` is what an older version saved in circuit_sim.json."""
+        root = Path(tmp).resolve()
+        pcb_gen.generate_pcb(root, template="sensor_breakout", enclosure=False, simulate=False)
+        if sim:
+            (root / "circuit_sim.json").write_text(json.dumps({"kind": "pcb_power", "checks": [], **sim}))
+        return root
 
-        pcb = {"source": {"board": "imported"}}
-        mfg = {"packReady": True, "files": {"kicadPcb": {"name": "kicad/packed.kicad_pcb"}}}
-        for board in (None, "imported", "packed", "different"):
-            for ready in (True, False):
-                for lang in ("en", "ja"):
-                    with self.subTest(board=board, ready=ready, lang=lang):
-                        sim = {"lastSim": {"board": board, "verdict": "fail"}}
-                        entry = _order_download(pcb, dict(mfg, packReady=ready), sim, lang)
-                        blocked = board != "different" or not ready
-                        self.assertEqual(entry["blocked"], blocked)
-                        self.assertEqual(entry["primary"], not blocked)
-                        if board != "different":
-                            self.assertIn("Do not order" if lang == "en" else "通電・発注禁止", entry["label"])
-                        elif not ready:
-                            self.assertIn("Preflight Fail" if lang == "en" else "基板チェック未通過", entry["label"])
-                        else:
-                            self.assertEqual(entry["label"], "JLCPCB Order Pack (ZIP)")
+    def assert_order(self, order, state):
+        self.assertEqual(order["state"], state, order["reasons"])
+        self.assertEqual(set(order), {"state", "blocked", "shorted", "reasons", "label", "desc", "badge", "download",
+                                      "boardSha256"})
+        self.assertEqual(order["blocked"], state in ("circuit_failed", "preflight_failed"))
+        self.assertEqual(set(order["download"]), {"jlcpcbOrderPack", "gerbersZip", "bomCsv", "cplCsv"})
+        for name in order["download"].values():
+            self.assertEqual(name.startswith("INSPECT_ONLY_DO_NOT_ORDER_"), order["blocked"], name)
+        for key in ("label", "desc", "badge"):
+            self.assertEqual(set(order[key]), {"ja", "en"})
+            self.assertTrue(all(order[key].values()))
+
+    def test_order_state_of_older_results_matches_the_board_by_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assert_order(pcb_gen.order_state(Path(tmp) / "nothing"), "absent")
+            root = self.pack(tmp)
+            self.assert_order(pcb_gen.order_state(root), "unverified")
+            name = pcb_gen.BOARD_TEMPLATES["sensor_breakout"]["name"]
+            for sim, state in (
+                ({"board": name, "verdict": "fail"}, "circuit_failed"),
+                ({"verdict": "fail"}, "circuit_failed"),
+                ({"board": "different", "verdict": "fail"}, "unverified"),
+                ({"board": name, "verdict": "pass"}, "ready"),
+                ({"board": name, "verdict": "warn"}, "ready"),
+                ({"board": name, "verdict": "warn", "detected": {"wiring": "unverified"}}, "unverified"),
+                ({"board": name, "verdict": "fail", "nominal": False}, "unverified"),
+                ({"board": name, "verdict": "fail", "kind": "motor_driver"}, "unverified"),
+                ({"board": name, "verdict": "surprise"}, "preflight_failed"),
+            ):
+                with self.subTest(sim=sim):
+                    (root / "circuit_sim.json").write_text(json.dumps({"kind": "pcb_power", "checks": [], **sim}))
+                    self.assert_order(pcb_gen.order_state(root), state)
+
+    def test_order_state_prefers_the_circuit_and_reports_every_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.pack(tmp, verdict="fail", checks=[{"id": "power_short", "status": "fail", "label": "R1 bridges"},
+                                                          {"id": "bus_current", "status": "pass", "label": "fine"}])
+            (root / "pcb_mfg/bom_jlcpcb.csv").write_text("changed")
+            order = pcb_gen.order_state(root)
+            self.assert_order(order, "circuit_failed")
+            self.assertTrue(order["shorted"])
+            self.assertIn("SHORT CIRCUIT", order["desc"]["en"])
+            self.assertEqual([(r["source"], r["code"]) for r in order["reasons"]],
+                             [("circuit", "power_short"), ("preflight", "preflight")])
+            (root / "circuit_sim.json").unlink()
+            self.assert_order(pcb_gen.order_state(root), "preflight_failed")
+
+    def test_order_state_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.pack(tmp, board=pcb_gen.BOARD_TEMPLATES["sensor_breakout"]["name"], verdict="pass")
+            self.assert_order(pcb_gen.order_state(root), "ready")
+            boom = mock.Mock(side_effect=RuntimeError("boom"))
+            for target, name in ((pcb_gen, "_read_preflight"), (pcb_gen, "_sim_covers_pack"),
+                                 (pcb_gen.circuit_mod, "board_result"), (pcb_gen.easyeda, "_load_spec"),
+                                 (pcb_gen.hashlib, "sha256"), (pcb_gen, "_order_state")):
+                with self.subTest(name), mock.patch.object(target, name, boom):
+                    order = pcb_gen.order_state(root)
+                    self.assert_order(order, "preflight_failed")
+                    self.assertEqual(order["reasons"][0]["code"], "order_check_error")
+                    self.assertIn("boom", order["reasons"][0]["text"])
+            for damaged in ("{", "[]", '{"verdict": NaN}'):
+                with self.subTest(damaged):
+                    (root / "pcb_mfg/power.json").write_text(damaged)
+                    self.assert_order(pcb_gen.order_state(root), "preflight_failed")
+
+    def test_download_names_come_from_the_order_state(self):
+        from open3dbuilds import studio_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.pack(tmp)
+            handler = studio_server.make_handler(None, studio_server.Pages(root), None, None, None)
+            request = handler.__new__(handler)
+
+            def served(name):
+                request.reply = mock.Mock()
+                request.artifact("pcb_mfg/" + name)
+                return request.reply.call_args.kwargs["Content_Disposition"]
+
+            for blocked in (False, True):
+                if blocked:
+                    (root / "circuit_sim.json").write_text(json.dumps({"kind": "pcb_power", "verdict": "fail"}))
+                names = pcb_gen.order_state(root)["download"]
+                for key, file in pcb_gen.ORDER_FILES.items():
+                    with self.subTest(file=file, blocked=blocked):
+                        self.assertIn(f'filename="{names[key]}"', served(file))
+                        self.assertEqual("INSPECT_ONLY" in served(file), blocked)
+            self.assertNotIn("INSPECT_ONLY", served("preflight.json"))
+            self.assertIn("INSPECT_ONLY", served("%6Alcpcb_order_pack.zip"))
+            if (root / "pcb_mfg/GERBERS.ZIP").is_file():  # a file system that ignores case
+                self.assertIn("INSPECT_ONLY", served("GERBERS.ZIP"))
+            (root / "circuit_sim.json").unlink()
+            with mock.patch.object(pcb_gen, "_read_preflight", side_effect=RuntimeError("boom")):
+                for file in pcb_gen.ORDER_FILES.values():
+                    self.assertIn('filename="INSPECT_ONLY_DO_NOT_ORDER_', served(file))
+
+    def test_cli_status_reports_the_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.pack(tmp)
+            self.assertEqual(pcb_gen.main(["status", str(root)])["order"], pcb_gen.order_state(root))
+            self.assertNotIn("order", pcb_gen.main(["status"]))
 
     def test_studio_kit_download_filename(self):
         from urllib.parse import unquote

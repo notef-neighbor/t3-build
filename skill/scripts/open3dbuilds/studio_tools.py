@@ -38,6 +38,7 @@ QUAD, BLUEPRINT, PREVIEW = "sculta_quad.png", "blueprint.svg", "sculta_preview.p
 PCB_LAYOUT, SCHEMATIC = "pcb_layout.svg", "schematic.svg"
 ARTIFACT_FILES = (QUAD, BLUEPRINT, PREVIEW, PCB_LAYOUT, SCHEMATIC)
 ARTIFACT_FOLDERS = ("exports", "easyeda", "pcb_mfg")
+ORDER_ROUTES = ("/pcb/", "/circuit/", "/easyeda/")  # what may change the order state, or shows it
 LIDS = ("auto", "screw", "snap")
 TALLEST = 8  # components whose height decides the size of a case
 LISTED = 16  # with the connectors and those of unknown height
@@ -294,18 +295,25 @@ class Tools:
 
     def report(self, path):
         """(status code, answer) of a GET route."""
-        return self._answer(self.reports[path])
+        return self._answer(path, self.reports[path])
 
     def run(self, path, data):
         """(status code, answer) of a POST route. They write to the same files, so one runs at a time."""
         if not self.lock.acquire(timeout=PATIENCE):
             return 409, {"ok": False, "code": "busy", "error": "Another action is still running"}
         try:
-            return self._answer(self.actions[path], data)
+            return self._answer(path, self.actions[path], data)
         finally:
             self.lock.release()
 
-    def _answer(self, action, *data):
+    def _answer(self, path, action, *data):
+        code, answer = self._do(action, *data)
+        # Also with a failure: an action that stops halfway may have changed the files.
+        if path.startswith(ORDER_ROUTES):
+            answer = {**answer, "order": pcb_gen.order_state(self.project)}
+        return code, answer
+
+    def _do(self, action, *data):
         try:
             return 200, action(*data)
         except Refused as exc:
@@ -529,8 +537,8 @@ class Tools:
     def circuit_from_pcb(self, data):
         return circuit.simulate_pcb_power_tree(
             self.project,
-            supply_v=number(data, "supplyV", 5.0),
-            load_duty=number(data, "loadDuty", 65.0),
+            supply_v=number(data, "supplyV"),
+            load_duty=number(data, "loadDuty", circuit.NOMINAL_DUTY),
         )
 
     def circuit_netlist(self, data):

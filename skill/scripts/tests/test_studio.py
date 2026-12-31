@@ -1335,6 +1335,22 @@ class PageTest(BrowserCase):
         self.assertLessEqual(page.js("new TextEncoder().encode(fileStem('𠮷'.repeat(200))).length"), 240)
 
 
+class OrderPolicyTest(unittest.TestCase):
+    """`pcb_gen.order_state` alone decides about ordering."""
+
+    def test_page_does_not_decide(self):
+        from open3dbuilds import t3_preview
+
+        panels = (SCRIPTS.parent / "assets/studio/panels.js").read_text("utf-8")
+        for name, code in (("panels.js", panels), ("t3_preview.py", t3_preview.HTML_TEMPLATE)):
+            with self.subTest(name):
+                self.assertNotIn("INSPECT_ONLY", code)
+                self.assertNotIn("jlcpcb_order_pack.zip", code)
+                self.assertNotRegex(code, r"""verdict\s*[!=]==?\s*['"`]fail""")
+                self.assertNotRegex(code, r"circuitFailed|circuitShorted|orderWarning|ORDER_FILE|_WARNING\b|packReady")
+        self.assertFalse(hasattr(t3_preview, "_order_download"))
+
+
 class CarrierTest(BrowserCase):
     """The PCB, Circuit and Build it tabs with the files of a generated board, without the board engine."""
 
@@ -1406,7 +1422,7 @@ class CarrierTest(BrowserCase):
                 heads = page.js("[...document.querySelectorAll('#drawer .tool-sec > h3')].map(h => h.firstChild.textContent.trim())")
                 self.assertEqual(heads[1:3], ["Board Summary", "EasyEDA Pro"])
                 self.assertTrue(page.js("[...document.querySelectorAll('#drawer .tool-sec')].at(-1).contains(document.getElementById('pcb-regen'))"))
-                self.assertEqual(page.js("document.querySelector('#pcb-mfg-links a').download"), "jlcpcb_order_pack.zip")
+                self.assertEqual(page.js("document.querySelector('#pcb-mfg-links a').download"), "INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip")
         self.assertTrue(page.js("document.getElementById('pcb-svg-shot').href.includes('pcb_layout.svg')"))
 
     def test_order_pack_needs_no_scrolling_on_a_phone(self):
@@ -1489,8 +1505,8 @@ class CarrierTest(BrowserCase):
         self.assertGreater(page.js("document.querySelectorAll('#dl-menu .disabled').length"), 0)
 
     def simulated(self, verdict, board="t3_imu_servo_controller", kind="pcb_power",
-                  label="Power rail short: R_J <b>(0)</b> bridges 5 V and 0 V"):  # fmt: skip
-        checks = [{"id": "power_short", "status": verdict, "label": label}]
+                  label="Power rail short: R_J <b>(0)</b> bridges 5 V and 0 V", check="power_short"):  # fmt: skip
+        checks = [{"id": check, "status": verdict, "label": label}]
         (self.project / "circuit_sim.json").write_text(json.dumps({
             "ok": True, "kind": kind, "engine": "ngspice", "board": board, "verdict": verdict, "checks": checks,
             "params": {"supplyV": 5, "loadDuty": 40}, "metrics": {}, "channels": [], "waveforms": {}}))  # fmt: skip
@@ -1545,8 +1561,9 @@ class CarrierTest(BrowserCase):
         page("click", sel="#pcb-see-circuit")
         self.assertIn("電源が短絡しています", page.js("document.getElementById('cir-out').innerText"))
         # A failure of another kind is no short.
-        page.js("takeBoardSim({ ...tools.boardSim, checks: [{ id: 'v3v3_low', status: 'fail', label: 'Rail too low' }] })")
+        self.simulated("fail", label="Rail too low", check="rail_3v3")
         page("click", sel="[data-tab=pcb]")
+        page.wait("DATA.order.shorted === false")
         self.assertNotIn("短絡", page.js(alarm))
         self.assertIn("Rail too low", page.js(alarm))
 
@@ -1562,13 +1579,14 @@ class CarrierTest(BrowserCase):
         self.assertEqual(page.js(build), [["primary"], good])
         self.simulated("fail")  # by the agent, while this tab stays open
         page("click", sel="#btn-dl-menu")
-        page.wait("circuitFailed()")
+        page.wait("DATA.order.state === 'circuit_failed'")
         self.assertEqual(page.js(build), [["blocked"], bad])
         self.assertIn("SHORT CIRCUIT", page.js("[...document.querySelectorAll('#dl-menu a')].find(a => a.href.endsWith('jlcpcb_order_pack.zip')).querySelector('span').textContent"))
         self.assertEqual(page.js("[...document.querySelectorAll('#dl-menu a')].find(a => a.href.endsWith('jlcpcb_order_pack.zip')).getAttribute('download')"), "INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip")
         page("click", sel="[data-tab=pcb]")
         page.wait("tools.pcbGen?.generated")
         self.assertEqual(page.js(board), [True, bad])
+        self.assertEqual(page.js("[...document.querySelectorAll('#pcb-mfg-links a:not([href*=kicad])')].map(a => a.getAttribute('download').startsWith('INSPECT_ONLY_DO_NOT_ORDER_'))"), [True] * 4)
         self.assertEqual(page.js("document.querySelector('#pcb-mfg-links a').getAttribute('download')"), "INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip")
         res = urllib.request.urlopen(f"{self.url}artifact/pcb_mfg/jlcpcb_order_pack.zip")
         self.assertIn("INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip", res.headers.get("Content-Disposition", ""))
@@ -1579,7 +1597,7 @@ class CarrierTest(BrowserCase):
         self.assertNotIn("INSPECT_ONLY", res.headers.get("Content-Disposition", ""))
         res.close()
         # Somebody repairs the board and simulates it on this page.
-        page.js("circuitDone('pcb', '', { ...tools.boardSim, verdict: 'pass', checks: [] })")
+        page.js("callTool('/circuit/status')")
         self.assertEqual(page.js(board), [False, good])
         self.assertEqual(page.js("document.querySelector('#pcb-mfg-links a').getAttribute('download')"), "jlcpcb_order_pack.zip")
         page("click", sel="[data-tab=build]")
@@ -1596,8 +1614,12 @@ class CarrierTest(BrowserCase):
             self.assertIn(words, page.js(seen))
         self.carrier()
         self.open("pcb")
+        page.wait("document.getElementById('pcb-gen-state').textContent === '発注準備OK（回路は未検証）'")
+        self.simulated("pass")
+        self.open("pcb")
         page.wait("document.getElementById('pcb-gen-state').textContent === '発注準備OK'")
-        page.js("(() => { tools.pcbGen = { ...tools.pcbGen, packReady: false }; paintPcbGen(); })()")
+        self.carrier(issues=["bad"])
+        page.js("callTool('/pcb/status')")
         self.assertEqual(page.js("document.getElementById('pcb-gen-state').textContent"), "DRC/BOM を確認")
         self.open("circuit")
         page("click", sel="[data-cmode=pcb]")
@@ -1613,13 +1635,16 @@ class CarrierTest(BrowserCase):
         page = self.page
         self.carrier()
         pill = "document.getElementById('pcb-gen-state').textContent"
-        for case in (None, ("pass",), ("warn",), ("fail", "another_board")):
+        unverified = "Pack Ready — circuit unverified"
+        for case, words in ((None, unverified), (("pass",), "Pack Ready"), (("warn",), "Pack Ready"),
+                            (("fail", "another_board"), unverified)):
             with self.subTest(case):
                 if case:
                     self.simulated(*case)
                 self.open("pcb")
                 page.wait("tools.pcbGen?.generated")
-                self.assertEqual(page.js(pill), "Pack Ready")
+                self.assertEqual(page.js(pill), words)
+                self.assertFalse(page.js("DATA.order.blocked"))
                 self.assertTrue(page.js("document.getElementById('pcb-circuit-alarm').hidden"))
 
     def test_circuit_result_that_arrives_later_reaches_the_pcb_tab(self):
@@ -1639,6 +1664,36 @@ class CarrierTest(BrowserCase):
         self.assertTrue(page.js(f"{pill}.startsWith('Circuit Fail')"))
         page("click", sel="#pcb-see-circuit")
         self.assertEqual(page.js("[document.querySelector('.cir-head .state-pill').textContent, document.getElementById('cir-duty').value, document.getElementById('cir-stale').hidden]"), ["FAIL", "40", True])
+
+    def test_failed_board_stays_blocked_after_a_motor_run_and_a_reload(self):
+        page = self.page
+        self.carrier()
+        self.simulated("fail")
+        motor = {"ok": True, "kind": "motor_driver", "verdict": "pass", "checks": [], "metrics": {}, "params": {},
+                 "channels": [], "waveforms": {}, "netlist": ""}
+        studio_tools.circuit._save_last(self.project, motor)
+        self.open("pcb")
+        page.wait("tools.pcbGen?.generated && tools.boardSim")
+        self.assertEqual(page.js("document.getElementById('pcb-gen-state').textContent"), "Circuit Fail — Do not order")
+        page("click", sel="#pcb-see-circuit")
+        self.assertEqual(page.js("[tools.cirMode, document.querySelector('.cir-head .state-pill').textContent]"), ["pcb", "FAIL"])
+        with urllib.request.urlopen(f"{self.url}artifact/pcb_mfg/gerbers.zip") as res:
+            self.assertIn("INSPECT_ONLY_DO_NOT_ORDER_gerbers.zip", res.headers["Content-Disposition"])
+
+    def test_supply_is_sent_only_after_somebody_typed_it(self):
+        page = self.page
+        self.carrier()
+        self.simulated("pass")
+        self.open("circuit")
+        page("click", sel="[data-cmode=pcb]")
+        page.js("(() => { window.sent = []; runTool = async (label, path, body) => { sent.push(body); return null; }; })()")
+        field = "document.getElementById('cir-v')"
+        self.assertEqual(page.js(f"[{field}.value, {field}.placeholder]"), ["", "Auto"])
+        page("click", sel="#cir-pcb")
+        for value in ("5", ""):
+            page.js(f"(() => {{ {field}.value = '{value}'; for (const e of ['input', 'change']) {field}.dispatchEvent(new Event(e, {{ bubbles: true }})); }})()")
+            page("click", sel="#cir-pcb")
+        self.assertEqual(page.js("sent"), [{"loadDuty": 40}, {"supplyV": 5, "loadDuty": 40}, {"loadDuty": 40}])
 
     def test_waveform_legend_names_its_value(self):
         page = self.page

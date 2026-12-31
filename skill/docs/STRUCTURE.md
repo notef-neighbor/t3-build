@@ -8,7 +8,7 @@
 | `scripts/tests/` | Tests, see its README |
 | `docs/` | Interfaces for people who change the skill |
 | `references/` | Guides that the agent reads while designing |
-| `assets/` | Canvas and viewer pages, examples, printer list |
+| `assets/` | Canvas page (`assets/viewer/engine.js` & `viewer.min.js`), examples, printer list |
 | `assets/studio/` | `PCB` and `Sculta` panels of the studio page and the hand in `Try it`, see its README. The server side of the panels is `scripts/open3dbuilds/studio_tools.py` |
 
 `mcp_server.py` → `cli.py` → `engine.py` → `open3dbuilds/*`. Two shortcuts: `cli.py` serves the canvas itself, and runs `sculta_bridge.py` without the CAD environment.

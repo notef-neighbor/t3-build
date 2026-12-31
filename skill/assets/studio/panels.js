@@ -47,12 +47,13 @@ const tools = {
   cirMode: lastCirMode || 'motor', cirPreset: (lastCirMode === 'motor' && lastCircuit.preset) || 'n20_6v',
   cirV: simmed('motor', 'supplyV', 6.0), cirDuty: simmed('motor', 'pwmDuty', 75), cirLoad: simmed('motor', 'loadTorqueMnm', 18),
   cirLimit: simmed('motor', 'currentLimitMa', 1500), cirDiode: simmed('motor', 'flybackDiode', true),
-  cirBusV: simmed('pcb', 'supplyV', 5.0), cirBusDuty: simmed('pcb', 'loadDuty', 65),
+  // null: the server takes the voltage that the board's own rails are named after.
+  cirBusV: simmed('pcb', 'supplyAuto', true) ? null : simmed('pcb', 'supplyV', null), cirBusDuty: simmed('pcb', 'loadDuty', 65),
   cirNet: lastCircuit?.netlist ?? null,
   // Per mode: the last result, and the inputs it was made with.
   cirRes: lastCirMode ? { [lastCirMode]: lastCircuit } : {}, cirRan: {},
-  // The result that says whether the board may be ordered. A later motor or netlist run does not replace it.
-  boardSim: lastCircuit, simAskedAt: -Infinity,
+  // The run of the board behind DATA.order, for the Circuit tab. A later motor or netlist run does not replace it.
+  boardSim: DATA.circuit?.boardSim || null, simAskedAt: -Infinity,
   fwLang: DATA.firmware?.language === 'rust' ? 'rust' : 'c',
   fwDrafts: {}, fwDraft: null, fwState: DATA.firmware?.lastState || null, fwElec: null, fwLedR: 330, fwBusy: false, fwSerial: [], fwCompiled: Boolean(DATA.firmware?.compiled),
   // What runs on the simulated chip. fwLang is only the language in the editor.
@@ -69,6 +70,7 @@ async function callTool(path, body) {
       ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
       : { cache: 'no-store' });
     const answer = await res.json().catch(() => null);
+    setOrder(answer?.order);
     return answer || { ok: false, error: `HTTP ${res.status}` };
   } catch { return { ok: false, error: T('Studio サーバーに接続できません', 'Cannot connect to Studio server') }; }
 }
@@ -345,50 +347,36 @@ function templateOptions() {
 function takePcbStatus(mfg) {
   const had = hasPcb();
   tools.pcbGen = mfg;
-  paintOrderLink();
   if (hasPcb() !== had && activeTab === 'pcb') renderDrawer();
 }
-function takeBoardSim(res) {
-  if (!res || (res.kind !== 'pcb_power' && tools.boardSim?.kind === 'pcb_power')) return;
-  tools.boardSim = res;
-  if (activeTab === 'pcb') paintPcbGen();
-  paintOrderLink();
+// `pcb_gen.order_state` alone decides whether the pack may be ordered. The page only shows its answer.
+const orderSays = key => DATA.order?.[key]?.[JAPANESE ? 'ja' : 'en'] || '';
+const orderReasons = source => (DATA.order?.reasons || []).filter(r => r.source === source);
+const orderPack = () => ({ label: orderSays('label'), desc: orderSays('desc'), style: DATA.order?.blocked ? 'blocked' : 'primary', file: DATA.order?.download.jlcpcbOrderPack || '' });
+const ORDER_PILL = { ready: 'good', unverified: 'half', preflight_failed: 'half', circuit_failed: 'bad' };
+function setOrder(order) {
+  if (!order) return;
+  DATA.order = order;
+  paintOrder();
 }
-// Why the order pack may not be ordered, or an empty text.
-const CIRCUIT_WARNING = T('⚠️ 回路エラー — 通電・発注禁止（調査用 ZIP）', '⚠️ Circuit Fail — Do not order (Inspect ZIP)');
-const PREFLIGHT_WARNING = T('⚠️ 基板チェック未通過 — 確認用 ZIP', '⚠️ DRC/Preflight Fail — Inspect ZIP only');
-const orderWarning = () => circuitFailed() ? CIRCUIT_WARNING : pcbPack()?.packReady === false ? PREFLIGHT_WARNING : '';
-const circuitShorted = () => circuitFailed() && (tools.boardSim?.checks || []).some(isShort);
-const ORDER_PACK = 'JLCPCB Order Pack (ZIP)';
-const ORDER_FILE = () => circuitFailed() ? 'INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip' : 'jlcpcb_order_pack.zip';
-// `Build it` was drawn with what the page knew when it was loaded. Its link follows every later result.
-function paintOrderLink() {
+// `Build it` was drawn with what the page knew when it was loaded. Its link follows every later answer.
+function paintOrder() {
+  if (activeTab === 'pcb') paintPcbGen();
   const d = (DATA.downloads || []).find(q => q.group === 'pcb');
-  if (!d) return;
-  // Without the state of the pack, a link that was blocked at the start is not declared good.
-  const warning = orderWarning() || (d.blocked && !pcbPack() ? PREFLIGHT_WARNING : '');
-  const desc = circuitShorted() ? (d.shortDesc || SHORTED()) : (d.normalDesc || d.desc || '');
-  Object.assign(d, { blocked: Boolean(warning), primary: !warning, label: warning || ORDER_PACK, desc });
-  const link = [...document.querySelectorAll('#dl-menu a.dl-item')].find(a => a.getAttribute('href') === d.url);
+  const link = d && [...document.querySelectorAll('#dl-menu a.dl-item')].find(a => a.getAttribute('href') === d.url);
   if (!link) return;
-  link.classList.toggle('blocked', d.blocked); link.classList.toggle('primary', d.primary);
-  link.setAttribute('download', ORDER_FILE());
-  link.querySelector('b').textContent = d.label;
-  const sub = link.querySelector('span');
-  if (sub) sub.textContent = desc;
+  const pack = orderPack();
+  link.className = `dl-item ${pack.style}`;
+  link.setAttribute('download', pack.file);
+  link.querySelector('b').textContent = pack.label;
+  link.querySelector('span').textContent = pack.desc;
 }
 // The agent may have simulated the board since this page was opened.
 async function loadBoardSim() {
   if (!IS_STUDIO) return;
   tools.simAskedAt = performance.now();
   const answer = await callTool('/circuit/status');
-  if (answer.ok) takeBoardSim(answer.lastSim);
-}
-function circuitFailed() {
-  const sim = tools.boardSim;
-  if (sim?.verdict !== 'fail') return false;
-  // A result names its board. After a new board without a simulation, it speaks about the old one.
-  return !sim.board || !hasPcb() || [pcbName(), packBoard()].includes(sim.board);
+  if (answer.ok) tools.boardSim = answer.boardSim || null;
 }
 // A supply that is shorted can burn the board and what feeds it, so it gets words of its own.
 const isShort = c => c.id === 'power_short' && c.status === 'fail';
@@ -396,10 +384,10 @@ const SHORTED = () => T('電源が短絡しています。通電・発注しな�
 // The engine writes its checks in English. The pins behind the warning read the same in both languages.
 const checkLabel = c => JAPANESE && isShort(c) ? `短絡箇所: ${c.label.replace(/^SHORT CIRCUIT[^.]*\.\s*/, '').replace(/^Power rail short:\s*/, '')}` : c.label;
 function circuitAlarmHtml() {
-  if (!circuitFailed()) return '';
-  const failed = (tools.boardSim.checks || []).filter(c => c.status === 'fail');
-  return `${failed.some(isShort) ? `<b class="pcb-short">⚠ ${SHORTED()}</b>` : ''}<b>${failed.some(isShort) ? '' : '⚠ '}${T('回路シミュレーションで異常が見つかりました', 'Electrical simulation failed')}</b>
-    ${failed.length ? `<ul>${failed.slice(0, ISSUES_SHOWN).map(c => `<li>${esc(checkLabel(c))}</li>`).join('')}</ul>` : ''}
+  const faults = orderReasons('circuit'), short = DATA.order?.shorted;
+  if (!faults.length) return '';
+  return `${short ? `<b class="pcb-short">⚠ ${esc(orderSays('desc'))}</b>` : ''}<b>${short ? '' : '⚠ '}${T('回路シミュレーションで異常が見つかりました', 'Electrical simulation failed')}</b>
+    <ul>${faults.slice(0, ISSUES_SHOWN).map(r => `<li>${esc(checkLabel({ id: r.code, status: 'fail', label: r.text }))}</li>`).join('')}</ul>
     <div>${T('JLCPCB に発注する前に、回路タブを確認してください。', 'Review the Circuit tab before ordering JLCPCB fabrication.')}</div>
     <button class="action-btn" id="pcb-see-circuit">${T('回路タブを開く', 'Open Circuit tab')}</button>`;
 }
@@ -411,11 +399,10 @@ async function loadPcbStatus() {
 }
 
 const ISSUES_SHOWN = 3;
-function issuesHtml(mfg) {
-  if (!mfg?.generated || mfg.packReady !== false) return '';
-  const all = mfg.preflightIssues || [], item = i => `<li>${esc(i)}</li>`;
-  return `<b>⚠ ${T('発注する前に確認', 'Check before you order')}${all.length ? ` (${all.length})` : ''}</b>`
-    + (all.length ? `<ul>${all.slice(0, ISSUES_SHOWN).map(item).join('')}</ul>` : `<div>${T('製造データの検査が完了していません。', 'The manufacturing files did not pass the check.')}</div>`)
+function issuesHtml() {
+  const all = orderReasons('preflight'), item = r => `<li>${esc(r.text)}</li>`;
+  if (!all.length) return '';
+  return `<b>⚠ ${T('発注する前に確認', 'Check before you order')} (${all.length})</b><ul>${all.slice(0, ISSUES_SHOWN).map(item).join('')}</ul>`
     + (all.length > ISSUES_SHOWN ? `<details><summary>${T(`ほか ${all.length - ISSUES_SHOWN} 件`, `+${all.length - ISSUES_SHOWN} more`)}</summary><ul>${all.slice(ISSUES_SHOWN).map(item).join('')}</ul></details>` : '');
 }
 function pcbFacts() {
@@ -439,9 +426,8 @@ function storedDrawing(mode) {
 function paintPcbGen() {
   const mfg = pcbPack(), st = document.getElementById('pcb-gen-state');
   if (st) {
-    const ready = mfg?.packReady !== undefined ? Boolean(mfg.packReady) : Boolean(mfg?.generated);
-    const [cls, label] = mfg?.generated && circuitFailed() ? ['bad', T('回路エラー — 通電・発注禁止', 'Circuit Fail — Do not order')]
-      : mfg?.generated ? (ready ? ['good', T('発注準備OK', 'Pack Ready')] : ['half', T('DRC/BOM を確認', 'Review DRC/BOM')])
+    const pill = ORDER_PILL[DATA.order?.state];
+    const [cls, label] = pill ? [pill, orderSays('badge')]
       : !IS_STUDIO ? ['', T('Studio 専用', 'Studio Only')]
       : hasPcb() ? ['', T('製造データなし', 'No order pack')]
       : mfg && !mfg.available ? ['', T('未インストール', 'Not Installed')] : ['good', T('準備OK', 'Ready')];
@@ -453,7 +439,7 @@ function paintPcbGen() {
   if (missing) missing.hidden = !mfg || Boolean(mfg.available);
   setText('pcb-facts', pcbFacts());
   const issues = document.getElementById('pcb-issues');
-  if (issues) { setHtml(issues, issuesHtml(mfg)); issues.hidden = !issues.innerHTML; }
+  if (issues) { setHtml(issues, issuesHtml()); issues.hidden = !issues.innerHTML; }
   const alarm = document.getElementById('pcb-circuit-alarm');
   if (alarm) { setHtml(alarm, circuitAlarmHtml()); alarm.hidden = !alarm.innerHTML; }
 
@@ -477,12 +463,12 @@ function paintPcbGen() {
   other.hidden = !hasBoard() || !packBoard() || packBoard() === pcbName();
   if (!other.hidden) other.textContent = T(`下の図と製造データは別の基板 ${packBoard()} のものです。`, `The drawing and files below belong to another board, ${packBoard()}.`);
   const pills = [];
-  const warn = orderWarning();
-  if (f.jlcpcbOrderPack) pills.push(`<a class="dl-pill ${warn ? 'blocked' : ''}" href="${esc(f.jlcpcbOrderPack.url)}" download="${ORDER_FILE()}">${warn || ORDER_PACK}</a>`);
+  const pack = orderPack(), save = DATA.order?.download || {};
+  if (f.jlcpcbOrderPack) pills.push(`<a class="dl-pill ${pack.style === 'blocked' ? 'blocked' : ''}" href="${esc(f.jlcpcbOrderPack.url)}" download="${esc(pack.file)}">${esc(pack.label)}</a>`);
   if (f.kicadPcb) pills.push(`<a class="dl-pill sec" href="${esc(f.kicadPcb.url)}" download="${esc(baseName(f.kicadPcb))}">KiCad PCB</a>`);
-  if (f.gerbersZip) pills.push(`<a class="dl-pill sec" href="${esc(f.gerbersZip.url)}" download="gerbers.zip">Gerbers</a>`);
-  if (f.bomCsv) pills.push(`<a class="dl-pill sec" href="${esc(f.bomCsv.url)}" download="bom_jlcpcb.csv">BOM CSV</a>`);
-  if (f.cplCsv) pills.push(`<a class="dl-pill sec" href="${esc(f.cplCsv.url)}" download="cpl_jlcpcb.csv">CPL CSV</a>`);
+  if (f.gerbersZip) pills.push(`<a class="dl-pill sec" href="${esc(f.gerbersZip.url)}" download="${esc(save.gerbersZip || '')}">Gerbers</a>`);
+  if (f.bomCsv) pills.push(`<a class="dl-pill sec" href="${esc(f.bomCsv.url)}" download="${esc(save.bomCsv || '')}">BOM CSV</a>`);
+  if (f.cplCsv) pills.push(`<a class="dl-pill sec" href="${esc(f.cplCsv.url)}" download="${esc(save.cplCsv || '')}">CPL CSV</a>`);
   // Without a server there is nothing behind the links.
   setHtml(document.getElementById('pcb-mfg-links'), IS_STUDIO ? pills.join('') : '');
 }
@@ -522,8 +508,8 @@ async function generatePcbPack(template, force = false) {
     build: tools.enclosure,
   });
   if (!answer) return;
-  if (answer.mfg) { tools.pcbGen = answer.mfg; paintOrderLink(); }
-  if (answer.circuitSim?.verdict) takeBoardSim({ kind: 'pcb_power', ...answer.circuitSim });
+  if (answer.mfg) tools.pcbGen = answer.mfg;
+  loadBoardSim();
   tools.shotAt = Date.now();
   if (answer.summary) {
     // The board is replaced even if the case is not built, so the card may not show the old one.
@@ -541,8 +527,7 @@ async function generatePcbPack(template, force = false) {
     return;
   }
   if (answer.ok) {
-    const check = circuitFailed() ? T('回路エラーがあります。通電・発注しないでください。', 'the circuit simulation failed. Review the Circuit tab before you order.')
-      : answer.packReady === false ? T('発注前に、表示された問題を確認してください。', 'review the listed issues before you order.') : T('JLCPCB 用の Gerber・BOM・CPL・KiCad が揃いました。', 'JLCPCB Gerbers + BOM + CPL + KiCad ready.');
+    const check = `${orderSays('badge')}${T('。', '. ')}${orderSays('desc')}${T('。', '.')}`;
     const msg = T(`${answer.board} を生成しました（部品 ${answer.components}、配線 ${answer.routedTraces}）· ${check}`, `Generated ${answer.board} (${answer.components} parts, ${answer.routedTraces} routed traces) · ${check}`);
     if (answer.built) return reopen({ text: `${msg} ${builtText(answer)}` });
     succeed(msg);
@@ -694,12 +679,12 @@ function renderPcbPanel(el) {
   document.getElementById('pcb-circuit-alarm')?.addEventListener('click', e => {
     if (!e.target.closest('#pcb-see-circuit')) return;
     const sim = tools.boardSim;
-    if (sim.kind === 'pcb_power') {
+    if (sim) {
       tools.cirMode = 'pcb';
       if (sim !== tools.cirRes.pcb) {
         // It was made outside this tab, so its inputs come along.
         tools.cirRes.pcb = sim;
-        tools.cirBusV = sim.params?.supplyV ?? tools.cirBusV; tools.cirBusDuty = sim.params?.loadDuty ?? tools.cirBusDuty;
+        tools.cirBusV = sim.params?.supplyAuto === false ? sim.params.supplyV : null; tools.cirBusDuty = sim.params?.loadDuty ?? tools.cirBusDuty;
         tools.cirRan.pcb = cirInputs('pcb');
       }
     }
@@ -902,7 +887,7 @@ function paintCircuitStale() {
 }
 function circuitDone(mode, ran, answer) {
   tools.cirRes[mode] = answer; tools.cirRan[mode] = ran;
-  takeBoardSim(answer);
+  if (answer.kind === 'pcb_power' && answer.nominal) tools.boardSim = answer;
   if (mode !== 'net') tools.cirNet = answer.netlist;
   // The result may arrive after somebody went to another tab.
   const out = document.getElementById('cir-out');
@@ -1005,7 +990,7 @@ function renderCircuitPanel(el) {
     <section class="tool-sec">
       <h3>${T('基板の電源系統', 'PCB Power Tree')}</h3>
       <div class="tool-stack">
-        <label class="tool-label">${hasBoard() && !DATA.pcbSpec.connectors.some(c => /usb/i.test(c.kind)) ? T('電源', 'Supply') : 'USB V_bus'}${T(' ', ', ')}V<input class="field num" id="cir-v" type="number" min="3.3" max="20" step="0.1" value="${tools.cirBusV}" data-live></label>
+        <label class="tool-label">${hasBoard() && !DATA.pcbSpec.connectors.some(c => /usb/i.test(c.kind)) ? T('電源', 'Supply') : 'USB V_bus'}${T(' ', ', ')}V<input class="field num" id="cir-v" type="number" min="3" max="20" step="0.1" value="${tools.cirBusV ?? ''}" placeholder="${T('自動', 'Auto')}" data-live></label>
         <label class="tool-label">${T('負荷 %', 'Load duty, %')}<input class="field num" id="cir-duty" type="number" min="5" max="100" step="5" value="${tools.cirBusDuty}" data-live></label>
         <button class="action-btn strong" id="cir-pcb" data-live>${T('基板の電源系統をシミュレート', 'Simulate Board Power Tree')}</button>
       </div>
@@ -1048,14 +1033,14 @@ function renderCircuitPanel(el) {
     if (p) { tools.cirV = p.ratedV; const vEl = document.getElementById('cir-v'); if (vEl) vEl.value = String(p.ratedV); }
   });
   const onBoard = tools.cirMode === 'pcb', vBox = document.getElementById('cir-v'), dutyBox = document.getElementById('cir-duty');
-  vBox?.addEventListener('input', () => { tools[onBoard ? 'cirBusV' : 'cirV'] = Number(vBox.value) || 5; });
+  vBox?.addEventListener('input', () => { if (onBoard) tools.cirBusV = Number(vBox.value) || null; else tools.cirV = Number(vBox.value) || 5; });
   dutyBox?.addEventListener('input', () => {
     tools[onBoard ? 'cirBusDuty' : 'cirDuty'] = Number(dutyBox.value);
     setText('cir-duty-v', `${dutyBox.value}%`);
   });
   // The board simulation limits both numbers. The field shows the number that is really used.
   if (onBoard) for (const [box, key] of [[vBox, 'cirBusV'], [dutyBox, 'cirBusDuty']]) box.addEventListener('change', () => {
-    box.value = tools[key] = Math.max(Number(box.min), Math.min(Number(box.max), tools[key]));
+    if (tools[key] !== null) box.value = tools[key] = Math.max(Number(box.min), Math.min(Number(box.max), tools[key]));
   });
   document.getElementById('cir-load')?.addEventListener('input', e => { tools.cirLoad = Number(e.target.value) || 0; });
   document.getElementById('cir-limit')?.addEventListener('input', e => { tools.cirLimit = Number(e.target.value) || 1500; });
@@ -1079,7 +1064,7 @@ function renderCircuitPanel(el) {
   onClick('cir-drive', () => runMotor(true));
   onClick('cir-pcb', async () => {
     const ran = cirInputs('pcb');
-    const answer = await runTool(T('基板の電源系統をシミュレート中', 'Simulating PCB power tree'), '/circuit/from-pcb', { supplyV: tools.cirBusV, loadDuty: tools.cirBusDuty });
+    const answer = await runTool(T('基板の電源系統をシミュレート中', 'Simulating PCB power tree'), '/circuit/from-pcb', { ...(tools.cirBusV !== null && { supplyV: tools.cirBusV }), loadDuty: tools.cirBusDuty });
     if (!answer?.ok) return;
     circuitDone('pcb', ran, answer);
     const m = answer.metrics, facts = [[m.v3v3AvgV, v => `V_3V3 ${v} V`], [m.avgCurrentMa, v => T(`平均 ${v} mA`, `${v} mA avg`)]].filter(([v]) => Number.isFinite(v)).map(([v, say]) => say(v));
@@ -1175,8 +1160,8 @@ function fwStateText() {
 function fwElectricalHtml(elec) {
   if (!elec || !elec.metrics) return `<div class="caption" style="margin:0">${T('書き込んで操作すると、ngspice 47 で電気の検査をします（3.3V の電圧低下・LED の電流・GPIO プルアップ）。', 'Flash &amp; interact to run live ngspice 47 electrical checks (3.3V brownout, LED mA, GPIO pull-up).')}</div>`;
   const m = elec.metrics;
-  const badge = elec.brownout || elec.verdict === 'fail' ? ['bad', elec.brownout ? T('電圧低下', 'BROWNOUT') : verdictText('fail')]
-    : elec.verdict === 'warn' ? ['half', verdictText('warn')] : ['good', verdictText('pass')];
+  const badge = elec.brownout ? ['bad', T('電圧低下', 'BROWNOUT')]
+    : [{ pass: 'good', warn: 'half' }[elec.verdict] || 'bad', verdictText(elec.verdict || 'fail')];
   const checks = (elec.checks || []).map(c => `<div class="cir-chk ${esc(c.status)}">${esc(c.label)}</div>`).join('');
   return `
     <div class="cir-head"><span class="state-pill ${badge[0]}">${badge[1]}</span><span class="pmat">${esc(elec.engine || 'ngspice 47')}</span></div>

@@ -1,9 +1,12 @@
 """Files intended for the workshop. Mesh coordinates in millimetres except GLB (m)."""
 
+from __future__ import annotations
+
 import csv
 import itertools
 import math
 import re
+import unicodedata
 from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -20,6 +23,7 @@ METHODS = {
     "buy": ("采购", "buy"),
     "reference": ("参照", "reference"),
 }
+FILAMENTS = {"pla", "petg", "tpu", "abs", "asa", "nylon", "resin"}
 
 
 def color(hex_):
@@ -178,6 +182,51 @@ def safe_cell(value):
     return "'" + s if s.lstrip().startswith(("=", "+", "-", "@")) else value
 
 
+def _shopping_key(label):
+    return " ".join(unicodedata.normalize("NFKC", label).casefold().split())
+
+
+def shopping_list(parts: list[dict], supplies: list | None = None) -> list[dict]:
+    """Group report parts in first-seen order. Supply text never implies a quantity."""
+    groups = {}
+    buy_labels = set()
+    for part in parts:
+        if part.get("process") != "buy":
+            continue
+        label = (part.get("label") or "").strip() or part["id"]
+        material = (part.get("material") or "").strip()
+        name, mat = _shopping_key(label), _shopping_key(material)
+        if mat in FILAMENTS:
+            mat = ""
+        key = (name, mat)
+        if key not in groups:
+            if mat and mat not in name:
+                label += f" ({material})"
+            groups[key] = {"label": label, "qty": 0, "ids": []}
+            buy_labels.update((name, _shopping_key(label)))
+        item = groups[key]
+        item["qty"] += int(part.get("qty", 1))
+        item["ids"].append(part["id"])
+
+    items = list(groups.values())
+    for item in items:
+        item["qty"] = f"×{item['qty']}"
+    extra = {}
+    for supply in supplies or ():
+        if isinstance(supply, dict):
+            label = (supply.get("label") or supply.get("name") or "").strip()
+            qty = supply.get("qty")
+        else:
+            label, qty = supply.strip(), None
+        name = _shopping_key(label)
+        if not name or name in buy_labels:
+            continue
+        item = extra.setdefault(name, {"label": label, "qty": "", "ids": []})
+        if qty is not None and not item["qty"]:
+            item["qty"] = str(qty).strip()
+    return items + list(extra.values())
+
+
 def dim(v):
     return " × ".join(f"{n:.2f}".rstrip("0").rstrip(".") for n in v)
 
@@ -208,6 +257,7 @@ def markdown(blocks):
 
 def documentation(folder, d, report):
     t = d.t
+    supplies = [item for item in shopping_list(report["parts"], d.supplies) if not item["ids"]]
     with (folder / "bom.csv").open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
@@ -248,6 +298,8 @@ def documentation(folder, d, report):
                 p.note,
             ]
             writer.writerow([safe_cell(value) for value in row])
+        for item in supplies:
+            writer.writerow(["", safe_cell(item["label"]), safe_cell(item["qty"]), "supply", *([""] * 10)])
     gap = t("　", "  ")
     lines = [
         f"# {d.title} · {report['version']}",
@@ -264,7 +316,7 @@ def documentation(folder, d, report):
             lines.append(
                 f"- **{p.label}** (`{p.id}`) × 1 · {' · '.join(filter(None, facts))}{gap}{p.note}"
             )
-    lines.extend(f"- {s}" for s in d.supplies)
+    lines.extend(f"- {s['label']}{gap}{s['qty']}".rstrip() for s in supplies)
     if report["beds"]:
         plates(lines, d, report, t)
     if any(p.process == "cut" for p in d.parts.values()):

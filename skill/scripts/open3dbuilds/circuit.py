@@ -12,6 +12,7 @@ Supports four workflows in T3 Build:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -81,6 +82,8 @@ MOTOR_PRESETS: dict[str, dict] = {
 }
 
 MAX_NETLIST_CHARS = 128 * 1024
+LAST_FILE = "circuit_sim.json"  # the last run of any kind
+POWER_FILE = "pcb_mfg/power.json"  # the last nominal run of the board: the evidence of pcb_gen.order_state
 MAX_POINTS = 180
 
 
@@ -137,6 +140,12 @@ def status(project: Path | None = None) -> dict:
         saved = load_result(proj)
         if saved:
             result["lastSim"] = saved
+        try:
+            board = board_result(proj)
+        except ValueError:
+            board = None  # pcb_gen.order_state reports the damaged file
+        if board:
+            result["boardSim"] = board
         cir = proj / "inputs" / "circuit.cir"
         if cir.is_file():
             text = cir.read_text(encoding="utf-8", errors="replace")
@@ -156,24 +165,70 @@ def _finite(name: str, value, low: float, high: float) -> float:
     return number
 
 
-def load_result(project: Path) -> dict | None:
-    path = Path(project) / "circuit_sim.json"
-    if not path.is_file():
-        return None
+def _read_result(path: Path) -> dict | None:
+    """A saved simulation, None without one. A damaged file raises ValueError."""
     try:
-        # Studio's JSON.parse rejects NaN and Infinity, so such a file is treated as absent.
-        data = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
+        text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise ValueError(f"Cannot read {path.name}: {exc}") from exc
+    # Studio's JSON.parse rejects NaN and Infinity, so such a file counts as damaged.
+    data = json.loads(text, parse_constant=_reject_constant)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name} is not a simulation result")
+    return data
+
+
+def load_result(project: Path) -> dict | None:
+    """The simulation that ran last, of any kind."""
+    try:
+        return _read_result(Path(project) / LAST_FILE)
+    except ValueError:
         return None
 
 
-def _save_result(project: Path, result: dict, *, filename="circuit_sim.json") -> Path:
-    proj = Path(project)
-    proj.mkdir(parents=True, exist_ok=True)
-    out = proj / filename
-    out.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+def board_result(project: Path) -> dict | None:
+    """The simulation of the project's board under nominal conditions, whatever ran after it."""
+    found = _read_result(Path(project) / POWER_FILE)
+    if found is None:
+        found = _read_result(Path(project) / LAST_FILE)  # projects from before power.json
+        if found is not None and (found.get("kind") != "pcb_power" or found.get("nominal") is False):
+            return None
+    return found
+
+
+def _save_result(project: Path, result: dict, *, filename=LAST_FILE) -> Path:
+    text = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
+    out = Path(project) / filename
+    easyeda._write(out, text)
     return out
+
+
+def _save_last(project: Path, result: dict) -> None:
+    """Save the run that the Circuit tab shows. Only a nominal run of the board also becomes its order evidence."""
+    power = Path(project) / POWER_FILE
+    if power.parent.is_dir():
+        keep = None
+        if not power.exists():
+            try:
+                keep = board_result(project)  # an older project has its only board result in the file replaced below
+            except ValueError:
+                pass
+        if result["kind"] == "pcb_power" and result["nominal"]:
+            before = keep
+            if power.exists():
+                try:
+                    before = _read_result(power)
+                except ValueError:
+                    before = None
+            # A run without the netlist of the pack must not replace evidence that has it, or that is of another board.
+            if result["boardSha256"] or before is None or (
+                    not before.get("boardSha256") and before.get("board") == result["board"]):
+                keep = result
+        if keep is not None:
+            _save_result(project, keep, filename=POWER_FILE)
+    _save_result(project, result)
 
 
 def _downsample(rows: list[list[float]], limit: int = MAX_POINTS) -> list[list[float]]:
@@ -497,7 +552,7 @@ quit
         inputs = proj / "inputs"
         inputs.mkdir(parents=True, exist_ok=True)
         (inputs / "circuit.cir").write_text(netlist, encoding="utf-8")
-        _save_result(proj, result)
+        _save_last(proj, result)
     return result
 
 
@@ -616,6 +671,7 @@ quit
 
 LDO_LABEL = re.compile(r"AMS1117|LM1117|AP2112|AP7361|ME6211|XC6206|RT9013|HT73\d\d|SPX3819|MIC5219|TLV7\d|LDO")
 DEFAULT_BUS_V = 5.0
+NOMINAL_DUTY = 65.0  # percent
 LOGIC_V = 3.3
 DISPLAY_A = 0.040  # typical small I2C/SPI display module
 GPIO_R_OHM = 25.0
@@ -666,23 +722,17 @@ def _read_json(path: Path):
         return None
 
 
-def _merge_rail_shorts(hazards: list[str]) -> list[str]:
+def _merge_rail_shorts(shorts: list[dict[str, str]]) -> list[dict[str, str]]:
     """Netlist, spec and preflight can list different pins on the same short."""
-    prefix = "Power rail short: "
-    groups = []
-    other = []
-    for message in dict.fromkeys(hazards):
-        if not message.startswith(prefix):
-            other.append(message)
-            continue
-        pins = dict.fromkeys(message[len(prefix):].split(", "))
+    groups: list[dict[str, str]] = []
+    for pins in shorts:
         # Require a shared pin so separate faults on identically named rails survive.
         for group in groups.copy():
             if group.keys() & pins.keys():
                 pins = {**group, **pins}
                 groups.remove(group)
         groups.append(pins)
-    return [prefix + ", ".join(pins) for pins in groups] + other
+    return groups
 
 
 def _load_wiring(proj: Path, spec: dict | None) -> dict | None:
@@ -690,7 +740,11 @@ def _load_wiring(proj: Path, spec: dict | None) -> dict | None:
     from . import pcb_gen  # pcb_gen imports this module
 
     mfg = proj / "pcb_mfg"
-    records = _read_json(mfg / "circuit.json")
+    try:
+        raw = (mfg / "circuit.json").read_bytes()
+        records = json.loads(raw)
+    except (OSError, ValueError):
+        return None
     if not isinstance(records, list):
         return None
     try:
@@ -714,16 +768,16 @@ def _load_wiring(proj: Path, spec: dict | None) -> dict | None:
                 pin = r["source_port_id"]
                 parts[pin.rsplit(".", 1)[0]]["pins"][r["pin_number"]] = {"label": r["name"], "net": nets[pin]}
 
-        hazards: list[str] = []
-        pcb_gen._check_rails(records, hazards)
-        hazards += [r["message"] for r in records if r.get("type") == "drc_warning"
-                    and r["message"].startswith(("Power rail short", "short circuit"))]
+        shorts = pcb_gen._rail_shorts(records)
+        # The engine reports overlapping copper only as text.
+        hazards = [r["message"] for r in records if r.get("type") == "drc_warning"
+                   and r["message"].startswith("short circuit")]
         board_spec = _read_json(mfg / "board_spec.json")
         extra: dict[str, dict] = {}
         if isinstance(board_spec, dict):
             extra = {c.get("name"): c for c in board_spec.get("components") or [] if c.get("type") != "hole"}
             if set(extra) == set(parts):
-                pcb_gen._check_rails(_spec_records(board_spec), hazards)
+                shorts += pcb_gen._rail_shorts(_spec_records(board_spec))
             else:
                 extra = {}
         connectors = {c.get("ref") for c in (spec or {}).get("connectors") or []}
@@ -740,11 +794,14 @@ def _load_wiring(proj: Path, spec: dict | None) -> dict | None:
             if part["ftype"] == "led" and not part["color"] and catalog and catalog[0] == "led":
                 part["color"] = catalog[1]
         report = _read_json(mfg / "preflight.json")
-        preflight = list(report.get("issues") or []) if isinstance(report, dict) else []
-        hazards += [i for i in preflight if str(i).startswith(("Power rail short", "drc_warning: short circuit"))
-                    and str(i).removeprefix("drc_warning: ") not in hazards]
-        return {"name": board["name"], "parts": parts, "hazards": _merge_rail_shorts(hazards),
-                "preflight": [str(i) for i in preflight]}
+        report = report if isinstance(report, dict) else {}
+        shorts += report.get("railShorts") or []
+        hazards = [pcb_gen._rail_short_text(pins) for pins in _merge_rail_shorts(shorts)] + hazards
+        # What preflight says beyond the shorts, which are hazards already.
+        known = {*map(pcb_gen._rail_short_text, shorts), *hazards}
+        preflight = [i for i in map(str, report.get("issues") or []) if i.removeprefix("drc_warning: ") not in known]
+        return {"name": board["name"], "parts": parts, "hazards": list(dict.fromkeys(hazards)),
+                "preflight": preflight, "boardSha256": hashlib.sha256(raw).hexdigest()}
     except (StopIteration, KeyError, TypeError, AttributeError, ValueError, IndexError, OSError) as exc:
         raise ValueError(f"Unreadable board netlist in {mfg}: {exc!r}. Run pcb generate again.") from exc
 
@@ -987,6 +1044,7 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
                                   "b": node(cathode, part["name"], 1)})
 
     drains = set()
+    switched = set()  # nets that a transistor connects to its supply or ground: whatever hangs on them is a load
     for part in by_kind["mosfet"]:
         gate, source, drain = (part["pins"][i]["net"] for i in (1, 2, 3))
         p_channel = part["pChannel"]
@@ -999,14 +1057,23 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
         model["elements"].append({"type": "SW", "ref": part["name"], "a": node(drain, part["name"], 3),
                                   "b": node(source, part["name"], 2), "state": state})
         drains.add(drain)
+        # A drain on the supply makes the source the output (high-side N-channel).
+        switched.add(source if drain in rail_v else drain)
         va, vb = volts_of(drain), volts_of(source)
         if state != "off" and va is not None and vb is not None and va != vb:
             model["hazards"].append(f"Power rail short: {part['name']} switches {va:g} V directly to {vb:g} V")
         if state == "pwm":
             model["assumptions"].append(f"{part['name']}: gate driven by an external PWM at the load duty")
 
+    # A series resistor does not separate a load from its switch. A rail or the ground does.
+    todo = switched = switched - ground - set(rail_v) - {0}
+    while todo:
+        todo = {n for net in todo for n in resistors.get(net, [])} - switched - ground - set(rail_v)
+        switched = switched | todo
+
     logic = output_rail or next((r for r in model["rails"] if r["logic"]), None)
     powered_headers = {}
+    unmodeled = []  # headers of loads behind a transistor, which can never be the supply input
     for part in by_kind["simple_pin_header"]:
         ref = part["name"]
         pins = [part["pins"][i] for i in sorted(part["pins"])]
@@ -1027,6 +1094,8 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
             continue
         rail = next((n for n in nets if n in rail_v), None)
         if rail is None or not ground.intersection(nets):
+            if switched.intersection(nets):
+                unmodeled.append(ref)
             continue
         if re.search(r"TFT|OLED|LCD|DISP", ref.upper()):
             model["elements"].append({"type": "R", "ref": ref, "a": node(rail), "b": "0",
@@ -1043,8 +1112,9 @@ def _wired_model(wiring: dict, supply_v: float | None) -> dict:
     if supply:
         model["assumptions"].append(f"{supply}: assumed board supply input")
         del powered_headers[supply]
-    if powered_headers:
-        note = (f"{', '.join(powered_headers)}: external connector loads not modeled — "
+    unmodeled = [*powered_headers, *unmodeled]
+    if unmodeled:
+        note = (f"{', '.join(unmodeled)}: external connector loads not modeled — "
                 "add external current to supply budget")
         model["assumptions"].append(note)
         model["checks"].append({"id": "unmodeled_connector", "status": "warn", "label": note})
@@ -1196,11 +1266,13 @@ def _stub_netlist(title: str, note: str, volts: float, short: bool) -> str:
         "set wr_vecnames", "tran 25u 10m 0 25u", "wrdata pcb_wave.dat v(rail) i(Vsrc)", "quit", ".endc", ".end", ""])
 
 
-def simulate_pcb_power_tree(project: Path, *, supply_v: float | None = None, load_duty: float = 65.0) -> dict:
-    """Simulate the power tree of the project's board.
+def simulate_pcb_power_tree(project: Path, *, supply_v: float | None = None,
+                            load_duty: float = NOMINAL_DUTY) -> dict:
+    """Simulate the power tree of the project's board, by default at the voltage its rails are named after.
 
     A board generated here is modelled from its own netlist, and a short fails it without
-    simulating. Any other board gets a generic model that can never pass.
+    simulating. Any other board gets a generic model that can never pass. Only a run under
+    nominal conditions decides about ordering, so trying out voltages and loads is free.
     """
     if supply_v is not None:
         supply_v = _finite("supply_v", supply_v, 3.0, 20.0)
@@ -1220,11 +1292,18 @@ def simulate_pcb_power_tree(project: Path, *, supply_v: float | None = None, loa
     board_name = wiring["name"] if wiring else (spec.get("source", {}).get("board")
                                                 or spec.get("source", {}).get("file") or proj.name)
     title = re.sub(r"[^ -~]", "?", str(board_name))
-    model = _wired_model(wiring, supply_v) if wiring else _generic_model(refs, supply_v)
+
+    def model_at(volts):
+        return _wired_model(wiring, volts) if wiring else _generic_model(refs, volts)
+
+    model = model_at(supply_v)
+    rated = model if supply_v is None else model_at(None)
+    # Asking for the voltage that the board has anyway gives the same model, and is no experiment.
+    # Neither is a short: it fails the board at every voltage and load.
+    nominal = (duty == NOMINAL_DUTY and model == rated) or bool(model["hazards"] and rated["hazards"])
 
     if wiring:
-        other = [i for i in wiring["preflight"]
-                 if not any(h in i for h in model["hazards"]) and not i.startswith("Power rail short")]
+        other = wiring["preflight"]
         if other:
             model["checks"].append({
                 "id": "preflight", "status": "warn",
@@ -1240,6 +1319,8 @@ def simulate_pcb_power_tree(project: Path, *, supply_v: float | None = None, loa
         "kind": "pcb_power",
         "engine": ngspice_version(),
         "board": board_name,
+        "boardSha256": wiring["boardSha256"] if wiring else None,
+        "nominal": nominal,
         "detected": {
             "wiring": "board-netlist" if wiring else "unverified",
             "components": len(wiring["parts"]) if wiring else len(comps),
@@ -1253,7 +1334,7 @@ def simulate_pcb_power_tree(project: Path, *, supply_v: float | None = None, loa
             "audioAmp": any("AMP" in r or "SPK" in r or "MAX983" in label for r, label in refs),
             "ldo": model["ldo"] is not None,
         },
-        "params": {"supplyV": round(nominal_v, 2), "loadDuty": round(duty, 1)},
+        "params": {"supplyV": round(nominal_v, 2), "supplyAuto": supply_v is None, "loadDuty": round(duty, 1)},
         "assumptions": model["assumptions"],
     }
     dash = "—"  # shown by Studio as is, for rails this board does not have
@@ -1271,7 +1352,7 @@ def simulate_pcb_power_tree(project: Path, *, supply_v: float | None = None, loa
         inputs = proj / "inputs"
         inputs.mkdir(parents=True, exist_ok=True)
         (inputs / "circuit.cir").write_text(netlist, encoding="utf-8")
-        _save_result(proj, result)
+        _save_last(proj, result)
         return result
 
     if model["hazards"]:
@@ -1510,7 +1591,7 @@ quit
         inputs = proj / "inputs"
         inputs.mkdir(parents=True, exist_ok=True)
         (inputs / "circuit.cir").write_text(wrapped, encoding="utf-8")
-        _save_result(proj, result)
+        _save_last(proj, result)
     return result
 
 
@@ -1537,8 +1618,8 @@ def main(argv: list[str]) -> dict:
 
     p_pcb = sub.add_parser("from-pcb", help="Simulate the SPICE power tree of the project's board")
     p_pcb.add_argument("project", type=Path)
-    p_pcb.add_argument("--supply-v", type=float, default=None)
-    p_pcb.add_argument("--load-duty", type=float, default=65.0)
+    p_pcb.add_argument("--supply-v", type=float, default=None, help="Default: the voltage the board's rails are named after")
+    p_pcb.add_argument("--load-duty", type=float, default=NOMINAL_DUTY)
 
     p_net = sub.add_parser("netlist", help="Run a custom .cir SPICE netlist file")
     p_net.add_argument("project", type=Path)
@@ -1561,7 +1642,10 @@ def main(argv: list[str]) -> dict:
             duration_ms=args.duration_ms,
         )
     if args.sub == "from-pcb":
-        return simulate_pcb_power_tree(args.project, supply_v=args.supply_v, load_duty=args.load_duty)
+        from . import pcb_gen
+
+        result = simulate_pcb_power_tree(args.project, supply_v=args.supply_v, load_duty=args.load_duty)
+        return {**result, "order": pcb_gen.order_state(args.project)}
     code = args.file.read_text(encoding="utf-8", errors="replace")
     return simulate_custom_netlist(args.project, code, probes=args.probe or None)
 

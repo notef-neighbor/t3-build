@@ -88,6 +88,8 @@ For `dip` and `pinheader`, `drillMm` defaults to 1.0 and `padDiameterMm` to 1.7.
 
 Set `"dnp": true` to keep a hand-fitted part on the board while omitting it from the JLCPCB BOM and placement files. Generation lists these designators in `dnpParts`. Set `"allowOverlap": true` on a component only for intentional body overlap, such as a capacitor under a socket. Copper checks still apply. Switching board names preserves the previous spec as `pcb_mfg/board_spec.json.bak-<timestamp>`.
 
+`circuit from-pcb` auto-detects the board's nominal supply rail voltage when `--supply-v` / `supply_v` is omitted (across CLI, HTTP, and MCP). Nominal board power results are bound to the board's `boardSha256` in `pcb_mfg/power.json`, and `pcb_gen.order_state()` produces the single canonical `order` object returned by CLI, MCP, Studio HTTP endpoints (including `/easyeda/*`), and offline HTML. Motor/custom-netlist/firmware runs and exploratory voltage/load sweeps never overwrite or clear a nominal board power failure.
+
 ### Virtual firmware
 
 | Command | Options | MCP tool |

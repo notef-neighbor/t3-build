@@ -21,11 +21,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, unquote
 
+from . import pcb_gen
 from .live import Live, read_json, remove, running, write_private
-from .pcb_gen import _PACK_INPUTS
+from .pcb_gen import _PACK_INPUTS, ORDER_FILES
 from .pipeline import versions
-from .studio_tools import Tools, artifact, board_summary, circuit_summary
-from .t3_preview import _order_download, render_html
+from .studio_tools import Tools, artifact
+from .t3_preview import render_html
 
 MAX_BODY = 64 * 1024
 MAX_DISCARD = 200 * 2**20
@@ -45,6 +46,7 @@ PAGE_SOURCES = (
     "inputs/sculta_source.sculta",
     "inputs/sculta_model.sculta",
     "pcb_mfg/preflight.json",
+    "pcb_mfg/power.json",
     *("pcb_mfg/" + name for name in _PACK_INPUTS),
 )
 INLINE_TYPES = {".png": "image/png", ".svg": "image/svg+xml"}
@@ -422,22 +424,10 @@ def make_handler(live: Live, pages: Pages, physics: Physics, status: Status, too
             mime = INLINE_TYPES.get(target.suffix.lower())
             if not mime:
                 filename = None
-                if name.lstrip("/") == "pcb_mfg/jlcpcb_order_pack.zip":
-                    try:
-                        from .pcb_gen import mfg_summary
-
-                        pcb = board_summary(pages.project)
-                        mfg = (pcb or {}).get("mfg") or mfg_summary(pages.project)
-                        info = _order_download(
-                            pcb,
-                            mfg,
-                            circuit_summary(pages.project),
-                            "en",
-                        )
-                        if info.get("circuitFailed"):
-                            filename = "INSPECT_ONLY_DO_NOT_ORDER_jlcpcb.zip"
-                    except Exception:
-                        pass
+                if name.lstrip("/").startswith("pcb_mfg/"):
+                    # The file system may ignore case, so other spellings reach the same file.
+                    key = {file: key for key, file in ORDER_FILES.items()}.get(target.name.lower())
+                    filename = key and pcb_gen.order_state(pages.project)["download"][key]
                 return self.attach(target, filename)
             # An SVG opened on its own could otherwise run scripts with the rights of this page.
             policy = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"

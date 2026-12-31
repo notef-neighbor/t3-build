@@ -22,7 +22,6 @@ from .live import Live, locked, patient, swap
 from .printers import updated
 
 ROOT = Path(__file__).resolve().parents[2]
-VIEWER = ROOT / "assets" / "viewer"
 
 
 def dumps(data, pretty=False):
@@ -259,6 +258,7 @@ def render(source, work, version, settings, parent, asked=()):
         "schema": 1,
         "engineVersion": __version__,
         "machine": d.machine,
+        "printHints": d.print_hints,
         "printWarnings": d.warnings,
         "version": version,
         "revision": uuid.uuid4().hex[:16],

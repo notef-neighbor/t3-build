@@ -358,6 +358,13 @@ _GERBER_FILES = {
 }
 _PACK_INPUTS += tuple("gerbers/" + name for name in sorted(_GERBER_FILES))
 
+# Every file in pcb_mfg/ that a board house accepts, and the name it is saved under when it must not be sent.
+ORDER_FILES = {"jlcpcbOrderPack": "jlcpcb_order_pack.zip", "gerbersZip": "gerbers.zip",
+               "bomCsv": "bom_jlcpcb.csv", "cplCsv": "cpl_jlcpcb.csv"}
+_INSPECT = "INSPECT_ONLY_DO_NOT_ORDER_"
+_INSPECT_FILES = {**{key: _INSPECT + name for key, name in ORDER_FILES.items()},
+                  "jlcpcbOrderPack": _INSPECT + "jlcpcb.zip"}
+
 
 def _pack_stats(mfg: Path) -> dict:
     return {name: (mfg / name).stat() for name in _PACK_INPUTS}
@@ -433,7 +440,8 @@ def _rail(label):
     return "supply" if supply and not negative else None
 
 
-def _check_rails(records, issues):
+def _rail_shorts(records) -> list[dict[str, str]]:
+    """{pin: label} of every rail pin on each net that joins two different rails."""
     # Reconstruct connectivity independently of the selected net name and
     # native warnings, including older exports without source_net records.
     parents = {}
@@ -467,11 +475,21 @@ def _check_rails(records, issues):
             pin, label = item["source_port_id"], item["name"]
             role = _rail(label)
             if role is not None:
-                groups[root(pin)].append((role, f"{pin} ({label})"))
+                groups[root(pin)].append((role, pin, label))
+    shorts = []
     for pins in groups.values():
-        roles = {role for role, _ in pins}
+        roles = {role for role, _, _ in pins}
         if (0 in roles and len(roles) > 1) or len(roles - {"supply"}) > 1:
-            issues.append("Power rail short: " + ", ".join(pin for _, pin in pins))
+            shorts.append({pin: label for _, pin, label in pins})
+    return shorts
+
+
+def _rail_short_text(pins: dict[str, str]) -> str:
+    return "Power rail short: " + ", ".join(f"{pin} ({label})" for pin, label in pins.items())
+
+
+def _check_rails(records, issues):
+    issues.extend(map(_rail_short_text, _rail_shorts(records)))
 
 
 # Tolerance, voltage, power and dielectric notes that may follow a nominal value.
@@ -667,6 +685,7 @@ def preflight(project: Path) -> dict:
     bom_rows = []
     unverified = []
     dnp = []
+    rail_shorts = []
     try:
         with (mfg / "bom_jlcpcb.csv").open(encoding="utf-8-sig", newline="") as f:
             bom_rows = list(csv.DictReader(f, strict=True))
@@ -697,7 +716,8 @@ def preflight(project: Path) -> dict:
             raise ValueError("expected an array of circuit elements")
         _check_placements(placements, records, issues)
         _check_fab_limits(records, issues)
-        _check_rails(records, issues)
+        rail_shorts = _rail_shorts(records)
+        issues.extend(map(_rail_short_text, rail_shorts))
         unverified = _check_supplier_parts(bom_rows, records, issues)
         pins = {**_HEADER_PINS, **_IC_PINS}
         components = [x for x in records if x.get("type") == "source_component"]
@@ -775,6 +795,7 @@ def preflight(project: Path) -> dict:
         issues.append(f"Incomplete manufacturing pack: {exc}")
 
     report = {"version": 5, "ok": not issues, "packReady": not issues, "issues": issues, "dnpParts": dnp,
+              "railShorts": rail_shorts,
               "unverifiedParts": unverified, "sha256": hashes,
               "mtimeNs": {name: s.st_mtime_ns for name, s in stats.items()},
               "size": {name: s.st_size for name, s in stats.items()}}
@@ -812,6 +833,115 @@ def _read_preflight(mfg: Path) -> tuple[bool, list]:
         return True, []
     except (OSError, ValueError, KeyError, TypeError, AttributeError, csv.Error):
         return False, ["Missing or invalid preflight report or manufacturing files"]
+
+
+_ORDER_TEXT = {
+    "absent": {
+        "label": {"ja": "製造データなし", "en": "No order pack"},
+        "desc": {"ja": "PCB タブで製造データを生成してください", "en": "Generate the manufacturing files in the PCB tab"},
+        "badge": {"ja": "製造データなし", "en": "No order pack"},
+    },
+    "circuit_failed": {
+        "label": {"ja": "⚠️ 回路エラー — 通電・発注禁止（調査用 ZIP）", "en": "⚠️ Circuit Fail — Do not order (Inspect ZIP)"},
+        "desc": {"ja": "回路シミュレーションで異常が見つかりました。通電・発注しないでください",
+                 "en": "Electrical simulation failed — do not power or order this board"},
+        "badge": {"ja": "回路エラー — 通電・発注禁止", "en": "Circuit Fail — Do not order"},
+    },
+    "preflight_failed": {
+        "label": {"ja": "⚠️ 基板チェック未通過 — 確認用 ZIP", "en": "⚠️ DRC/Preflight Fail — Inspect ZIP only"},
+        "desc": {"ja": "製造データの検査に通っていません。確認だけに使い、発注しないでください",
+                 "en": "The manufacturing files did not pass the check — inspect only, do not order"},
+        "badge": {"ja": "DRC/BOM を確認", "en": "Review DRC/BOM"},
+    },
+    "unverified": {
+        "label": {"ja": "JLCPCB Order Pack (ZIP) — 回路は未検証", "en": "JLCPCB Order Pack (ZIP) — circuit unverified"},
+        "desc": {"ja": "定格の回路シミュレーションがまだありません。発注の前に回路タブで実行してください（電源は自動、負荷 65%）",
+                 "en": "No nominal circuit simulation of this board yet. Run it in the Circuit tab before you order (Auto supply, 65% load)"},
+        "badge": {"ja": "発注準備OK（回路は未検証）", "en": "Pack Ready — circuit unverified"},
+    },
+    "ready": {
+        "label": {"ja": "JLCPCB Order Pack (ZIP)", "en": "JLCPCB Order Pack (ZIP)"},
+        "desc": {"ja": "JLCPCB 用の Gerber・LCSC BOM・実装位置 CPL・KiCad プロジェクト",
+                 "en": "Gerbers, LCSC BOM, Pick & Place CPL & KiCad project"},
+        "badge": {"ja": "発注準備OK", "en": "Pack Ready"},
+    },
+}
+_SHORT_DESC = {"ja": "電源が短絡しています。通電・発注しないでください",
+               "en": "SHORT CIRCUIT — do not power or order this board"}
+
+
+def _order_answer(state, reasons=(), *, shorted=False, board_sha=None) -> dict:
+    blocked = state in ("circuit_failed", "preflight_failed")
+    text = _ORDER_TEXT[state]
+    return {
+        "state": state,
+        "blocked": blocked,
+        "shorted": shorted,
+        "reasons": list(reasons),
+        "label": dict(text["label"]),
+        "desc": dict(_SHORT_DESC if shorted else text["desc"]),
+        "badge": dict(text["badge"]),
+        "download": dict(_INSPECT_FILES if blocked else ORDER_FILES),
+        "boardSha256": board_sha,
+    }
+
+
+def _sim_covers_pack(proj: Path, sim: dict, board_sha: str | None) -> bool:
+    """Whether a saved simulation speaks about the board in pcb_mfg."""
+    if sim.get("boardSha256"):
+        return sim["boardSha256"] == board_sha
+    # Results without a hash (older projects, boards without a netlist) only name their board. The imported
+    # board and the KiCad file in the pack may have different names.
+    source = (easyeda._load_spec(proj) or {}).get("source") or {}
+    kicad = sorted((proj / "pcb_mfg" / "kicad").glob("*.kicad_pcb"), key=lambda p: p.stat().st_mtime_ns)
+    names = {name for name in (source.get("board") or source.get("file"), kicad[-1].stem if kicad else None) if name}
+    if not sim.get("board") or not names:
+        return sim["verdict"] == "fail"
+    return sim["board"] in names
+
+
+def _order_state(proj: Path) -> dict:
+    mfg = proj / "pcb_mfg"
+    if not any((mfg / name).is_file() for name in ORDER_FILES.values()):
+        return _order_answer("absent")
+    netlist = mfg / "circuit.json"
+    board_sha = hashlib.sha256(netlist.read_bytes()).hexdigest() if netlist.is_file() else None
+
+    sim = circuit_mod.board_result(proj)
+    if sim is not None and sim.get("verdict") not in ("pass", "warn", "fail"):
+        raise ValueError(f"Unknown verdict {sim.get('verdict')!r} in the saved board simulation")
+    covers = sim is not None and _sim_covers_pack(proj, sim, board_sha)
+    faults = []
+    if covers and sim["verdict"] == "fail":
+        faults = [{"source": "circuit", "code": str(c.get("id")), "text": str(c.get("label"))}
+                  for c in sim.get("checks") or [] if c.get("status") == "fail"]
+        faults = faults or [{"source": "circuit", "code": "circuit", "text": "Electrical simulation failed"}]
+    passed, issues = _read_preflight(mfg)
+    reasons = faults + [{"source": "preflight", "code": "preflight", "text": str(issue)} for issue in issues]
+    if faults:
+        shorted = any(fault["code"] == "power_short" for fault in faults)
+        return _order_answer("circuit_failed", reasons, shorted=shorted, board_sha=board_sha)
+    if passed is not True:
+        return _order_answer("preflight_failed", reasons, board_sha=board_sha)
+    if not covers or (sim.get("detected") or {}).get("wiring") == "unverified":
+        code, text = (("simulation_missing", "No nominal circuit simulation of this board") if sim is None else
+                      ("simulation_stale", "The saved circuit simulation is of another board or netlist") if not covers else
+                      ("wiring_unverified", "The simulation did not check the wiring of this board"))
+        return _order_answer("unverified", [{"source": "simulation", "code": code, "text": text}], board_sha=board_sha)
+    return _order_answer("ready", board_sha=board_sha)
+
+
+def order_state(project: Path) -> dict:
+    """May the files in pcb_mfg be ordered? The only place that decides it: every page, route and command shows this.
+
+    `reasons` are {source: circuit | preflight | simulation, code, text}. A check that cannot be completed blocks.
+    """
+    try:
+        return _order_state(Path(project).resolve())
+    except Exception as exc:
+        return _order_answer("preflight_failed", [{
+            "source": "preflight", "code": "order_check_error",
+            "text": f"The order check could not be completed ({type(exc).__name__}: {exc})"[:400]}])
 
 
 # Estimated maximum Z envelopes in mm. X/Y come from the rotated KiCad
@@ -1023,6 +1153,7 @@ def generate_pcb(
         **({"enclosureSkipped": enclosure_skipped} if enclosure_skipped else {}),
         "circuitSim": {key: sim_result.get(key) for key in ("ok", "verdict", "metrics", "checks", "error")
                        if key in sim_result} if isinstance(sim_result, dict) else None,
+        "order": order_state(proj),
     }
 
 
@@ -1089,6 +1220,7 @@ def main(argv: list[str]) -> dict:
         res = status()
         if args.project:
             res["project"] = mfg_summary(args.project)
+            res["order"] = order_state(args.project)
         return res
     spec = None
     if args.spec_file:

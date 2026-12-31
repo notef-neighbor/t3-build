@@ -452,13 +452,17 @@ TOOLS = [
         "name": "open3dbuilds_circuit_from_pcb",
         "description": (
             "Auto-synthesize and simulate a real ngspice SPICE power-tree netlist from the project's "
-            "imported EasyEDA/KiCad board (pcb_spec.json): verifies 5V USB bus, 3.3V LDO rail, inrush, and thermal loss."
+            "imported EasyEDA/KiCad board (pcb_spec.json): verifies the supply and 3.3V rails, inrush, and thermal loss. "
+            "`order` says whether the board may be ordered; only a run with neither option decides about it."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project": {"type": "string"},
-                "supply_v": {"type": "number", "default": 5.0},
+                "supply_v": {
+                    "type": "number",
+                    "description": "Leave out to use the voltage that the board's own rails are named after.",
+                },
                 "load_duty": {"type": "number", "default": 65.0},
             },
             "required": ["project"],

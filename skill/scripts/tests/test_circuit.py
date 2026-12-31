@@ -179,6 +179,166 @@ class CircuitTest(unittest.TestCase):
         self.assertIn(check["label"], result["assumptions"])
         self.assertEqual(set(check["label"].split(":")[0].split(", ")), {"CN_PAN", "HDR_TILT"})
 
+    def light(self, *, ref="J_LIGHT", series=False, supply="5V"):
+        """5 V to an external lamp, whose return goes through a MOSFET (Round 17 #42)."""
+        parts = [("J_PWR", "pinheader", dict(pinCount=3, lcsc="C5116482", pinLabels=[supply, "GND", "PWM"])),
+                 (ref, "pinheader", dict(pinCount=2, lcsc="C124375", pinLabels=["L_POS", "L_NEG"])),
+                 ("Q1", "mosfet", dict(footprint="sot23", lcsc="C20917"))]
+        wires = [("J_PWR.pin1", f"{ref}.pin1"), ("Q1.source", "J_PWR.pin2"), ("Q1.gate", "J_PWR.pin3")]
+        if series:
+            parts.append(("R1", "resistor", dict(value="10", lcsc="C2")))
+            wires += [(f"{ref}.pin2", "R1.pin1"), ("R1.pin2", "Q1.drain")]
+        else:
+            wires.append((f"{ref}.pin2", "Q1.drain"))
+        self.bare_board(parts, wires)
+        return circuit.simulate_pcb_power_tree(self.project)
+
+    def test_switched_connector_without_a_load_model_never_passes(self):
+        for case in ({}, {"series": True}, {"ref": "CN1"}, {"ref": "J_LCD_BL"}):
+            with self.subTest(**case):
+                result = self.light(**case)
+                self.assertEqual(result["verdict"], "warn", result["checks"])
+                check, = [c for c in result["checks"] if c["id"] == "unmodeled_connector"]
+                self.assertEqual(check["status"], "warn")
+                self.assertTrue(check["label"].startswith(case.get("ref", "J_LIGHT") + ": "), check["label"])
+                self.assertIn(check["label"], result["assumptions"])
+                self.assertIn("J_PWR: assumed board supply input", result["assumptions"])
+                self.assertTrue(any(c["label"].startswith("Modeled supply draw") for c in result["checks"]))
+        # A motor has a model, so the same wiring says nothing about unknown loads.
+        self.assertNotIn("unmodeled_connector", [c["id"] for c in self.light(ref="J_MOTOR")["checks"]])
+
+    def test_lamp_made_from_the_motor_template_warns(self):
+        spec = copy.deepcopy(pcb_gen.BOARD_TEMPLATES["pwm_motor_controller"])
+        part = next(c for c in spec["components"] if c["name"] == "J_MOTOR")
+        part.update(name="J_LIGHT", pinLabels=["L_POS", "L_NEG"])
+        spec["traces"] = [{k: v.replace("J_MOTOR", "J_LIGHT") for k, v in t.items()} for t in spec["traces"]]
+        self.board(spec)
+        result = circuit.simulate_pcb_power_tree(self.project)
+        self.assertEqual(result["verdict"], "warn")
+        self.assertIn("J_LIGHT: external connector loads not modeled", str(result["assumptions"]))
+
+    def order(self):
+        return pcb_gen.order_state(self.project)
+
+    def failing_board(self):
+        """Its 33 ohm resistor burns at 5 V: a fault that only the simulation finds."""
+        self.bare_board([("J1", "pinheader", {"pinCount": 2, "pinLabels": ["5V", "GND"], "lcsc": "C124375"}),
+                         ("R1", "resistor", {"value": "33", "lcsc": "C2"})],
+                        [("J1.pin1", "R1.pin1"), ("R1.pin2", "J1.pin2")])
+
+    def assert_blocked(self):
+        order = self.order()
+        self.assertEqual(order["state"], "circuit_failed", order["reasons"])
+        self.assertTrue(order["blocked"])
+        for name in order["download"].values():
+            self.assertTrue(name.startswith("INSPECT_ONLY_DO_NOT_ORDER_"), name)
+
+    def other_runs(self):
+        return {
+            "motor": lambda: circuit.simulate_motor_driver(self.project),
+            "netlist": lambda: circuit.simulate_custom_netlist(self.project, "* rc\nV1 a 0 5\nR1 a 0 1k\n.end\n"),
+            "firmware": lambda: circuit.simulate_gadget_electrical(self.project),
+            "low voltage": lambda: circuit.simulate_pcb_power_tree(self.project, supply_v=3.0),
+            "no load": lambda: circuit.simulate_pcb_power_tree(self.project, load_duty=0),
+        }
+
+    def test_board_failure_survives_every_later_run(self):
+        self.failing_board()
+        self.assertEqual(self.order()["state"], "unverified")
+        self.assertEqual(circuit.simulate_pcb_power_tree(self.project)["verdict"], "fail")
+        self.assert_blocked()
+        for label, run in [*self.other_runs().items(), *reversed(self.other_runs().items())]:
+            with self.subTest(label):
+                run()
+                self.assert_blocked()
+        self.assertEqual(circuit.status(self.project)["boardSim"]["verdict"], "fail")
+
+    def test_failure_of_an_older_project_survives_every_later_run(self):
+        """There the only result of the board is in the file that every run replaces."""
+        self.failing_board()
+        old = circuit.simulate_pcb_power_tree(self.project)
+        for key in ("boardSha256", "nominal"):
+            del old[key]
+        for label, run in self.other_runs().items():
+            with self.subTest(label):
+                (self.project / circuit.POWER_FILE).unlink(missing_ok=True)
+                (self.project / "circuit_sim.json").write_text(json.dumps(old))
+                self.assert_blocked()
+                run()
+                self.assert_blocked()
+
+    def test_trying_out_a_voltage_does_not_block_a_good_board(self):
+        self.board(template="smart_pocket_gadget")
+        circuit.simulate_pcb_power_tree(self.project, supply_v=20)
+        self.assertEqual(self.order()["state"], "unverified")
+        circuit.simulate_pcb_power_tree(self.project)
+        self.assertEqual(self.order()["state"], "ready")
+        tried = circuit.simulate_pcb_power_tree(self.project, supply_v=5)
+        self.assertEqual((tried["verdict"], tried["nominal"]), ("fail", False))
+        self.assertEqual(self.order()["state"], "ready")
+        # The rated voltage is no experiment, even if somebody typed it.
+        self.assertTrue(circuit.simulate_pcb_power_tree(self.project, supply_v=3.3)["nominal"])
+
+    def test_short_found_while_trying_out_a_voltage_blocks(self):
+        """A 0 ohm link passes preflight, and no voltage or load makes it safe."""
+        self.bare_board([("J1", "pinheader", {"pinCount": 2, "pinLabels": ["5V", "GND"], "lcsc": "C124375"}),
+                         ("R1", "resistor", {"value": "0", "lcsc": "C2"})],
+                        [("J1.pin1", "R1.pin1"), ("R1.pin2", "J1.pin2")])
+        self.assertEqual(self.order()["state"], "unverified")
+        circuit.simulate_pcb_power_tree(self.project, supply_v=9, load_duty=10)
+        self.assert_blocked()
+        self.assertTrue(self.order()["shorted"])
+
+    def test_result_belongs_to_one_exact_netlist(self):
+        netlist = self.project / "pcb_mfg/circuit.json"
+        for make, before in ((lambda: self.board(template="sensor_breakout"), "ready"), (self.failing_board, "circuit_failed")):
+            with self.subTest(before):
+                make()
+                circuit.simulate_pcb_power_tree(self.project)
+                self.assertEqual(self.order()["state"], before)
+                sha = self.order()["boardSha256"]
+                self.assertEqual(json.loads((self.project / circuit.POWER_FILE).read_text())["boardSha256"], sha)
+                netlist.write_bytes(netlist.read_bytes() + b" ")
+                self.assertEqual(self.order()["state"], "preflight_failed")
+                pcb_gen.preflight(self.project)
+                order = self.order()
+                self.assertEqual((order["state"], order["blocked"]), ("unverified", False))
+                self.assertEqual(order["reasons"][0]["code"], "simulation_stale")
+                self.assertNotEqual(order["boardSha256"], sha)
+
+    def test_every_entry_point_gives_the_same_voltage_and_verdict(self):
+        import mcp_server
+
+        for template in ("smart_pocket_gadget", "pwm_motor_controller"):
+            with self.subTest(template):
+                made = pcb_gen.generate_pcb(self.project, template=template, enclosure=False)
+                saved = circuit.board_result(self.project)
+                expected = saved["params"], saved["verdict"], made["order"]
+                self.assertEqual(expected[0]["supplyV"], 3.3 if template == "smart_pocket_gadget" else 5.0)
+                self.assertEqual((expected[1], made["order"]["state"]), ("pass", "ready"))
+                self.assertEqual(made["circuitSim"]["verdict"], "pass")
+                cli = json.loads(subprocess.check_output(
+                    [sys.executable, str(SCRIPTS / "cli.py"), "circuit", "from-pcb", str(self.project)], text=True))
+                code, http = Tools(self.project, Live(self.project)).run("/circuit/from-pcb", {})
+                self.assertEqual(code, 200)
+                answer = mcp_server._dispatch("open3dbuilds_circuit_from_pcb", {"project": str(self.project)})
+                mcp = json.loads(answer["content"][0]["text"])
+                for name, res in (("cli", cli), ("http", http), ("mcp", mcp)):
+                    with self.subTest(name):
+                        self.assertEqual((res["params"], res["verdict"], res["order"]), expected)
+        schema = next(t for t in mcp_server.TOOLS if t["name"] == "open3dbuilds_circuit_from_pcb")["inputSchema"]
+        self.assertNotIn("default", schema["properties"]["supply_v"])
+
+    def test_board_and_circuit_routes_carry_the_order(self):
+        self.failing_board()
+        tools = Tools(self.project, Live(self.project))
+        self.assertEqual(tools.run("/circuit/from-pcb", {})[1]["order"]["state"], "circuit_failed")
+        for path in ("/circuit/status", "/pcb/status", "/easyeda/status"):
+            self.assertEqual(tools.report(path)[1]["order"], self.order(), path)
+        self.assertEqual(tools.run("/circuit/simulate", {})[1]["order"]["state"], "circuit_failed")
+        code, refused = tools.run("/circuit/netlist", {})
+        self.assertEqual((code, refused["order"]["state"]), (400, "circuit_failed"))
+
     def test_named_rail_overvoltage_uses_simulated_voltage(self):
         for label, supply, warn in (("5V", 6, False), ("5V", 12, True), ("VBUS", 12, False),
                                     ("3V3", 5, True), ("3.3V", 5, True), ("1V8", 3, True),
@@ -198,10 +358,24 @@ class CircuitTest(unittest.TestCase):
                     self.assertNotEqual(result["verdict"], "pass")
 
     def test_short_pin_lists_merge_without_hiding_independent_shorts(self):
-        full = "Power rail short: U1.4 (GND), J_PWR.1 (5V), J_PWR.2 (GND)"
-        partial = "Power rail short: J_PWR.1 (5V), J_PWR.2 (GND)"
-        separate = "Power rail short: J2.1 (5V), J2.2 (GND)"
+        full = {"U1.4": "GND", "J_PWR.1": "5V", "J_PWR.2": "GND"}
+        partial = {"J_PWR.1": "5V", "J_PWR.2": "GND"}
+        separate = {"J2.1": "5V", "J2.2": "GND"}
         self.assertCountEqual(circuit._merge_rail_shorts([full, partial, separate]), [full, separate])
+        self.assertEqual(pcb_gen._rail_short_text(partial), "Power rail short: J_PWR.1 (5V), J_PWR.2 (GND)")
+
+    def test_rail_short_is_reported_once_and_keeps_its_words(self):
+        spec = copy.deepcopy(pcb_gen.BOARD_TEMPLATES["sensor_breakout"])
+        spec["components"][0]["pinLabels"][:2] = ["5V", "GND"]
+        spec["traces"].append({"from": ".J_I2C > .pin1", "to": ".J_I2C > .pin2"})
+        made = self.board(spec)
+        text = "Power rail short: J_I2C.1 (5V), J_I2C.2 (GND)"
+        self.assertIn(text, made["preflightIssues"])
+        report = json.loads((self.project / "pcb_mfg/preflight.json").read_text())
+        self.assertEqual(report["railShorts"], [{"J_I2C.1": "5V", "J_I2C.2": "GND"}])
+        checks = circuit.simulate_pcb_power_tree(self.project)["checks"]
+        self.assertEqual([c["label"] for c in checks if "Power rail short" in c["label"]],
+                         [f"SHORT CIRCUIT — do not power this board. {text}"])
 
     def test_pcb_short_fails_without_simulating(self):
         spec = copy.deepcopy(pcb_gen.BOARD_TEMPLATES["sensor_breakout"])

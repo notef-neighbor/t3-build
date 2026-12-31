@@ -7,6 +7,7 @@ import math
 import os
 import re
 from functools import cache
+from itertools import groupby
 from pathlib import Path
 
 # Families offered first in the CLI and the workbench. Everything else is one search away.
@@ -21,7 +22,60 @@ GROUPS = (
     ),
 )
 CORE = tuple(key for _, _, members in GROUPS for key in members)
-HANGING = 15  # mm² of free surface that is worth a hint. printers.js uses the same value
+HANGING = 15  # mm² of free surface that is worth a hint.
+
+CODE_ACTIONS: dict[str, str] = {
+    "small_margin": "check",
+    "assembled": "check",
+    "printer_family": "check",
+    "custom_bed": "check",
+    "limited_bed": "check",
+    "selected_parts": "check",
+    "color_limit": "check",
+    "no_flat_base": "reorient",
+    "slender_brim": "brim",
+    "small_contact": "brim",
+    "floating_island": "support",
+    "unstable_com": "reorient",
+    "thin_wall": "check",
+    "overhang": "support",
+    "height_limit": "check",
+    "layer_height": "check",
+    "too_large": "reorient",
+    "bridge": "support",
+}
+
+
+def plate_hint(hints: list[dict], warnings: list[str] = ()) -> str:
+    """Summarize actions without interpreting localized or legacy warning text."""
+    check = "Check print warnings in your slicer"
+    if not hints:
+        if warnings:
+            return check
+        return "No geometry issues detected — ready for Bambu Studio / PrusaSlicer / OrcaSlicer"
+    actions = {hint.get("action") for hint in hints}
+    messages = []
+    if "reorient" in actions:
+        messages.append("Reorient unstable parts")
+    if "support" in actions:
+        messages.append("Enable supports in your slicer")
+    if "brim" in actions:
+        messages.append("Add a brim for stability")
+    if actions - {"reorient", "support", "brim"}:
+        messages.append(check)
+    return ". ".join(messages)
+
+
+def warning_texts(hints, parts, t):
+    """Preserve the legacy one-line-per-part format, including localized punctuation."""
+    warnings = []
+    for part_id, group in groupby(hints, key=lambda hint: hint["part"]):
+        texts = (hint["text"] for hint in group)
+        if part_id is None:
+            warnings.extend(texts)
+        else:
+            warnings.append(parts[part_id].label + " · " + t("，", ", ").join(texts))
+    return warnings
 
 
 def user_catalog():
@@ -330,51 +384,66 @@ def _thin_wall(mesh, nozzle):
     return minimum if minimum < nozzle else None
 
 
-def _mesh_hints(mesh, job, nozzle, t):
+def _mesh_hints(mesh, job, nozzle, t, emit):
     import shapely
 
     posed = mesh.copy().apply_transform(job["pose"])
-    hints = []
     start = _floating_start(posed)
     if start is not None:
-        hints.append(t(f"离床 {start:.2f} mm 处出现悬空孤岛，需要支撑",
-                       f"floating island starts {start:.2f} mm above the bed, add support"))
+        emit(
+            "floating_island",
+            t(f"离床 {start:.2f} mm 处出现悬空孤岛，需要支撑",
+              f"floating island starts {start:.2f} mm above the bed, add support"),
+            job["id"],
+        )
     contact = posed.triangles[(posed.triangles[:, :, 2] < 0.002).all(axis=1)]
     if len(contact):
         hull = shapely.multipoints(contact[:, :, :2].reshape(-1, 2)).convex_hull
         if hull.distance(shapely.Point(*posed.center_mass[:2])) > 1e-5:
-            hints.append(t("重心在首层支撑范围外，可能倾倒，请调整朝向",
-                           "center of mass outside the bed contact footprint, reorient to avoid tipping"))
+            emit(
+                "unstable_com",
+                t("重心在首层支撑范围外，可能倾倒，请调整朝向",
+                  "center of mass outside the bed contact footprint, reorient to avoid tipping"),
+                job["id"],
+            )
     thickness = _thin_wall(posed, nozzle)
     if thickness is not None:
-        hints.append(t(f"薄壁 {thickness:.2f} mm 小于喷嘴直径 {nozzle:g} mm",
-                       f"thin wall {thickness:.2f} mm is narrower than the {nozzle:g} mm nozzle"))
-    return hints
+        emit(
+            "thin_wall",
+            t(f"薄壁 {thickness:.2f} mm 小于喷嘴直径 {nozzle:g} mm",
+              f"thin wall {thickness:.2f} mm is narrower than the {nozzle:g} mm nozzle"),
+            job["id"],
+        )
 
 
 def preflight(jobs, settings, machine, t, *, parts=None):
-    """Hints for the slicer step. t picks the language: t(chinese, english)."""
-    # lay_out passes Design.t and serializable job metadata only. Reuse the
-    # prepared meshes on that Design without embedding them in exported jobs.
+    """Ordered diagnostics for the slicer step. t picks the language: t(chinese, english)."""
     if parts is None:
         parts = getattr(getattr(t, "__self__", None), "parts", {})
-    warnings = []
+    hints = []
+
+    def emit(code, text, part=None):
+        hints.append({"part": part, "code": code, "action": CODE_ACTIONS[code], "text": text})
+
     if machine["margin"] + machine["reserve"] < 9:
-        warnings.append(
+        emit(
+            "small_margin",
             t(
                 "边缘预留不足 9 mm，复查裙边、外扩边缘和切片路径。",
                 "The margin is below 9 mm. Check skirt, brim and toolpaths near the edge.",
             )
         )
     if settings.get("assembled"):
-        warnings.append(
+        emit(
+            "assembled",
             t(
                 "保持原位会保留件间距离。先确认运动副不会粘连，切片器中禁止自动排布。",
                 "Parts keep their assembled gaps. Check that joints will not fuse, and do not auto-arrange.",
             )
         )
     if machine.get("members"):
-        warnings.append(
+        emit(
+            "printer_family",
             t(
                 "按组内共用范围排盘，切片时请选择具体型号并确认喷嘴。",
                 "Plates use the area shared by this printer family. Choose the exact model and nozzle "
@@ -382,14 +451,16 @@ def preflight(jobs, settings, machine, t, *, parts=None):
             )
         )
     if machine["id"] == "custom":
-        warnings.append(
+        emit(
+            "custom_bed",
             t(
                 "自定义床面，需按实际机型核对原点、夹具、擦嘴区和有效高度。",
                 "Custom bed. Check origin, clips, wipe area and usable height of your machine.",
             )
         )
     if machine.get("limited"):
-        warnings.append(
+        emit(
+            "limited_bed",
             t(
                 "异形床或多种配置共用保守范围，核对实际切片器中的原点与可用区域。",
                 "This printer has several setups and uses a cautious shared area. Compare origin and "
@@ -397,7 +468,8 @@ def preflight(jobs, settings, machine, t, *, parts=None):
             )
         )
     if settings.get("printIds"):
-        warnings.append(
+        emit(
+            "selected_parts",
             t(
                 "只排入选中件。装配仍需其他零件。",
                 "Only the chosen parts are on the plates. The assembly needs the rest.",
@@ -407,7 +479,8 @@ def preflight(jobs, settings, machine, t, *, parts=None):
         len({p.get("plateColor", p["color"]) for p in jobs if p.get("bed") == i}) > 1
         for i in {p.get("bed") for p in jobs}
     ):
-        warnings.append(
+        emit(
+            "color_limit",
             t(
                 "同盘有多色。确认耗材映射和换料空间，单料机器可选统一用色或每盘一色。",
                 "Several colors on one plate. Check filament mapping and purge space, or use one color "
@@ -415,44 +488,41 @@ def preflight(jobs, settings, machine, t, *, parts=None):
             )
         )
     for p in jobs:
+        part_id = p.get("id")
         a = p.get("contactArea", 0)
-        hints = []
         if a < 1e-4:
-            hints.append(
-                t(
-                    "无可靠首层平面，调整朝向或加支撑",
-                    "no flat first layer, turn the part or add supports",
-                )
+            emit(
+                "no_flat_base",
+                t("无可靠首层平面，调整朝向或加支撑", "no flat first layer, turn the part or add supports"),
+                part_id,
             )
         elif p["stock"][2] / math.sqrt(a) > 12:
-            hints.append(t("相对首层面积过高，建议加外扩边缘", "tall slender part, use a brim for stability"))
+            emit("slender_brim", t("相对首层面积过高，建议加外扩边缘",
+                                   "tall slender part, use a brim for stability"), part_id)
         elif a < 30:
-            hints.append(t("首层接触小，复核附着和外扩边缘", "small first layer, consider a brim"))
-        part = parts.get(p.get("id"))
+            emit("small_contact", t("首层接触小，复核附着和外扩边缘", "small first layer, consider a brim"), part_id)
+        part = parts.get(part_id)
         if part is not None:
-            hints.extend(_mesh_hints(part.mesh, p, machine["nozzle"], t))
+            _mesh_hints(part.mesh, p, machine["nozzle"], t, emit)
         elif min(p["stock"][:2]) < machine["nozzle"]:
-            hints.append(t("薄壁小于喷嘴直径", "thin wall narrower than the nozzle"))
+            emit("thin_wall", t("薄壁小于喷嘴直径", "thin wall narrower than the nozzle"), part_id)
         if hint := hanging(p.get("overhangArea", 0), p.get("overhangStart", 0), t,
                            checked_islands=part is not None):
-            hints.append(hint)
+            emit("overhang", hint, part_id)
         if p["stock"][2] > machine["bed"][2] * 0.96:
-            hints.append(
-                t(
-                    "接近机型的标称高度，确认实机可用高度",
-                    "close to the rated height, check the real limit",
-                )
+            emit(
+                "height_limit",
+                t("接近机型的标称高度，确认实机可用高度", "close to the rated height, check the real limit"),
+                part_id,
             )
         if p.get("setup") and p["setup"]["layer"] > machine["nozzle"] * 0.8:
-            hints.append(
-                t(
-                    "建议层高超过喷嘴直径的 80%，已略过该层高，先调整切片配置",
-                    "layer height above 80% of the nozzle was left out, adjust it first",
-                )
+            emit(
+                "layer_height",
+                t("建议层高超过喷嘴直径的 80%，已略过该层高，先调整切片配置",
+                  "layer height above 80% of the nozzle was left out, adjust it first"),
+                part_id,
             )
-        if hints:
-            warnings.append(p["label"] + " · " + t("，", ", ").join(hints))
-    return warnings
+    return hints
 
 
 def fit_report(report, all_models=False):

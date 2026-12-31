@@ -24,7 +24,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "t3_pcb"
 EXE = "t3-pcb.exe" if os.name == "nt" else "t3-pcb"
 LOCAL_BIN = Path.home() / ".local" / "bin" / EXE
 CACHE_BIN = Path.home() / ".cache" / "open3dbuilds" / "t3-pcb" / EXE
-VERSION = "t3-pcb 0.2.1 (pure-rust)"
+VERSION = "t3-pcb 0.2.2 (pure-rust)"
 ENGINE = "t3-pcb (rust)"
 
 

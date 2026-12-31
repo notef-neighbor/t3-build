@@ -242,6 +242,11 @@ fn rail(label: &str) -> Option<Rail> {
     }
 }
 
+/// `Some(true)` for a ground name, `Some(false)` for a supply name.
+pub fn rail_is_ground(label: &str) -> Option<bool> {
+    rail(label).map(|r| matches!(r, Rail::Ground))
+}
+
 fn check_keys(obj: &Json, rules: &[&str]) -> Result<()> {
     if let Json::Object(fields) = obj {
         for name in fields.keys() {
@@ -566,6 +571,7 @@ pub struct Part {
     pub value: String,
     pub lcsc: String,
     pub dnp: bool,
+    pub p_channel: bool,
     allow_overlap: bool,
     pub footprint: String,
     pub at: XY,
@@ -1002,6 +1008,11 @@ impl Board {
             body,
             physical_size,
             dnp,
+            p_channel: c
+                .string("channelType", "n")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .starts_with('p'),
             allow_overlap,
             pitch,
             name,

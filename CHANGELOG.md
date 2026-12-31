@@ -5,6 +5,22 @@ Versioning follows `MAJOR.MINOR.PATCH` and stays in lockstep across `VERSION`, `
 
 ---
 
+## [0.5.1] - 2026-12-31
+
+Publication-grade engineering schematics in `t3-pcb v0.2.2` — standard IEEE/IEC electronic symbols, real orthogonal wiring & junctions, 4-sided functional ICs, and automatic functional grouping rendered from a single canonical Rust schematic engine to both KiCad 7 (`.kicad_sch`) and Studio (`schematic.svg`).
+
+### Added & Changed
+- **Canonical Readable Schematic Engine (`scripts/t3_pcb/src/schematic.rs` + `src/schematic/`, `t3-pcb v0.2.2`)**:
+  - Replaced the flat vertical netlist box dump with a single 2.54 mm-grid schematic layout engine shared by **both** `kicad.rs` (`.kicad_sch` + `T3.kicad_sym`) and `svg.rs` (`schematic.svg`).
+  - Draws proper standard symbols (`Device:R`, `Device:C`, `Device:L`, `Device:D`, `Device:LED`, `Device:Q_NMOS`, `Switch:SW_Push`, `power:+3V3` / `power:+5V` / `power:GND` / `power:PWR_FLAG`) and **4-sided functional IC symbols** (power pins on top, ground on bottom, bus/control inputs on left, outputs/interrupts on right).
+  - Automatically organizes schematics into human-readable sections: left-to-right signal flow with real green orthogonal wires and junction dots (`Pull-ups` tapped directly onto horizontal bus wires, series resistors/LEDs/MOSFET stages, `Outputs` grid for high-fanout servo/GPIO banks), a dedicated **`Decoupling`** parallel capacitor bank, a **`Power`** section with `PWR_FLAG`s, and a clean A4/A3 title block.
+  - Harmonized `.kicad_pcb` power/signal net naming (`+3V3`, `GATE`, `LED1_A`, etc.) with the schematic and added a read-back netlist/coordinate verifier (with automatic safe fallback if any mismatch occurs).
+- **Verification**:
+  - Rust `t3-pcb` suite: **26/26 PASS** (+7 new schematic tests including KiCad coordinate read-back across BMI088 LGA-16 + all 4 built-in templates and randomized board fuzzing with 0 miswiring and 0 overlaps; 4,000 random boards verified offline).
+  - Python suites: `test_pcb_gen` (48/48), `test_circuit` (39/39), `test_integration` (18/18), `test_easyeda` (72/72, 2 skip), `test_studio` (127/127), `t3build doctor` (`0.5.1`, `t3-pcb 0.2.2`).
+
+---
+
 ## [0.5.0] - 2026-12-31
 
 True concave SDF collision in MuJoCo 4.2 (zero new dependencies), body-attached moving target zones, deterministic multi-probe scatter, honest part-vs-floor force breakdown, revision-bound physics freshness, and universal external solver trajectory playback in Studio.

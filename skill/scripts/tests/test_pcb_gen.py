@@ -79,12 +79,38 @@ class TestPcbGen(unittest.TestCase):
         self.assertTrue(st["ok"])
         self.assertTrue(st["available"])
         self.assertEqual(st["binary"], str(self.binary))
-        self.assertEqual(st["version"], "t3-pcb 0.2.1 (pure-rust)")
+        self.assertEqual(st["version"], "t3-pcb 0.2.2 (pure-rust)")
         self.assertGreaterEqual(len(st["templates"]), 2)
         ids = {t["id"] for t in st["templates"]}
         self.assertIn("pwm_motor_controller", ids)
         self.assertIn("sensor_breakout", ids)
         self.assertIn("smart_pocket_gadget", ids)
+
+    def test_schematics_are_wired_drawings(self):
+        from open3dbuilds.t3_preview import MAX_INLINE_SVG
+
+        for template, spec in pcb_gen.BOARD_TEMPLATES.items():
+            with self.subTest(template), tempfile.TemporaryDirectory() as tmp:
+                source, out = Path(tmp) / "spec.json", Path(tmp) / "out"
+                source.write_text(json.dumps(spec))
+                run = subprocess.run([str(self.binary), str(source), str(out)], capture_output=True, text=True, check=True)
+                files = json.loads(run.stdout)["files"]
+                svg = Path(files["schematicSvg"])
+                self.assertLess(svg.stat().st_size, MAX_INLINE_SVG)
+                self.assertTrue(ET.parse(svg).getroot().tag.endswith("svg"))
+                sheet = Path(files["kicadSch"]).read_text(encoding="utf-8")
+                for token in ("(wire ", '(lib_id "Device:R")', '(lib_id "Device:C")', '(lib_id "power:GND")',
+                              '(text "Decoupling"', "(title_block"):
+                    self.assertIn(token, sheet)
+                # The breakout has no bus with a branch, so nothing needs a dot.
+                self.assertEqual("(junction " in sheet, template != "sensor_breakout")
+                library = (Path(files["kicadSch"]).parent / "T3.kicad_sym").read_text(encoding="utf-8")
+                self.assertIn("(symbol ", library)
+                for text in (sheet, library):
+                    bare = re.sub(r'"(?:[^"\\\\]|\\\\.)*"', "", text)
+                    self.assertEqual(bare.count("("), bare.count(")"))
+                refs = set(re.findall(r'\(property "Reference" "([^"#]+)" \(at [^)]*\) \(effects \(font \(size [\d.]+ [\d.]+\)', sheet))
+                self.assertLessEqual({p["name"] for p in spec["components"] if p["type"] != "hole"}, refs)
 
     def test_generate_pwm_motor_controller_full_pack(self):
         with tempfile.TemporaryDirectory(prefix="t3build-pcb-test-") as tmp:
@@ -714,7 +740,7 @@ class TestPcbGen(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             proj = Path(tmp)
             result = pcb_gen.generate_pcb(proj, template="imu_servo_controller", simulate=False)
-            self.assertEqual(result["version"], "0.2.1")
+            self.assertEqual(result["version"], "0.2.2")
             self.assertTrue(result["packReady"], result["preflightIssues"])
             self.assertEqual(result["unverifiedParts"], [])
             self.assertEqual(result["drcWarnings"], [])
@@ -765,7 +791,7 @@ class TestPcbGen(unittest.TestCase):
         expected = []
         with zipfile.ZipFile(files["gerbersZip"]) as pack:
             job = json.loads(pack.read("Gerber_job.gbrjob"))
-            self.assertEqual(job["Header"]["GenerationSoftware"]["Version"], "0.2.1")
+            self.assertEqual(job["Header"]["GenerationSoftware"]["Version"], "0.2.2")
             for layer in ("B.Cu", "F.Cu"):
                 data = pack.read(layer.replace(".", "_") + ".gbr").decode()
                 tools = {code: float(w) for code, w in re.findall(r"%ADD(\d+)C,([\d.]+)\*%", data)}

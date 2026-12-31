@@ -322,7 +322,7 @@ mod tests {
         crate::router::route(&mut b);
         assert!(b.warnings.is_empty(), "{:?}", b.warnings);
         let g = layer(&b, "F_Cu");
-        let k = crate::kicad::pcb(&b);
+        let k = crate::kicad::pcb(&b, &crate::schematic::build(&b));
         for (i, t) in b.traces.iter().enumerate() {
             let code = 10 + i;
             assert!(g.contains(&format!("%ADD{code}C,{}*%", t.width)));

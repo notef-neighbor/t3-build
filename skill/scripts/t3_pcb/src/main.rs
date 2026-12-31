@@ -3,6 +3,7 @@ mod gerber;
 mod json;
 mod kicad;
 mod router;
+mod schematic;
 mod svg;
 
 use board::*;
@@ -10,7 +11,7 @@ use json::quote as q;
 use json::Json;
 use std::{env, fs, path::Path, time::Instant};
 // Also compiled directly with rustc by the Python first-run installer.
-const VERSION: &str = "0.2.1";
+const VERSION: &str = "0.2.2";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn list(items: impl Iterator<Item = String>) -> String {
     format!("[{}]", items.collect::<Vec<_>>().join(","))
@@ -201,8 +202,9 @@ fn run() -> Result<()> {
     fs::create_dir_all(&args[2])?;
     let out = fs::canonicalize(&args[2])?;
     let gerbers = gerber::write(&b, &out.join("gerbers"))?;
-    kicad::write(&b, &out.join("kicad"))?;
-    svg::write(&b, &out)?;
+    let drawing = schematic::build(&b);
+    kicad::write(&b, &drawing, &out.join("kicad"))?;
+    svg::write(&b, &drawing, &out)?;
     csv(&b, &out)?;
     fs::write(out.join("circuit.json"), circuit(&b))?;
     let path = |s: &str| q(&out.join(s).to_string_lossy());

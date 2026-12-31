@@ -102,7 +102,7 @@ No 3D printer yet? Export `.3mf`, `.stl`, or `.step` in 1 click and upload direc
 
 ---
 
-## PCB Generation (`t3-pcb` v0.2.1)
+## PCB Generation (`t3-pcb` v0.2.2)
 
 The native Rust router (`t3-pcb`, zero external crates, zero Node.js) routes two-layer PCBs on an **adaptive fine-pitch grid (`0.5 mm`, `0.25 mm`, or `0.125 mm` auto-selected or set via `gridMm`)** with **variable per-trace & high-current power widths** (`0.127–5.0 mm` via `widthMm`, `traceWidthMm`, `powerWidthMm`) and `0.65/0.30 mm` vias.
 

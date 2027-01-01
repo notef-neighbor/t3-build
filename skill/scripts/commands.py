@@ -11,6 +11,7 @@ import argparse
 import importlib
 import importlib.util
 import math
+import re
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,13 +34,15 @@ class P:
     inverts  the function has the opposite: --no-diode is flyback_diode=False
     default  the value if nothing is given, also promised in the MCP schema
     fill     the same, but not part of the schema
+    note     the option takes a file or plain words. The words go here instead, see `file_or_words`
     among    the only values a list may hold
     mcp      False: not offered to agents
     """
 
     def __init__(self, name, kind="str", doc=None, *, help=None, flag=None, also=(), arg=SAME, inverts=None, default=None,
-                 fill=SAME, need=False, among=None, either=None, group=None, mcp=True, **limits):
+                 fill=SAME, need=False, among=None, either=None, group=None, mcp=True, note=None, **limits):
         self.name, self.kind, self.need, self.among, self.either, self.group, self.mcp = name, kind, need, among, either, group, mcp
+        self.note = note
         self.flag, self.also, self.inverts, self.limits = flag or "--" + name.replace("_", "-"), also, inverts, limits
         self.dest, self.positional = self.flag.lstrip("-").replace("-", "_"), not self.flag.startswith("-")
         self.arg = name if arg is SAME else arg
@@ -133,6 +136,19 @@ class P:
             return f"choose from {', '.join(self.among)}"
         if self.kind == "numbers" and value and not self.few <= len(value) <= self.many:
             return f"expected {self.few} to {self.many} numbers"
+
+    def file_or_words(self, given):
+        """(file, None) or (None, words). A file name with a typing error is not taken for words."""
+        if given is None:
+            return None, None
+        text = given.strip()
+        if len(text) < 1000 and "\n" not in text and Path(text).is_file():
+            return Path(text), None
+        if text[:1] in ("{", "["):
+            raise ValueError("this looks like JSON. Save it as a file and give its path")
+        if not text or not re.search(r"\s", text) and re.search(r"[/\\]|\.\w{1,5}$", text):
+            raise ValueError(f"no such file: {text!r}. Give a file, or a sentence in quotes")
+        return None, text
 
     def value(self, given):
         """What the function gets for the words of the command line."""
@@ -321,7 +337,7 @@ COMMANDS = [
       O("color", "list", "PART=#RRGGBB"),
       O("only", "words", "Print these part IDs, or 'all'. Keeps full CAD and BOM."),
       O("reset", "bool", "Start from design defaults"),
-      O("changes", "path", "Apply a viewer changes.json")),
+      O("changes", "str", "A changes.json from the viewer to apply, or one line on what changed, kept for `history`", note="note")),
     C("verify", "Reopen the published files and compare them with the design",
       "Reopen exported STEP/STL/3MF files and verify integrity against the design.",
       PROJECT, P("version", "str", "Optional version ID (e.g. 'v001')."), run="pipeline:verify"),
@@ -399,6 +415,22 @@ COMMANDS = [
       P("target", ("warp", "mjx-jax"), "Simulator (default {default}). mjx-jax replaces SDF shapes by hulls and motor models by "
         "position actuators.", default="warp"),
       run="robot:export_robot", cad=True),
+    C("video", "Film the design in motion as an MP4: trajectory replay, physics, robot or mechanism",
+      "Render an H.264 .mp4 of the design in motion, with its part colors, light and a floor, and without a browser. "
+      "source='auto' replays external_trajectory.json if there is one, else the last t3build_physics run of this version "
+      "(contact-trial probes included), else it simulates: a robot stands, takes a push and goes through its d.pose(...), a mechanism "
+      "is driven, loose parts drop. 'robot' always simulates the robot. The answer says what was filmed. Needs ffmpeg. "
+      "Show the file in the reply with the markdown in `show`.",
+      PROJECT,
+      P("source", ("auto", "physics", "trajectory", "robot"), "What to film (default {default}).", default="auto"),
+      P("out", "path", "Optional .mp4 file (default <project>/simulation.mp4)."),
+      P("seconds", "num", "Length. Default: all of a recording (at most 120), 6 for a simulation."),
+      P("fps", "int", "Pictures per second, 1 to 120 (default {default}).", fill=30),
+      P("width", "int", "Pixels, 64 to 3840 (default {default}).", fill=960),
+      P("height", "int", "Pixels, 64 to 2160 (default {default}).", fill=640),
+      P("view", ("iso", "front", "side", "top", "orbit"), "Camera, framed around the whole motion. orbit turns once around the model "
+        "(default {default}).", default="iso"),
+      run="video:export_video", cad=True),
     C("section", "Export a 2D cross-section with joint axes and part transforms as JSON or SVG",
       "Cut the assembly with a plane and export closed 2D outlines, joint axes, pivots and part transforms in mm as "
       "JSON, optionally also as SVG, for drawings and external solvers. The answer sums up each part; the points of "
@@ -625,7 +657,17 @@ def parse(argv, about=None):
     args = parser.parse_args(argv)
     command = of(args)
     for p in command.params:
-        if problem := p.problem(getattr(args, p.dest)):
+        given = getattr(args, p.dest)
+        problem = p.problem(given)
+        if p.note:
+            try:
+                file, words = p.file_or_words(given)
+            except ValueError as exc:
+                problem = str(exc)
+            else:
+                setattr(args, p.dest, file)
+                setattr(args, p.note, words)
+        if problem:
             parsers[command.words].error(f"argument {p.flag}: {problem}")
     return args
 

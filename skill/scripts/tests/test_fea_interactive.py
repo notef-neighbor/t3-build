@@ -20,7 +20,7 @@ import trimesh
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 from open3dbuilds import stress, t3_preview  # noqa: E402
-from test_fea_basis import HOOK, hook, solve  # noqa: E402
+from test_fea_basis import HOOK, directions, hook, solve  # noqa: E402
 from test_hand import LYING  # noqa: E402
 from test_studio import BrowserCase, part, publish, write_json  # noqa: E402
 
@@ -93,7 +93,11 @@ class HookCase(BrowserCase):
         """Where the ball, the middle of the shaft and the point of the arrow are on the screen."""
         arrow = self.page.js("(({ at, tail, dir }) => ({ at, tail, dir }))(arrowNow(activeStudy()))")
         at, tail, dir_ = (np.array(arrow[k]) for k in ("at", "tail", "dir"))
-        return [self.screen(p.tolist()) for p in (tail, at + (tail - at) * 0.7, at - dir_ * 0.5)]
+        return [self.screen(p.tolist()) for p in (tail, (at + tail) / 2, at - dir_ * 0.5)]
+
+    def grip(self, at, kind="mouse"):
+        """What a press there would take hold of."""
+        return self.page.js(f"arrowGrip({{ clientX: {at[0]}, clientY: {at[1]}, pointerType: '{kind}' }}, activeStudy())?.grip ?? null")
 
     def drag(self, start, by, steps=8, release=True):
         page = self.page
@@ -207,7 +211,13 @@ class OfflinePageTest(HookCase):
         page = self.offline()
         weak = np.array(self.solved[0]["weakestDir"])
         # From a harmless pull along the plate the other direction is far worse.
+        self.assertEqual(page.js("DATA.weakerFrom"), stress.WEAKER)
+        for ratio, offered in ((1.19, False), (1.2, True), (1.3, True)):
+            page.js(f"activeStudy().weakestRatio = {ratio}; paintStrength(activeStudy())")
+            self.assertEqual(page.js("Boolean(document.getElementById('btn-weak-dir')?.checkVisibility())"), offered, ratio)
         page.js("setLoad(activeStudy(), [10, 0, 0])")
+        self.assertTrue(page.js("""(() => { const b = document.getElementById('btn-weak-dir').getBoundingClientRect(), box = document.querySelector('.drawer-scroll').getBoundingClientRect();
+          return b.top >= box.top && b.bottom <= box.bottom; })()"""), "seen without scrolling")
         ratio = self.solved[0]["weakestPeakMpaPerN"] * 10 / self.peak([10, 0, 0])
         self.assertAlmostEqual(float(re.fullmatch(r"Weaker direction: ([\d.]+)×", self.text("#btn-weak-dir"))[1]), ratio, delta=0.11)
         page("click", sel="#btn-weak-dir")
@@ -235,24 +245,152 @@ class OfflinePageTest(HookCase):
         self.assertEqual(again, json.loads(first))
         self.assertFalse(page.js("Boolean(document.getElementById('btn-load-reset'))"))
 
+    CUT = """(() => { const st = activeStudy(), m = getStressGpu(st), got = {};
+      m.cut = null; m.cutKey = '';
+      const read = (gpu, loc) => { gl.bindBuffer(gl.ARRAY_BUFFER, gpu.buffers[loc]); const out = new Float32Array(gpu.count * 3); gl.getBufferSubData(gl.ARRAY_BUFFER, 0, out); return [...out]; };
+      const cut = cutGpu(st, m); return { d: section.d, normal: section.normal, pos: read(cut, 0), col: read(cut, 2) }; })()"""
+
     def test_section(self):
+        """The face of a section is flat, whole and smooth: one place has one color, whichever tetrahedra meet there."""
         page = self.offline()
         page("click", sel="#st-section")
-        cut = "(() => { const st = activeStudy(), m = getStressGpu(st); cutGpu(st, m); return T3Kernel.feaCutaway(m.h, section.normal, section.d, colorTop(st)); })()"
-        shape = f"(() => {{ const c = {cut}; return {{ count: c.count, surface: c.surface, inside: [...c.col.slice(c.surface * 9)].filter((_, i) => i % 9 < 3) }}; }})()"
-        half = page.js(shape)
-        self.assertGreater(half["count"], half["surface"])
-        self.assertGreater(len({round(x, 2) for x in half["inside"]}), 10, "the face of the cut shows the stress inside")
-        page.js("(() => { const s = document.getElementById('sl-section'); s.value = 80; s.dispatchEvent(new Event('input', { bubbles: true })); })()")
-        self.assertLess(page.js(shape)["surface"], half["surface"], "less of the part is left")
+        self.assertGreater(page.js("getStressGpu(activeStudy()).cells.length"), 100)
         for axis in range(3):
-            page("click", sel=f'[data-axis="{axis}"]')
-            self.assertEqual(page.js("section.normal.findIndex(x => x !== 0)"), axis)
-            self.assertGreater(page.js(shape)["count"], 0)
+            for share in (20, 50, 83):
+                with self.subTest(axis=axis, share=share):
+                    page("click", sel=f'[data-axis="{axis}"]')
+                    page.js(f"(() => {{ const s = document.getElementById('sl-section'); s.value = {share}; s.dispatchEvent(new Event('input', {{ bubbles: true }})); }})()")
+                    cut = page.js(self.CUT)
+                    pos, col = np.reshape(cut["pos"], (-1, 3)), np.reshape(cut["col"], (-1, 3))
+                    self.assertEqual(int(np.flatnonzero(cut["normal"])[0]), axis)
+                    self.assertGreater(len(pos), 100)
+                    self.assertLess(np.abs(pos @ cut["normal"] - cut["d"]).max(), 1e-3)
+                    seen = {}
+                    for place, color in zip(np.round(pos, 3).tolist(), col):
+                        seen.setdefault(tuple(place), []).append(color)
+                    self.assertGreater(sum(len(c) > 1 for c in seen.values()), 50)
+                    # One step of the 256 colors at the edge of a rounding is no crack.
+                    self.assertLess(max(np.ptp(c, axis=0).max() for c in seen.values()), 0.03)
         page.wait("getStressGpu(activeStudy()).cut.count > 0")
         self.assertEqual(page.js("gl.getError()"), 0)
         page("click", sel="#st-section")
         self.assertFalse(page.js("section.on"))
+
+    def test_the_face_of_a_section_has_the_stress_inside(self):
+        """Linear between the nodes, as the engine has it there."""
+        page = self.offline()
+        page.js("exaggerateBending = false")
+        page("click", sel="#st-section")
+        page("click", sel='[data-axis="0"]')
+        cut = page.js(self.CUT)
+        data = self.solved[1]
+        pos, col = np.reshape(cut["pos"], (-1, 3))[::37], np.reshape(cut["col"], (-1, 3))[::37]
+        sigma = np.einsum("nfk,f->nk", data["unitStress"], HOOK["force"])
+        corners = data["vertices"][data["tets"]]
+        square = np.concatenate([np.ones((len(corners), 4, 1)), corners], axis=2).transpose(0, 2, 1)
+        jet = np.array(page.js("[...JET]")).reshape(-1, 3)
+        for place, color in zip(pos, col):
+            share = np.linalg.solve(square, np.tile([1, *place], (len(square), 1))[:, :, None])[:, :, 0]
+            cell = int(share.min(axis=1).argmax())
+            here = share[cell] @ sigma[data["tets"][cell]]
+            von = math.sqrt(1.5 * (here**2 @ stress.TWICE))
+            np.testing.assert_allclose(color, jet[min(255, round(255 * von / 45))], atol=0.05)
+
+    def test_colors_stand_for_the_same_stress_under_every_load(self):
+        page = self.offline()
+        node = "(() => { const st = activeStudy(), m = getStressGpu(st), gpu = m.gpu, out = new Float32Array(gpu.count * 3); gl.bindBuffer(gl.ARRAY_BUFFER, gpu.buffers[2]); gl.getBufferSubData(gl.ARRAY_BUFFER, 0, out); return { top: colorTop(st), col: [...out] }; })()"
+        jet = np.array(page.js("[...JET]")).reshape(-1, 3)
+        def level(col):
+            """Share of the scale behind each color."""
+            return np.array([np.abs(jet - c).sum(axis=1).argmin() for c in np.reshape(col, (-1, 3))[::11]]) / 255
+        legend, before = "0 → Yield 45 MPa (Red ≥ 100%)", None
+        yields = self.solved[0]["peak"] / 45
+        for times in (1, 2, 0.98 / yields, 1.25 / yields):
+            page.js(f"setLoad(activeStudy(), [0, 0, {-10 * times}])")
+            got = page.js(node)
+            self.assertEqual((got["top"], self.text("#mpa-scale small")), (45, legend))
+            now = level(got["col"])
+            self.assertAlmostEqual(now.max(), min(1, times * yields), delta=0.03)
+            if before is not None:
+                both = np.minimum(1, before[1] * times / before[0])
+                self.assertLess(np.abs(both - now)[both < 0.97].max(), 0.03, "twice the load is twice as far up the scale")
+            before = times, now
+            mark = page.js("parseFloat(document.querySelector('.mpa-now').style.left)")
+            self.assertAlmostEqual(mark, min(100, 100 * times * yields), delta=0.2)
+
+    def test_bending_is_proportional_to_the_load(self):
+        page = self.offline()
+        drawn = "(() => { const m = getStressGpu(activeStudy()); let most = 0; for (let i = 0; i < m.bent.length; i++) most = Math.max(most, Math.abs(m.bent[i] - m.rest[i])); return [most, m.times, V3.len(V3.sub(m.hi, m.lo))]; })()"
+        page.js("resetLoad(activeStudy())")
+        first, times, size = page.js(drawn)
+        self.assertLessEqual(times, 6)
+        self.assertEqual(self.text('[data-live="bend"]'), f"×{float(f'{times:.2g}'):g}")
+        for more in (0.5, 2, 3.2):
+            page.js(f"setLoad(activeStudy(), [0, 0, {-10 * more}])")
+            now, factor, _ = page.js(drawn)
+            self.assertAlmostEqual(now / first, more, delta=0.01 * more)
+            self.assertEqual(factor, times)
+        self.slide(1)
+        self.assertLess(page.js(drawn)[0], 0.21 * size)
+        # Far beyond the slider the part stays on the screen, and the factor in the panel says so.
+        page.js("setLoad(activeStudy(), [0, 0, -5000])")
+        now, factor, _ = page.js(drawn)
+        self.assertLess(now, 0.26 * size)
+        self.assertLess(factor, times)
+        self.assertEqual(self.text('[data-live="bend"]'), f"×{float(f'{factor:.2g}'):g}")
+
+    def test_the_page_matches_the_engine_in_200_directions(self):
+        page = self.offline()
+        forces = directions(200, 11) * np.random.default_rng(3).uniform(0.1, 60, 200)[:, None]
+        got = page.js(f"{json.dumps(forces.tolist())}.map(f => T3Kernel.feaEval(getStressGpu(activeStudy()).h, f).peak)")
+        want = np.array([self.peak(f) for f in forces])
+        worst = np.abs(np.array(got) / want - 1).max()
+        print(f"\npage and engine, 200 directions: at most {worst:.4%} apart")
+        self.assertLess(worst, 0.001)
+
+    def test_the_arrow_stays_on_the_screen_and_is_easy_to_hold(self):
+        for size, kind in (((1100, 720), "mouse"), ((390, 844), "touch")):
+            for times in (0.05, 1, 10):
+                with self.subTest(size=size, times=times):
+                    page = self.offline(size=size)
+                    page.js(f"new Promise(done => setTimeout(done, 400)); setLoad(activeStudy(), [0, 0, {-10 * times}])")
+                    share = page.js("arrowNow(activeStudy()).length / radius")
+                    self.assertTrue(0.28 <= share <= 0.62, share)
+                    ball, shaft, tip = map(np.array, self.places())
+                    area, top = page.js("freeArea()"), page.js("canvas.getBoundingClientRect().top")
+                    self.assertTrue(area["left"] < ball[0] < area["right"] and area["top"] < ball[1] - top < area["bottom"], (ball, area))
+                    way = (tip - ball) / np.linalg.norm(tip - ball)
+                    side = np.array([-way[1], way[0]])
+                    for off in (0, 38, -38):
+                        self.assertEqual([self.grip(p + side * off, kind) for p in (ball, shaft, tip)], ["tilt", "size", "site"], off)
+                    self.assertEqual(self.grip(ball - way * 38, kind), "tilt")
+                    self.assertIsNone(self.grip(shaft + side * 60, kind))
+
+    def test_hover_and_the_ball_under_the_pointer(self):
+        page = self.offline()
+        ball, shaft, tip = self.places()
+        cursors = []
+        for at in (ball, shaft, tip):
+            page("mouse", do="move", args=at)
+            cursors.append(page.js("[canvas.style.cursor, hotGrip, canvas.title]"))
+        self.assertEqual([c[:2] for c in cursors], [["grab", "tilt"], ["ns-resize", "size"], ["move", "site"]])
+        self.assertEqual(len({c[2] for c in cursors}), 3)
+        page("mouse", do="move", args=[20, 300])
+        self.assertEqual(page.js("[canvas.style.cursor, hotGrip]"), ["", None])
+        # Pulling the shaft: the arrow gets longer with the pointer until it has its full length.
+        way = np.array(ball) - tip
+        way /= np.linalg.norm(way)
+        long = page.js("arrowNow(activeStudy()).length")
+        self.drag(shaft, (way * 12).tolist())
+        self.assertAlmostEqual(page.js("arrowNow(activeStudy()).length") / long, 1 + 12 / np.linalg.norm(np.subtract(tip, ball)), delta=0.06)
+        self.drag(self.places()[1], (way * 400).tolist())
+        self.assertAlmostEqual(page.js("arrowNow(activeStudy()).length / radius"), 0.62, places=2)
+        self.assertLessEqual(page.js("kgOf(activeStudy())"), page.js("fullLoad(activeStudy())") * 1.0001)
+        # A press beside the ball does not make it jump.
+        ball = self.places()[0]
+        before = page.js("activeStudy().force")
+        self.drag([ball[0] + 25, ball[1] - 10], (1, 0), steps=1)
+        self.assertGreater(np.dot(before, page.js("activeStudy().force")) / np.dot(before, before), 0.999)
 
     def test_moving_the_place_needs_the_studio(self):
         page = self.offline()
@@ -262,6 +400,21 @@ class OfflinePageTest(HookCase):
         self.drag(tip, (-60, 20))
         self.assertIn("needs the live Studio", self.text("#toast"))
         self.assertEqual((self.case(), page("requests")), (first, []))
+
+    def test_study_of_version_0_6_0(self):
+        """Its basis has the stress per tetrahedron. It still opens, turns and can be cut."""
+        file = self.project / "versions/v001/files/study-01.npz"
+        with np.load(file) as data:
+            old = {k: data[k] for k in data.files if k != "unitStress"}
+        rows = old["q"][old["tets"]].mean(axis=1)
+        np.savez_compressed(file, **{**old, "q": rows})
+        page = self.offline()
+        page.js("setLoad(activeStudy(), [3, 4, -20])")
+        self.assertAlmostEqual(self.case()["peak"], float(stress.von_mises(rows, [3, 4, -20]).max()), delta=0.02)
+        page("click", sel="#st-section")
+        page.wait("getStressGpu(activeStudy()).cut?.count > 0")
+        self.assertEqual((page.js("gl.getError()"), page("errors")), (0, []))
+        page.js("section.on = false")
 
     def test_study_of_an_older_release(self):
         """One stress field without a basis: every size is exact, a direction or a place is not offered."""
@@ -282,6 +435,8 @@ class UnknownMaterialTest(HookCase):
         self.assertRegex(page.js("document.getElementById('drawer').innerText"), r"Safety margin\s*Not evaluated")
         page.wait("/^Peak [\\d.]+ MPa \\(strength not evaluated\\)$/.test(document.querySelector('.callout.peak').textContent)")
         self.assertNotRegex(page.js("document.getElementById('drawer').innerText"), r"yield ~|\d kg \(estimate")
+        self.assertEqual(self.text("#mpa-scale small"), "Relative scale (yield not evaluated)")
+        self.assertAlmostEqual(page.js("colorTop(activeStudy())"), self.solved[0]["peak"], places=1, msg="the peak of the study as designed")
 
 
 class JapaneseTest(HookCase):
@@ -295,6 +450,32 @@ class JapaneseTest(HookCase):
         self.assertRegex(self.text("#btn-weak-dir"), r"^弱い向き: [\d.]+×$")
         page.wait("document.querySelector('.callout.load').textContent.startsWith('荷重 ')")
         self.assertEqual(self.text(".callout.fixed"), "固定")
+        self.assertEqual(self.text("#mpa-scale small"), "0 → 降伏強度 45 MPa (赤 = 100%以上)")
+
+    def test_no_english_is_left_in_the_strength_tab(self):
+        page = self.offline()
+        page.js("document.querySelector('details').open = true")
+        for force, verdict in (([0, 0, -5], "合格見込み"), ([0, 0, -10 * 45 / self.solved[0]["peak"] / 1.2], "余裕小"), ([0, 0, -300], "強度不足の恐れ")):
+            page.js(f"setLoad(activeStudy(), {force})")
+            shown = page.js("document.getElementById('drawer').innerText + document.getElementById('dock-wrap').innerText")
+            for word in ("安全率", verdict, "荷重", "安全余裕", "最大応力点", "荷重を戻す", "たわみ強調", "結果の説明", "荷重条件", "断面", "目標"):
+                self.assertIn(word, shown)
+            page("click", sel="#st-explain")
+            self.assertIn(verdict, self.text("#toast"))
+            page.js("showTabTip(document.querySelector('[data-tab=\"study-1\"]'), activeStudy())")
+            for text in (shown, self.text("#toast"), page.js("document.getElementById('tab-tip').innerText")):
+                left = set(re.findall(r"[A-Za-z]{3,}", text)) - {"MPa", "PLA", "Case", "Hook"}
+                self.assertEqual(left, set())
+        page.js("setLoad(activeStudy(), [10, 0, 0])")
+        self.assertIn("弱い向き", self.text("#btn-weak-dir"))
+
+
+class JapaneseUnknownMaterialTest(HookCase):
+    lang, material = "ja", "Mystery"
+
+    def test_the_scale_is_relative(self):
+        self.offline()
+        self.assertEqual(self.text("#mpa-scale small"), "相対スケール（材料強度未評価）")
 
 
 class MovedLoadTest(HookCase):

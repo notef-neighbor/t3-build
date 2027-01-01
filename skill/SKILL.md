@@ -4,7 +4,7 @@ description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it
 license: Apache-2.0
 compatibility: "Python 3.9+ CLI and WebGL 2 browser (isolated Python 3.12 engine via uv for CadQuery, Manifold3D, gmsh + scikit-fem, MuJoCo 4.2; optional Sculta, ngspice, Rust t3-pcb, clang/rustc, and EasyEDA Pro bridge)."
 metadata:
-  version: "0.6.0"
+  version: "0.6.1"
 ---
 
 # T3 Build — Design it · Try it · Build it
@@ -25,6 +25,7 @@ You write a parametric CAD model in `design.py`. The person watches it grow in 3
 3. **After `build` (or PCB / Firmware / Physics updates) — refresh both**:
    - Run `t3build build DIR`, `t3build verify DIR`, and `t3build studio DIR --no-browser` (reuses the open Studio tab and refreshes `t3_preview.html`), then render the updated `inlineHtml` via `html_preview` → `html_render`.
    - **Outside T3 Code** (Codex / Claude Code / Gemini CLI standalone): Run `t3build studio DIR` (without `--no-browser`) and share both the live `http://127.0.0.1:<port>/` URL and `versions/vNNN/index.html`.
+4. **Several domains in one request (robot + PCB + firmware)**: shape first, electronics second. Write a quick 3D silhouette of the whole thing (boxes and cylinders in the right place and size, joints with `d.joint`), then `step` → `studio --no-browser` → `preview_open` + `html_render` within the first 45–60 s. **Only then** read the PCB and firmware HAL references and fill in the details while the person already turns the model.
 
 ## 1-Screen Quickstart Cheat Sheet (Everything you need to start immediately)
 
@@ -48,6 +49,17 @@ def build(d):
     d.move("arm", axis=(1, 0, 0), pivot=(0, 0, 18), degrees=45)
     d.supplies.append("M3x12 bolt ×2")
     d.step("Seat the arm between the base hinge lugs and insert the M3 bolts", "base", "arm")
+```
+
+**Robot API, strength labels and video in 6 lines** (no need to open `robot.py` or `design.py`; units are mm, degrees, grams, assembly coordinates, more in [Physics and strength](#physics-and-strength)):
+
+```python
+d.part("arm", arm, mass=350, color="#ff7a1a"); d.base("body", free=True)   # mass= in grams wins over the density. free=True stands on the floor
+d.joint("elbow", "body", "arm", axis="y", at=(0, 0, 90), limits=(0, 120), motor=dict(volts=12, stall_nm=2, rpm=60))
+d.fix("battery", "body"); d.sensor("imu", "body", kind="imu", at=(0, 0, 60))   # every part needs a joint or a fix
+d.pose("stand"); d.pose("wave", elbow=90)   # starts in "stand". build checks every pose for overlaps
+d.stress("arm", fixed="-x", loaded="+x", force=(0, 0, -10), fix_label="Shoulder", load_label="Cup")   # FEA, solved by build
+# shell: t3build physics DIR --mode stability · t3build robot export DIR · t3build video DIR --view orbit
 ```
 
 - **CLI**: `t3build <command> <project> ...` (legacy alias `open3dbuilds` also works).
@@ -80,6 +92,7 @@ After every `build` (**always run `verify` + open BOTH the sidebar Studio AND in
 | Embed 3D Studio card in chat | `preview-html DIR` | **Required in T3 Code**: `html_preview`, then `html_render` |
 | Turn the mechanism, or test a fall | `physics DIR --mode mechanism` / `--mode drop` | Refreshes `t3_preview.html` |
 | Test whether loose objects are moved, held or stuck | `physics DIR --mode contact-trial` | Refreshes `t3_preview.html` |
+| Send a video of the motion | `video DIR [--source robot] [--view orbit]` | Put `![simulation](/abs/path/simulation.mp4)` into the reply |
 | Hand geometry to an external solver | `section DIR --plane XZ --svg cut.svg` | JSON and SVG in mm |
 | Replay the motion that an external solver computed | `trajectory DIR --file run.json --source "NAME"` | Studio: `Try it` → `External replay` |
 | See it yourself without a browser | `look DIR [--view front] [--part ID]` | Open the PNG in `image` |
@@ -93,7 +106,7 @@ After every `build` (**always run `verify` + open BOTH the sidebar Studio AND in
   1. `studio DIR --no-browser` → `preview_open({ url })` in the sidebar Preview pane (**leave open for the user**, do NOT close it before replying), AND
   2. `preview-html DIR` → `html_preview` → `html_render` inline in the chat.
 - **While you design**: Start **`studio DIR --no-browser`** right after your first `step` and open its `url` in `preview_open` — it already works on unbuilt `design.py`, has a slider for every `d.param`, shows `Following Agent`, offers `Design changed · Reload` on every edit, and receives `Pin-to-Edit` notes!
-- **When it is built**: `studio` is the full page with `Editor`, `Try it`, a strength result if the design has one, `Build it`, `PCB`, `Circuit`, `Firmware` and `Sculta`. In `Try it` the switch `MuJoCo 4.2 Live` / `Offline JS` shows which engine runs. While you work, the page shows `Following Agent` with your last `doing` or `--say` text. Notes from `Change` and moved sliders arrive with `notes` and the next `step`.
+- **When it is built**: `studio` is the full page with `Editor`, `Try it`, a strength result if the design has one, `Build it`, `PCB`, `Circuit`, `Firmware` and `Sculta`. `Try it` runs on `MuJoCo 4.2 Live` while the Studio is open; a page without it (`t3_preview.html`) does picking, strength and free fall in its own Pure-Rust WASM kernel. The badge there shows which one is at work. While you work, the page shows `Following Agent` with your last `doing` or `--say` text. Notes from `Change` and moved sliders arrive with `notes` and the next `step`.
 - **EasyEDA and Sculta are embedded in the studio**, so the person can work there without you. Tab `PCB`: connect and pull, import a board file, correct component heights, generate the enclosure, export the outline. Tab `Sculta`: edit and run a script, 4-view PNG, blueprint SVG, convert to other formats. `Build it` has buttons for the pictures and the outline too. These builds make new versions and may replace a generated `design.py`, so read `status DIR` and the files again before you continue.
 - **In the chat**: `t3_preview.html` works without a server and makes no network request. `physics` renews it as well.
 - Pass `--no-browser` so that no second window opens (the MCP tools do that by default). `close DIR` stops the Studio.
@@ -153,7 +166,11 @@ d.sensor("imu", "torso", kind="imu", at=(0, 0, 1200))  # imu, force, torque, tou
 
 - End names of a pair with `_l` and `_r`: the Studio shows both on one row and moves them as mirror images. `Editor` has the joint tree with sliders and poses. `Try it` runs the motors in MuJoCo with `Hold pose`, `Limp` and `Manual`; without a server it only shows poses.
 - `physics DIR --mode stability|push|drop` tells under `robot` whether it stays up. `robot export DIR` (MCP `t3build_robot_export`) compares MJCF and URDF first; tell the person what `losses` lists.
+- `totalFloorForceN` is what all contacts with the floor carry together, so a robot that stands shows its weight. `max_contact_force_N` is a single contact point and says nothing about the load on a foot.
+- `build` puts the robot into each `d.pose` and warns about parts that overlap there, except neighbours of one joint, whose links overlap around it by design.
 - "Design edited — run build first" in the Studio means that physics and exports still use the last version. Run `build`.
+
+**Video.** `video DIR` writes `simulation.mp4` (H.264) without a browser: the imported trajectory if there is one, else the last `physics` run of this version, else a simulation made for the film (a robot stands, takes a push and goes through its poses; a mechanism is driven; loose parts drop). `--source`, `--view iso|front|side|top|orbit`, `--seconds`, `--out FILE.mp4`. It needs `ffmpeg` and says how to install it. An external trajectory stays an external calculation in a film too, so say so.
 
 **Strength.** `d.stress("part_id", fixed="-x", loaded="+x", force=(0, 0, -10), young=2400, poisson=0.35, size=3.5, fix_label="Wall", load_label="Bag")` makes `build` compute peak and p95 von Mises stress (MPa) and deflection (mm). Its tab is interactive, also in `t3_preview.html` without a server: drag the force arrow to change size and direction, see the weakest direction and cut the part open. Dropping the arrow at another place needs the Studio. The kg value estimates where yielding **starts** at the peak element. It is not a safe working load, so do not promise it as one.
 
@@ -256,11 +273,11 @@ Views are `iso front back left right top bottom`. `--part clamp` shows one part,
 
 ```sh
 t3build try builds/desk-hook --limits
-t3build build builds/desk-hook --printer p1s
+t3build build builds/desk-hook --printer p1s --changes "First version"   # a line for history, or a changes.json from the viewer
 t3build verify builds/desk-hook
 ```
 
-`try --limits` builds the model at both ends of every slider. An `error` under `failed` means that the person can break the model, so narrow the limits or derive the dimension in the code. Failed checks there are fine, and so is everything under `warned`. `build` checks all parts against each other along every motion, arranges the print plates and writes `versions/v001/` with all files. `verify` opens the files again and compares them with the design. If you do not know their printer, ask once and go on. Without `--printer` the plates fit every listed printer.
+`try --limits` builds the model at both ends of every slider. An `error` under `failed` means that the person can break the model, so narrow the limits or derive the dimension in the code. Failed checks there are fine, and so is everything under `warned`. `build` checks all parts against each other as assembled, along every motion, and for a robot in every declared `d.pose` (as `printWarnings` and `interference.poses`), arranges the print plates and writes `versions/v001/` with all files. `verify` opens the files again and compares them with the design. If you do not know their printer, ask once and go on. Without `--printer` the plates fit every listed printer.
 
 **6. Stay reachable.** If your tools can run a command in the background and wake you when it ends (Claude Code: Bash with `run_in_background`), start this first and then send your closing message:
 

@@ -102,8 +102,8 @@ function askReplace(text, yes, no = () => { tools.say = null; paintSay(); }) {
 
 // The meshes are part of the page, so a new model needs a new page. It opens where this one was.
 const KEEP = `open3dbuilds-studio:${DATA.projectId || DATA.title}`;
-function reopen(say) {
-  try { sessionStorage.setItem(KEEP, JSON.stringify({ say, tab: activeTab, yaw: cam.yaw, pitch: cam.pitch, scroll: panelScroll() })); } catch { /* It opens in the default view. */ }
+function reopen(say, scroll = panelScroll()) {
+  try { sessionStorage.setItem(KEEP, JSON.stringify({ say, tab: activeTab, yaw: cam.yaw, pitch: cam.pitch, scroll })); } catch { /* It opens in the default view. */ }
   const url = new URL(location.href);
   url.searchParams.set('tab', activeTab);
   if (url.href === location.href) location.reload(); else location.replace(url);

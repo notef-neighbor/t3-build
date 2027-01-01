@@ -167,7 +167,8 @@
     cursor: pointer; font-size: 12.5px;
   }
   .part-row:hover { background: rgba(255,255,255,0.06); }
-  .part-row.selected { background: rgba(217,119,87,0.18); }
+  .part-row.selected { background: rgba(217,119,87,0.32); box-shadow: inset 3px 0 0 var(--c-terra); color: #fff; }
+  .part-row:focus-visible { outline: 2px solid #93c5fd; }
   .swatch { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; border: 1px solid rgba(255,255,255,0.2); }
   .pname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pmat { font-size: 11px; color: var(--c-muted); font-family: ui-monospace, monospace; }
@@ -188,8 +189,16 @@
   .joint-row input[type=range] { flex: 1; accent-color: var(--c-terra); }
   .param-box { margin-bottom: 8px; padding: 2px 4px 8px; border-bottom: 1px solid var(--c-border); font-size: 12px; }
   .param-box summary { cursor: pointer; padding: 4px 0; color: var(--c-muted); }
-  .param-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 8px; margin-top: 6px; overflow-wrap: anywhere; }
-  .param-row output { font: 500 11.5px/1.5 ui-monospace, monospace; }
+  .drawer input[type=range] { touch-action: pan-y; }
+  .param-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 0 8px; margin-top: 6px; overflow-wrap: anywhere; }
+  .param-row > span { grid-column: 1; }
+  .param-row output { grid-column: 3; font: 500 11.5px/1.5 ui-monospace, monospace; }
+  .param-reset {
+    grid-column: 2; grid-row: 1; width: 22px; height: 18px; padding: 0; border: 1px solid rgba(217,119,87,0.5); border-radius: 5px; align-self: center;
+    background: rgba(217,119,87,0.16); color: #f7b79c; font: 600 12px/1 var(--font-sans, sans-serif); cursor: pointer;
+  }
+  .param-reset:hover { background: rgba(217,119,87,0.32); color: #fff; }
+  .param-reset[hidden] { display: none; }
   .param-row input { grid-column: 1 / -1; width: 100%; height: 24px; margin: 0; accent-color: var(--c-terra); }
 
   /* Joints of a robot: a tree with one row per joint, or per left and right pair */
@@ -238,6 +247,19 @@
     background: rgba(245,158,11,0.13); border: 1px solid rgba(245,158,11,0.42); color: #f6d9a0;
   }
   .try-hud .build-note { margin: 0; padding: 5px 9px; }
+  /* Stays in view while the parameters below it are scrolled. */
+  .build-box { position: sticky; top: -12px; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: -12px -13px 8px; padding: 12px 13px 6px; background: var(--c-panel-solid); }
+  .build-box[hidden] { display: none; }
+  .build-box .build-note { flex: 1 1 130px; margin: 0; }
+  .build-box .rebuild { display: contents; }
+  .try-hud .build-box { position: static; margin: 0; padding: 0; background: none; }
+  .rebuild-btn {
+    padding: 9px 13px; border: 0; border-radius: 8px; background: var(--c-terra); color: #1a0f0a; white-space: nowrap; cursor: pointer;
+    font: 600 12.5px/1 var(--font-sans, sans-serif);
+  }
+  .rebuild-btn:hover { filter: brightness(1.1); }
+  .rebuild-btn:disabled { opacity: 0.65; cursor: progress; }
+  .rebuild-error { flex: 1 1 100%; font-size: 11.5px; line-height: 1.4; color: #fca5a5; overflow-wrap: anywhere; }
   .calc-pairs, .calc-why { margin: 5px 0 0; padding-left: 15px; font-size: 11px; line-height: 1.45; color: var(--c-muted); overflow-wrap: anywhere; }
   .calc-why b { color: var(--c-text); font-weight: 500; }
   .calc-skip small { display: block; margin-top: 2px; font-size: 11px; line-height: 1.4; color: var(--c-muted); overflow-wrap: anywhere; }
@@ -356,7 +378,8 @@
 
   /* Number scale of the stress colors */
   .mpa-scale { display: grid; grid-template-columns: auto 132px auto; align-items: center; gap: 3px 8px; font: 500 11px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .mpa-bar { height: 9px; border-radius: 5px; }
+  .mpa-bar { position: relative; height: 9px; border-radius: 5px; }
+  .mpa-now { position: absolute; top: -3px; bottom: -3px; width: 3px; margin-left: -1.5px; border-radius: 2px; background: #fff; box-shadow: 0 0 3px #000; }
   .mpa-scale small { grid-column: 1 / -1; text-align: center; font: 500 11px/1.3 var(--font-sans, sans-serif); color: var(--c-muted); }
 
   /* Parts that need attention before printing */
@@ -776,6 +799,10 @@
     .rj-poses .dock-btn { height: 30px; }
     .rj-tree :is(button, .rj-side, .rj-link, .rj-name), .rj-line input { height: 30px; }
     .rj-tree .rj-side { width: 30px; }
+    .param-row { margin-top: 10px; }
+    .param-row input { height: 30px; }
+    .param-reset { width: 34px; height: 28px; font-size: 15px; }
+    .rebuild-btn { padding: 11px 15px; }
     .rj-tree .rj-fold { width: 26px; }
     .rj-line { padding-left: 31px; }
     .dock-wrap:has(.ext-hud) { width: calc(100% - 16px); }

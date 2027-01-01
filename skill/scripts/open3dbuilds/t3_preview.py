@@ -11,7 +11,7 @@ Tabs & UX:
   Explode, Change/Pin-to-Edit).
 - Try it: Sunlit wooden desk + scale reference coin + direct mouse drag + a hand that turns the crank
   and holds what the mouse grabs. With the Studio server the parts follow the real MuJoCo engine
-  (`/physics/*`); otherwise, or when it stops answering, an offline JS approximation runs in the page.
+  (`/physics/*`); otherwise, or when it stops answering, an approximation runs in the page itself.
   `#try-engine` switches between the two.
 - A robot has a joint tree with sliders and poses in both. Only MuJoCo moves it in Try it, the page alone shows poses.
 - Stress FEA tabs: Von Mises heatmap + a force arrow and a load slider that solve every size and direction
@@ -49,7 +49,7 @@ from . import __version__
 from .pipeline import fingerprint, revision, saved_settings, unbuilt_source_edits, versions
 from .robot import robot_tree_summary
 from .scene import Body, load as load_scene
-from .stress import VERDICTS, pack_basis, pack_mesh, strength
+from .stress import VERDICTS, WEAKER, pack_basis, pack_mesh, strength
 from .trajectory import load_trajectory
 
 HAND_JS = ("kernel.js", "hand_draw.js", "hand_space.js", "hand_plan.js", "hand.js")  # in the order they need each other
@@ -279,7 +279,8 @@ def _sliders(params: dict, settings: dict) -> list[dict]:
     pinned = set(settings.get("pinned", by_hand)) & by_hand.keys()
     keep = ("label", "unit", "min", "max", "step", "integer")
     return [
-        {"key": key, **{name: spec[name] for name in keep}, "value": by_hand[key] if key in pinned else spec["value"]}
+        {"key": key, **{name: spec[name] for name in keep}, "default": spec.get("default"),
+         "value": by_hand[key] if key in pinned else spec["value"]}  # fmt: skip
         for key, spec in params.items()
     ]
 
@@ -397,7 +398,9 @@ def _shown_study(index: int, study: dict, field: Path, part: dict) -> dict:
     edges = _extract_crease_edges(vertices, faces, angle_deg=30.0)
     judged = strength(part["material"], study["peak"], study["p95"])
     if "q" in npz and "loadOriginMm" in study:
-        lists = {"mesh": pack_mesh(npz), "basis": pack_basis(npz["q"], npz["unitDisp"]), **{key: study.get(key) for key in LOAD_CASE}}
+        # A version of 0.6.0 has the stress per tetrahedron and no `unitStress`.
+        basis = pack_basis(npz["q"], npz["unitDisp"], unit_stress=npz.get("unitStress"))
+        lists = {"mesh": pack_mesh(npz), "basis": basis, **{key: study.get(key) for key in LOAD_CASE}}
     else:
         use_u16 = len(vertices) < 65535
         lists = {
@@ -516,6 +519,7 @@ def _collect_scene_data(project: Path, live_server: bool = False, **source):
         "parts": [*parts.values()],
         "studies": studies,
         "verdicts": {key: {"en": str(say), "ja": say.ja} for key, say in VERDICTS.items()},
+        "weakerFrom": WEAKER,
         "physics": last_phys,
         "physicsStale": _is_stale(last_phys, shown_design),
         # Pages of design.py itself and of a version that is being made have nothing left to build.

@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -37,10 +38,33 @@ DIRECT = (
     "build verify history restore inspect printers check-printers import-printers slice-check selftest physics section trajectory "
     "preview-html look easyeda"
 ).split()
+STUDIO_START_S = 60.0  # the first run of a large design.py counts too. 15 was too short for robots of 45 parts, 30 or more is safe
+FAILED = re.compile(r"[\w.]*(Error|Exception|Interference|Exit)\w*: ")  # how engine.py begins the message of an error
+LINE = 120  # characters. Wider lines are hard to read, narrower ones make a robot fill hundreds of them
+
+
+def compact(data, indent=""):
+    """The JSON with one line for whatever fits on one, so that an agent reads every field in few lines."""
+    flat = json.dumps(data, ensure_ascii=False)
+    if len(indent) + len(flat) <= LINE or not isinstance(data, (dict, list)):
+        return flat
+    inner = indent + "  "
+    if isinstance(data, dict):
+        rows = [f"{json.dumps(key, ensure_ascii=False)}: {compact(value, inner)}" for key, value in data.items()]
+    elif any(isinstance(value, (dict, list)) for value in data):
+        rows = [compact(value, inner) for value in data]
+    else:
+        rows = [""]
+        for word in (json.dumps(value, ensure_ascii=False) for value in data):
+            if rows[-1] and len(inner) + len(rows[-1]) + len(word) + 3 > LINE:
+                rows.append("")
+            rows[-1] += (", " if rows[-1] else "") + word
+    opening, closing = "{}" if isinstance(data, dict) else "[]"
+    return f"{opening}\n{inner}" + f",\n{inner}".join(rows) + f"\n{indent}{closing}"
 
 
 def show(data):
-    print(json.dumps(data, ensure_ascii=False, indent=2))
+    print(compact(json.loads(json.dumps(data, ensure_ascii=False))))
 
 
 # The CAD engine ----------------------------------------------------------------------------------
@@ -62,6 +86,13 @@ def engine(arguments, project=None):
     )
 
 
+def reason(stderr):
+    """The message of the error that ended the engine, with all of its lines: one may name several parts."""
+    lines = [line.rstrip() for line in stderr.strip().splitlines() if line.strip()]
+    first = max((i for i, line in enumerate(lines) if FAILED.match(line)), default=len(lines) - 1)
+    return "\n".join(lines[max(first, 0):])
+
+
 def ask(live, argv):
     """The answer of an engine command, and what went wrong if anything did."""
     done = engine(argv, live.project)
@@ -71,12 +102,11 @@ def ask(live, argv):
         result = None
     problem = result.get("error") if isinstance(result, dict) else None
     if done.returncode and not problem:
-        lines = [line for line in done.stderr.strip().splitlines() if line.strip()]
-        message = lines[-1] if lines else f"The CAD engine stopped with code {done.returncode}"
+        message = reason(done.stderr) or f"The CAD engine stopped with code {done.returncode}"
         if done.returncode < 0 or done.returncode >= 0xC0000000:
             sign = f"signal {-done.returncode}" if done.returncode < 0 else hex(done.returncode)
             message = f"The CAD kernel crashed ({sign}). Simplify the last change"
-        problem = {"message": message[-800:]}
+        problem = {"message": message[:4000]}
     return result, problem
 
 
@@ -140,13 +170,37 @@ def start_studio(args, live, port):
             close_fds=True,
             **({"creationflags": 0x00000208} if os.name == "nt" else {"start_new_session": True}),
         )
-    deadline = time.time() + 15
-    while time.time() < deadline and child.poll() is None:
-        if info := studio_server(live):
-            return info
-        time.sleep(0.08)
-    reason = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
-    raise ValueError("Studio server could not start" + (f": {reason[-1]}" if reason else ""))
+    info, deadline = None, time.time() + STUDIO_START_S
+    try:
+        while time.time() < deadline and child.poll() is None:
+            if info := studio_server(live):
+                return info
+            time.sleep(0.08)
+        late = child.poll() is None
+    finally:
+        if not info:  # also after Ctrl+C: nobody would know of a server that comes up later
+            end(child)
+    said = reason(log.read_text(encoding="utf-8", errors="replace"))
+    problem = f"did not answer within {STUDIO_START_S:g} s and was stopped" if late else "could not start"
+    raise ValueError(f"Studio server {problem}" + (f": {said}" if said else ""))
+
+
+def end(child):
+    """Stop a server that we started, with whatever it started itself, and wait until it is gone."""
+    for name in ("SIGTERM", "SIGKILL"):
+        try:
+            if os.name == "nt":
+                child.kill()
+            else:
+                os.killpg(child.pid, getattr(signal, name))  # it leads its own session
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            child.wait(3)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+
 
 
 def open_studio(args, live):
@@ -228,17 +282,33 @@ def direct(args, argv):
     """The engine answers. A command that publishes a version shows up in the Studio."""
     project = args.project.resolve() if getattr(args, "project", None) else None
     live = Live(project) if project and project.is_dir() else None
+    said = getattr(args, "note", None)
+    if live and said:
+        live.emit("say", text=said[:2000])
     if live and live.active and (args.command == "build" or (args.command == "restore" and not args.to)):
         result, problem = tracked(live, argv)
         if problem:
             raise ValueError(problem["message"])
-        respond(live, result)
+        respond(live, noted(project, result, said))
         return 0
     with live.busy(args.command) if live else nullcontext():
         done = engine(argv, project)
-    sys.stdout.write(done.stdout)
+    try:
+        show(noted(project, json.loads(done.stdout), said))
+    except ValueError:
+        sys.stdout.write(done.stdout)
     sys.stderr.write(done.stderr)
     return done.returncode
+
+
+def noted(project, result, said):
+    """Keep what `build --changes "text"` says about the version, where `history` finds it."""
+    if not said or not isinstance(result, dict) or not result.get("version"):
+        return result
+    from open3dbuilds.pipeline import NOTE
+
+    (project / "versions" / result["version"] / NOTE).write_text(said + "\n", encoding="utf-8")
+    return {"version": result["version"], "changeNote": said, **result}
 
 
 def setup(args):

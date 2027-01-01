@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import mujoco
@@ -131,6 +132,36 @@ def build(d):
     d.sensor("stand_encoder", "stand", kind="encoder")
     d.pose("reach", turn=40)
 '''
+# In the last pose the cart stands 30 mm deep in a wall of 100 x 10 mm.
+CLASH = '''
+import cadquery as cq
+
+def build(d):
+    d.title = "Cart"
+    d.bed = (500, 500, 500)
+    d.part("rail", cq.Workplane("XY", origin=(0, 0, 5)).box(400, 100, 10))
+    d.part("cart", cq.Workplane("XY", origin=(-100, 0, 60)).box(100, 100, 100))
+    d.part("wall", cq.Workplane("XY", origin=(145, 0, 15)).box(90, 100, 10))
+    d.base("rail")
+    d.joint("door", "rail", "wall", axis="y", at=(190, 0, 10))
+    travel = dict(kind="slide", axis="x", at=(0, 0, 10))
+    d.joint("travel", "rail", "cart", **travel, limits=(0, 200))
+    d.pose("home")
+    d.pose("near", travel=149)
+    d.pose("into_the_wall", travel=180)
+'''
+FLOATING = '''
+import cadquery as cq
+
+def build(d):
+    d.title = "Floating"
+    d.part("base", cq.Workplane("XY").box(40, 40, 10))
+    for key, x, y in (("left", -60, 0), ("right", 60, 0), ("far", 0, 90)):
+        d.part(key, cq.Workplane("XY", origin=(x, y, 0)).box(10, 10, 10))
+    d.part("arm", cq.Workplane("XY", origin=(0, 0, 20)).box(10, 10, 20))
+    d.base("base")
+    d.joint("turn", "base", "arm", at=(0, 0, 10))
+'''
 TRACK = '''
 import cadquery as cq
 
@@ -251,6 +282,11 @@ class Humanoid(Project):
                 self.assertEqual((stand["pose"], stand["base"], stand["motors"], stand["dof"]), ("stand", "pelvis", 21, 27))
                 self.assertEqual(told["warnings"], [])
                 self.assertNotIn("jointMotion", told["scope"]["notEvaluated"])
+                # All contacts together carry the robot. A single one carries a part of it.
+                self.assertAlmostEqual(told["totalFloorForceN"], 47.2 * 9.81, delta=5)
+                self.assertIn("totalFloorForceN", told["scope"]["evaluatedMetrics"])
+                if mode == "stability":
+                    self.assertLess(told["max_contact_force_N"], told["totalFloorForceN"])
                 if mode == "push":
                     self.assertTrue(stand["push"]["recovered"])
                     self.assertLess(stand["push"]["recoveryS"], 5)
@@ -306,6 +342,8 @@ class Live(Project):
         state = self.engine.latest()
         json.dumps([info, state], allow_nan=False)
         self.assertEqual((state["controller"], state["pose"], len(state["joints"])), ("hold", "stand", 21))
+        self.assertAlmostEqual(self.run_for(2)["totalFloorForceN"], 47.2 * 9.81, delta=5)
+        self.assertAlmostEqual(self.engine.info()["totalFloorForceN"], 47.2 * 9.81, delta=5)
 
     def test_poses_and_targets(self):
         self.engine.set_pose("crouch")
@@ -540,6 +578,58 @@ def build(d):
         self.assertIsNone(told["parity"])
         self.assertFalse((self.project / "robot/robot.urdf").exists())
         self.assertIn("one axis", told["losses"][-1]["reason"])
+        self.assertIs(told["removedStaleUrdf"], True)
+        self.assertRegex(told["warnings"][-1], "Removed robot.urdf of an earlier export.*one axis")
+        self.assertIs(told["unbuiltEdits"], False)
+        again = robot.export_robot(self.project)
+        self.assertNotIn("removedStaleUrdf", again)
+        self.assertEqual(again["warnings"], [])
+
+    def test_colors_lights_and_the_group_of_sensors(self):
+        """What a viewer shows of the files, read from the files."""
+        self.write(ARM.replace('box(60, 60, 10))', 'box(60, 60, 10), color="#ff8000")').replace('box(4, 4, 4), ', 'box(4, 4, 4), color="#0033ff", '))
+        robot.export_robot(self.project)
+        mjcf = ET.parse(self.project / "robot/robot.xml").getroot()
+        urdf = ET.parse(self.project / "robot/robot.urdf").getroot()
+        geoms = {g.get("name"): g.get("rgba") for g in mjcf.iter("geom")}
+        self.assertEqual((geoms["g_stand"], geoms["g_mark"]), ("1 0.502 0 1", "0 0.2 1 1"))
+        sites = [s for s in mjcf.iter("site") if s.get("name").startswith("cup_")]
+        self.assertGreater(len(sites), 0)
+        self.assertEqual({s.get("group") for s in sites}, {"5"})
+        self.assertIn('group="5"', (self.project / "robot/robot.xml").read_text("utf-8"))
+        self.assertGreater(len(mjcf.findall("worldbody/light")), 0)
+        colors = {m.get("name"): m.find("color").get("rgba") for m in urdf.iterfind("link/visual/material")}
+        self.assertEqual((colors["stand_color"], colors["mark_color"]), ("1 0.502 0 1", "0 0.2 1 1"))
+        self.assertEqual(len(colors), len(list(urdf.iterfind("link/visual"))))
+        self.assertIsNone(urdf.find("link/collision/material"))
+        model = mujoco.MjModel.from_xml_path(str(self.project / "robot/robot.xml"))
+        np.testing.assert_allclose(model.geom("g_stand").rgba, (1, 128 / 255, 0, 1), atol=1e-4)
+
+    def test_build_checks_every_pose_for_interference(self):
+        self.write(CLASH)
+        report = pipeline.build(self.project)
+        poses = report["interference"]["poses"]
+        self.assertEqual((poses["checked"], poses["names"]), (3, ["home", "near", "into_the_wall"]))
+        clash, = poses["overlaps"]
+        self.assertEqual((clash["pose"], {clash["a"], clash["b"]}), ("into_the_wall", {"cart", "wall"}))
+        self.assertAlmostEqual(clash["volumeMm3"], 30000, delta=1)
+        warning, = [w for w in report["printWarnings"] if "into_the_wall" in w]
+        self.assertRegex(warning, r"(cart and wall|wall and cart) overlap by 30000(\.\d+)? mm³")
+        # On the rail itself the wall is a neighbour of the cart. Neighbours overlap around their joint by design, as in the simulation.
+        self.write(CLASH.replace('d.joint("door", "rail", "wall", axis="y", at=(190, 0, 10))', 'd.fix("wall", "rail")'))
+        self.assertEqual(pipeline.build(self.project)["interference"]["poses"]["overlaps"], [])
+
+    def test_build_names_every_floating_part_at_once(self):
+        self.write(FLOATING)
+        with self.assertRaises(ValueError) as caught:
+            pipeline.build(self.project)
+        done = subprocess.run([sys.executable, str(SCRIPTS / "cli.py"), "plan", str(self.project), "--title", "x"], capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0)
+        done = subprocess.run([sys.executable, str(SCRIPTS / "cli.py"), "build", str(self.project)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(done.returncode, 1)
+        for text in (str(caught.exception), done.stderr):
+            for part in ("left", "right", "far"):
+                self.assertRegex(text, rf'{part} is not connected to the base.*Add d\.fix\("{part}", "base"\)')
 
     def test_build_stops_at_an_incomplete_robot(self):
         lost = ARM.replace('    d.base("stand")', '    d.part("lid", cq.Workplane("XY", origin=(0, 0, 13)).box(20, 20, 2))\n    d.base("stand")')

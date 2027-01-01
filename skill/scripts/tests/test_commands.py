@@ -25,9 +25,9 @@ PROJECT = "/tmp/a project"
 class Table(unittest.TestCase):
     def test_mcp_contract(self):
         tools = [c.mcp() for c in commands.BY_TOOL.values()]
-        self.assertEqual(len(tools), 37)
+        self.assertEqual(len(tools), 38)
         digest = hashlib.sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest()[:16]
-        self.assertEqual(digest, "594030af37f8dab5", "The MCP contract changed. If that is on purpose, put the new digest here")
+        self.assertEqual(digest, "7526e5ca95d7754d", "The MCP contract changed. If that is on purpose, put the new digest here")
 
     def test_options_are_defined_only_here(self):
         users = [f.name for f in sorted([*SCRIPTS.glob("*.py"), *SCRIPTS.glob("open3dbuilds/*.py")])
@@ -140,7 +140,7 @@ class Table(unittest.TestCase):
                               timeout=30)
         first, tools, ping, unknown = map(json.loads, done.stdout.splitlines())
         self.assertIn("tools", first["result"]["capabilities"])
-        self.assertEqual(len(tools["result"]["tools"]), 37)
+        self.assertEqual(len(tools["result"]["tools"]), 38)
         self.assertEqual(ping["result"], {})
         self.assertEqual(unknown["error"]["code"], -32601)
 

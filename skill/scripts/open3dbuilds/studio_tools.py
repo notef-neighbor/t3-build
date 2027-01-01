@@ -259,6 +259,7 @@ class Tools:
         self.project, self.live, self.built = project, live, built
         self.lock = threading.Lock()
         self.actions = {
+            "/tool/build": lambda _: self._build({"ok": True}),
             "/easyeda/start-bridge": self.start_bridge,
             "/easyeda/pull": self.pull,
             "/easyeda/import": self.import_board,

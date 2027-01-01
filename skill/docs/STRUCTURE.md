@@ -14,4 +14,4 @@
 
 `mcp_server.py` → `cli.py` → `engine.py` → `open3dbuilds/*`. All three read `commands.py`. Shortcut: `cli.py` runs `sculta`, `circuit`, `pcb`, `firmware` and `report` itself, without the CAD environment.
 
-MuJoCo 4.2.0 was installed by hand into `~/.cache/open3dbuilds/engine-*`. It is in no requirements file, so a rebuilt environment lacks it and `physics`, and the live part of `Try it` stop working.
+`install.sh` installs `mujoco>=4.2.0` and `websockets` into `~/.cache/open3dbuilds/engine-*` alongside the CAD packages. If you rebuild the CAD environment without `install.sh`, install `mujoco>=4.2.0` and `websockets` as well so `physics`, `video`, and live `Try it` keep working.

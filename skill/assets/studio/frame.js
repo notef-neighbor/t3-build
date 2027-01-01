@@ -93,6 +93,7 @@ function moveExplode(dt) {
 
 // Labels over the model. The first ones stay closest to their point, later ones make room above or below them.
 const LABEL_GAP = 4, TOOLBAR_H = 52;
+const keepClear = [], CLEAR_PX = 13; // places that no label may cover, and how far around them, such as the ball of the force arrow
 const label = (cls, text, [x, y]) => `<div class="callout ${cls}" data-x="${x.toFixed(1)}" data-y="${y.toFixed(1)}" style="left:0;top:0;transform:none">${esc(text)}</div>`;
 function placeLabels(cssW, cssH) {
   const els = [...document.querySelectorAll('#callouts [data-x]')];
@@ -100,7 +101,7 @@ function placeLabels(cssW, cssH) {
   const drawer = document.getElementById('drawer'), covers = drawerOpen, sheet = cssW <= 560;
   const right = (covers && !sheet ? drawer.offsetLeft : cssW) - 6;
   const bottom = (covers && sheet ? drawer.offsetTop : document.getElementById('dock-wrap').offsetTop) - 6;
-  const placed = [];
+  const placed = keepClear.map(([x, y]) => ({ x: x - CLEAR_PX, y: y - CLEAR_PX, w: 2 * CLEAR_PX, h: 2 * CLEAR_PX }));
   for (const [el, w, h] of els.map(el => [el, el.offsetWidth, el.offsetHeight])) {
     let x = Math.max(6, Math.min(Number(el.dataset.x) - w / 2, right - w));
     let y = Math.max(TOOLBAR_H, Math.min(Number(el.dataset.y) - h * 1.25, bottom - h)), way = 0;
@@ -112,7 +113,7 @@ function placeLabels(cssW, cssH) {
       y = way > 0 ? down : up;
     }
     // A full column: go beside it, on the side with more room.
-    if (placed.length && (y < TOOLBAR_H || y + h > bottom)) {
+    if (placed.length > keepClear.length && (y < TOOLBAR_H || y + h > bottom)) {
       const left = placed.reduce((a, b) => b.x < a.x ? b : a), last = placed.reduce((a, b) => b.x + b.w > a.x + a.w ? b : a);
       const onLeft = left.x >= right - last.x - last.w, at = onLeft ? left : last;
       x = onLeft ? Math.max(6, left.x - w - LABEL_GAP) : Math.min(right - w, last.x + last.w + LABEL_GAP);
@@ -123,10 +124,12 @@ function placeLabels(cssW, cssH) {
   }
 }
 
-// While a joint is chosen, its parts stand out and all others fade, so that one sees what moves together.
+// While a joint or a part is chosen, it stands out and all others fade, so that one sees what moves together or where it is.
 const JOINT_DIM = 0.42;
 function jointStyle(p, style) {
-  if (!style || !selectedJointName || (activeTab !== 'editor' && activeTab !== 'try')) return style;
+  const lit = activeTab === 'editor' && litPartId;
+  if (!style || !(lit || selectedJointName) || (activeTab !== 'editor' && activeTab !== 'try')) return style;
+  if (lit === p.id) return { ...style, terra: true, alpha: Math.max(style.alpha, 0.9), ghost: false, boost: style.boost + 0.2, edge: 1 };
   if (highlightedPartIds.has(p.id)) return { ...style, terra: true, boost: style.boost + 0.14, edge: 0.95 };
   return { ...style, alpha: Math.min(style.alpha, JOINT_DIM), ghost: true, boost: style.boost - 0.06, edge: 0.2 };
 }
@@ -185,6 +188,8 @@ function drawFrame(now) {
     setText('try-tilt', `${(sim.body ? Q.tiltDeg(sim.body.quat) : 0).toFixed(1)}°`);
     setText('try-imp', `${sim.peakImpactN.toFixed(2)} N`);
   }
+
+  if (activeTab === 'try' && !extReplay.on) keepInSight(dt);
 
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const cssW = canvas.clientWidth, cssH = canvas.clientHeight;
@@ -292,6 +297,7 @@ function drawFrame(now) {
   }
 
   const calloutHtml = [];
+  keepClear.length = 0;
   const st = activeStudy();
   if (st) {
     calloutHtml.push(...drawStudy(vp, st, (cls, text, pt) => { const at = project2D(vp, pt, cssW, cssH); return at ? label(cls, text, at) : ''; }));
@@ -308,7 +314,7 @@ function drawFrame(now) {
       const ledMax = isLed ? Math.max(fwLive.ledRgb[0], fwLive.ledRgb[1], fwLive.ledRgb[2]) : 0;
       const ledBoost = ledMax * 0.25;
       const boost = style.boost + ledBoost + ((mj.grab?.part.id===p.id || mech.grab?.part.id===p.id || (sim.grab && looseParts.includes(p))) ? 0.12
-        : (mech.hoverId===p.id || (activeTab==='editor' && !selectedJointName && selectedPartId===p.id)) ? 0.05 : 0.0);
+        : mech.hoverId===p.id ? 0.05 : 0.0);
       gl.depthMask(!style.ghost);
       if (style.ghost) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
 

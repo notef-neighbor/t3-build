@@ -23,7 +23,7 @@ let explodeAmt = 0;
 let explodeOpen = false;
 let explodeGoal = null; // where the Explode slider is moving to by itself
 const EXPLODE_START = 0.6;
-let selectedPartId = DATA.parts[0]?.id || null;
+let litPartId = null; // the part that somebody chose in the list or on the model
 let openParts = new Set([DATA.parts[0]?.id]);
 let measurePts = [];
 let activeBuildStep = 0;
@@ -159,6 +159,53 @@ function stepBody(dt) {
   sim.peakImpactN = Math.max(sim.peakImpactN, hitN);
 }
 dropBody(20);
+
+// Tilted gravity --------------------------------------------------------------------------------
+// Degrees from the vertical. Friction of 0.6 holds a part up to 31, beyond that everything slides away for good. 15 to 30 is sensible.
+const TILT_MAX = 25;
+const tiltHtml = tilt => `<label class="try-tilt" title="${T('重力の向きを傾けます。床の外へ出そうになると水平に戻します', 'Tilts the direction of gravity. It goes back to level before the model leaves the desk')}">${T('重力の傾き', 'Gravity tilt')}<input id="try-gravity" type="range" min="${-TILT_MAX}" max="${TILT_MAX}" step="1" value="${tilt}"><output id="try-gravity-val">${tilt}°</output></label>`;
+const tiltNow = () => mj.on ? Math.round(mj.state.gravityTilt || 0) : sim.tiltDeg;
+function setTilt(degrees) {
+  const slider = document.getElementById('try-gravity'), tilt = Math.max(-TILT_MAX, Math.min(TILT_MAX, degrees));
+  if (!slider) return;
+  slider.value = tilt; setText('try-gravity-val', `${tilt}°`);
+  if (mj.on) sendCmd({ cmd: 'tilt', degrees: tilt }); else sim.tiltDeg = tilt;
+}
+// A model that slides, falls or walks stays on the screen. Up to STILL from where it started the camera rests, and from
+// FOLLOWED on the model is in the middle. However fast it rolls, it is never more than LAG_MOST ahead of the camera: half of
+// the framed view, so at most 0.5. Things that roll never stop on a slope, so at LEVEL_FROM the slope ends, and at
+// RETURN_FROM, before the edge of the desk, the model goes back to its start. All as shares of `radius`; the desk reaches 6.8.
+const STILL = 0.2, FOLLOWED = 0.6, LAG_MOST = 0.5, LEVEL_FROM = 2.5, RETURN_FROM = 5.5, FOLLOW_S = 0.18;
+const sight = { shift: [0, 0, 0], returned: -Infinity, leveled: -Infinity };
+const canStray = () => mj.on ? !['mechanism', 'robot'].includes(mj.state.mode) || Boolean(mj.info.freeBase) : Boolean(sim.body) && !hasMech && !robotTree;
+// How far each part is from where it was designed, and the whole model by its mass.
+function strayed() {
+  const each = looseParts.map(p => V3.sub(matPt(partMatrix(p), p.com), V3.add(p.com, [0, 0, deskShift]))), grams = looseParts.map(p => Math.max(p.mass_g || 1, 0.1));
+  const all = grams.reduce((a, b) => a + b, 0);
+  return { off: each.reduce((sum, x, i) => V3.add(sum, V3.scale(x, grams[i] / all)), [0, 0, 0]), most: Math.max(...each.map(V3.len)) };
+}
+const wantedShift = off => V3.scale(off, Math.max(0, Math.min(1, (V3.len(off) / radius - STILL) / (FOLLOWED - STILL))));
+function keepInSight(dt) {
+  if (!canStray() || mj.grab || sim.grab) return;
+  let { off, most } = strayed();
+  const away = V3.len(off) / radius, now = performance.now(), untouched = framed.cam === camKey();
+  // The engine needs a moment to answer, so neither is asked twice.
+  const due = (act, when) => when && now - sight[act] > 1500 && Boolean(sight[act] = now);
+  if (due('returned', !(away <= RETURN_FROM))) {
+    setTilt(0);
+    if (mj.on) sendCmd({ cmd: 'reset' }); else { dropBody(4); ({ off } = strayed()); }
+    showToast(T('机の外に出たので、元の位置に戻しました', 'It left the desk, so it was put back where it started'));
+  } else if (due('leveled', most > LEVEL_FROM * radius && tiltNow() !== 0)) {
+    setTilt(0);
+    showToast(T('机から出ないように、重力を水平に戻しました', 'Gravity is level again, so that the model stays on the desk'));
+  }
+  if (!Number.isFinite(V3.len(off))) return;
+  const behind = V3.sub(wantedShift(off), sight.shift), lag = V3.len(behind);
+  const step = V3.scale(behind, 1 - Math.min(Math.exp(-dt / FOLLOW_S), LAG_MOST * radius / Math.max(lag, 1e-9)));
+  if (V3.len(step) < 1e-4) return;
+  cam.target = V3.add(cam.target, step); sight.shift = V3.add(sight.shift, step);
+  if (untouched) framed.cam = camKey();
+}
 
 // MuJoCo engine of the Studio server ---------------------------------------------------------
 const SILENCE_MS = 3000;     // without a state message for this long the page goes offline
@@ -301,7 +348,7 @@ if (DATA.liveServer) {
   document.addEventListener('visibilitychange', () => { mj.lastMsg = performance.now(); });
 }
 // What moves the parts while MuJoCo does not. Nothing in the page can compute the physics of a robot.
-const OFFLINE = robotTree ? T('姿勢表示', 'Pose view') : 'Offline JS';
+const OFFLINE = robotTree ? T('姿勢表示', 'Pose view') : T('ローカル計算', 'Local physics');
 function engineName() {
   return ((mj.info?.engine || 'MuJoCo 4.2').split('.').slice(0, 2).join('.')) + ' Live';
 }
@@ -347,6 +394,7 @@ function jointInfo() {
 // Choosing the chosen joint again lets go of it. The list stays as it is, so the keyboard focus does too.
 function selectJoint(name) {
   const joint = name === selectedJointName ? null : (robotTree && name && robotJoint(name)) || jointInfo().joints.find(j => j.name === name);
+  if (joint) lightPart(null);
   selectedJointName = joint?.name || null;
   highlightedPartIds = new Set(joint ? [...joint.parts, ...(joint.referenceParts || [])] : []);
   for (const b of document.querySelectorAll('#drawer [data-joint]')) {
@@ -367,7 +415,7 @@ function offlineScope() {
       notEvaluated: { contactForce: why, tilt: why, torque: why, elasticDeformation: RIGID_ONLY() } };
   }
   return {
-    solver: 'Offline JS', bodyModel: 'rigid', mode: hasMech ? 'mechanism' : 'free', input: { summary: T('画面での操作', 'Interactive input on this page') },
+    solver: OFFLINE, bodyModel: 'rigid', mode: hasMech ? 'mechanism' : 'free', input: { summary: T('画面での操作', 'Interactive input on this page') },
     contacts: hasMech ? { evaluated: false, pairs: [], excluded: [{ pair, reason: NO_PAIRS() }] }
       : { evaluated: true, pairs: [T('全体（1 つの剛体）× 机', 'Whole assembly as one body × desk')], excluded: [{ pair, reason: T('全部品を 1 つの剛体として動かします', 'All parts move as one rigid body') }] },
     notEvaluated: {

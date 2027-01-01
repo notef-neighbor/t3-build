@@ -61,10 +61,23 @@ DAMPING_TIME_S = .05  # kd / kp of the default controller
 ROTOR_TIME_S = .02
 ASSEMBLED = "assembled"  # the pose without a name: every joint at 0
 DEFAULT_VOLTS = 12.  # if nobody says. It sets the current of a motor, not its force or speed
+# Parts that touch in a turned pose share this much by rounding alone: a hundredth of a millimetre over a square centimetre.
+POSE_OVERLAP_MM3 = 1.
+SENSOR_GROUP = "5"  # viewers and renderers hide this group until somebody asks for it
+# Directional, so that they suit a gear as well as a humanoid.
+LIGHTS = (dict(name="key", dir="-0.4 0.6 -1", diffuse="0.55 0.55 0.55", specular="0.2 0.2 0.2", castshadow="true"),
+          dict(name="fill", dir="0.7 -0.3 -0.5", diffuse="0.2 0.2 0.22", specular="0 0 0", castshadow="false"))
 
 
 def spaced(values):
     return " ".join(str(float(v)) for v in values)
+
+
+def rgba(color):
+    """The attribute of a geom or a URDF material for the "#rrggbb" of a part. Parts without a color keep that of the viewer."""
+    if not re.fullmatch("#[0-9a-fA-F]{6}", color or ""):
+        return {}
+    return dict(rgba=" ".join(f"{int(color[i:i + 2], 16) / 255:.4g}" for i in (1, 3, 5)) + " 1")
 
 
 def _principal(inertia):
@@ -468,6 +481,13 @@ class AssemblyGraph:
 
     # --- the compiler -----------------------------------------------------------------------------
 
+    def joined(self, layout) -> list:
+        """Pairs of links that overlap around a joint by design: they never touch in a model and count as no clash."""
+        moves = {joint.name: link for link in layout.links for joint, _ in link.joints}
+        pairs = [(link, link.parent) for link in layout.links if link.parent]
+        pairs += [(layout.of[e.parent], layout.of[e.child]) for e in layout.cut]
+        return pairs + [(moves[c.child], moves[c.parent]) for c in self.couplings]
+
     def resolve(self) -> Layout:
         """Contract rigid parts to links, choose a tree, and direct it away from the bases."""
         fixed = list(self.fixed)
@@ -661,6 +681,8 @@ class _Writer:
         option = dict(timestep=str(SDF_STEP_S if fine else STEP_S), integrator="implicitfast")
         add(self.root, "option", **{**option, **graph.option})
         asset, self.world = add(self.root, "asset"), add(self.root, "worldbody")
+        for light in LIGHTS:
+            add(self.world, "light", directional="true", **light)
         if graph.floor is not None:
             add(self.world, "geom", **{**dict(name="floor", type="plane", size="0 0 1"), **graph.floor})
         self.bodies = {}
@@ -723,11 +745,7 @@ class _Writer:
             add(body, "geom", **attrs)
 
     def _contacts(self):
-        moves = {joint.name: link for link in self.layout.links for joint, _ in link.joints}
-        pairs = [(link, link.parent) for link in self.layout.links if link.parent]
-        pairs += [(self.layout.of[e.parent], self.layout.of[e.child]) for e in self.layout.cut]
-        pairs += [(moves[c.child], moves[c.parent]) for c in self.graph.couplings]
-        for a, b in pairs:
+        for a, b in self.graph.joined(self.layout):
             self.robot.exclude(a.name, b.name)
 
     def _equalities(self):
@@ -783,7 +801,8 @@ class _Writer:
                 # MuJoCo adds up the contacts inside the site, so it has to enclose the part.
                 low, high = self.graph.parts[sensor["part"]].mesh.bounds
                 at, volume = (low + high) / 2, dict(type="box", size=spaced(((high - low) / 2 + 1) / 1000))
-            ET.SubElement(self.bodies[link.name], "site", name=name, pos=spaced((at - link.origin) / 1000), **volume)
+            ET.SubElement(self.bodies[link.name], "site", name=name, group=SENSOR_GROUP,
+                          pos=spaced((at - link.origin) / 1000), **volume)
         for tag, signal, per, size in SENSORS[kind] if where else ():
             ends = dict(objtype="site", objname=name) if tag == "framequat" else where
             ET.SubElement(self.robot.section("sensor"), tag, name=f"{name}_{signal}", **ends)
@@ -1068,6 +1087,38 @@ def _exclude_hull_overlaps(robot, model):
     return excluded
 
 
+def pose_overlaps(graph) -> list:
+    """Parts that share volume in a named pose, as the solver places them. Links that a joint connects do not count."""
+    import mujoco
+
+    from .geometry import as_manifold
+
+    robot = graph.compile()
+    model = robot.load()
+    data, frames = mujoco.MjData(model), robot.frames(model)
+    joined = {frozenset((a.name, b.name)) for a, b in graph.joined(robot.layout)}
+    solids = {key: as_manifold(p.mesh.vertices, p.mesh.faces) for key, p in graph.parts.items()
+              if p.mesh is not None and p.collide != "none"}
+    links = {key: robot.layout.of[key].name for key in solids}
+    pairs = [(a, b) for a, b in itertools.combinations(solids, 2)
+             if links[a] != links[b] and frozenset((links[a], links[b])) not in joined]
+    found = []
+    for pose in graph.poses:
+        robot.place(model, data, pose)
+        placed, box = {}, {}
+        for key, solid in solids.items():
+            bid, origin = frames[key]
+            turn = data.xmat[bid].reshape(3, 3)
+            placed[key] = solid.transform(np.column_stack((turn, data.xpos[bid] * 1000 - turn @ origin)))
+            box[key] = np.reshape(placed[key].bounding_box(), (2, 3))
+        for a, b in pairs:
+            if (np.minimum(box[a][1], box[b][1]) > np.maximum(box[a][0], box[b][0])).all():
+                volume = (placed[a] ^ placed[b]).volume()
+                if volume > POSE_OVERLAP_MM3:
+                    found.append(dict(pose=pose, a=a, b=b, volumeMm3=round(volume, 3)))
+    return found
+
+
 # --- exports ----------------------------------------------------------------------------------------
 
 
@@ -1132,6 +1183,8 @@ def export_urdf(robot, *, name="robot") -> str:
                 shape = add(element, tag, name=f"{part.id}_{tag}")
                 add(shape, "origin", **xyz(-link.origin))
                 add(add(shape, "geometry"), "mesh", filename=f"meshes/{part.id}.stl", scale="0.001 0.001 0.001")
+                if tag == "visual" and "rgba" in part.geom:
+                    add(add(shape, "material", name=f"{part.id}_color"), "color", rgba=part.geom["rgba"])
     for link in links:
         if not link.parent:
             continue
@@ -1243,7 +1296,7 @@ def export_robot(project, out_dir=None, *, target="warp") -> dict:
     one_of(target, TARGETS, "target")
     project = Path(project).resolve()
     revision, scene = pipeline.revision(project), physics.load_scene(project)
-    warnings = physics.unbuilt_warnings(project)
+    unbuilt = warnings = physics.unbuilt_warnings(project)
     robot = physics.compile_robot(scene, target=target)
     if not robot.portable:
         raise ValueError("d.track() cannot be exported. " + " ".join(x["reason"] for x in robot.losses))
@@ -1259,19 +1312,22 @@ def export_robot(project, out_dir=None, *, target="warp") -> dict:
             raise ValueError(f"robot.xml and robot.urdf do not agree, so nothing was written: {parity}")
     contract.update(title=scene["title"], revision=revision, parity=parity)
 
-    out = Path(out_dir).resolve() if out_dir else project / "robot"
+    out, stale = Path(out_dir).resolve() if out_dir else project / "robot", {}
     files = {**robot.assets, "robot.xml": robot.xml.encode(), "contract.json": (
         json.dumps(contract, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()}
     if urdf:
         files["robot.urdf"] = urdf.encode()
-    else:
-        (out / "robot.urdf").unlink(missing_ok=True)  # one of an earlier export would not belong to this robot.xml
+    elif (out / "robot.urdf").is_file():
+        (out / "robot.urdf").unlink()  # it would not belong to this robot.xml
+        stale = dict(removedStaleUrdf=True)
+        reason = contract["losses"][-1]["reason"].removeprefix("Not written. ")
+        warnings = [*warnings, f"Removed robot.urdf of an earlier export, because URDF cannot describe this robot. {reason}"]
     (out / "meshes").mkdir(parents=True, exist_ok=True)
     for name, raw in files.items():
         (out / name).write_bytes(raw)
     told = {key: contract[key] for key in ("target", "bodyHash", "interfaceHash", "massKg", "poses", "losses", "parity")}
     return dict(ok=True, output=str(out), files=sorted(files), revision=revision, **told, motors=[j.name for j in robot.motors],
-                sensors=[s["name"] for s in robot.sensors], warnings=[*warnings, *robot.warnings], unbuiltEdits=bool(warnings))
+                sensors=[s["name"] for s in robot.sensors], warnings=[*warnings, *robot.warnings], unbuiltEdits=bool(unbuilt), **stale)
 
 
 # --- graphs of scenes ---------------------------------------------------------------------------------
@@ -1296,9 +1352,11 @@ def robot_graph(scene, *, friction, shapes=None, target="warp") -> AssemblyGraph
     for p in scene["parts"]:
         if p["process"] != "reference":
             graph.part(p["id"], p["mesh"], density=p["density"], mass=p.get("mass_g"), weighed=p.get("weighed", True),
-                       collide=(shapes or {}).get(p["id"]) or p.get("collide", "hull"), geom=dict(friction=surface(friction)))
+                       collide=(shapes or {}).get(p["id"]) or p.get("collide", "hull"),
+                       geom=dict(friction=surface(friction), **rgba(p.get("color"))))
         elif p["id"] in named:
-            graph._add(Part(p["id"], p["mesh"], collide="none", exact=False, _inertial=(0., np.zeros(3), np.zeros((3, 3)))))
+            graph._add(Part(p["id"], p["mesh"], collide="none", exact=False, geom=rgba(p.get("color")),
+                            _inertial=(0., np.zeros(3), np.zeros((3, 3)))))
     if base:
         graph.base(**base)
     for r in relations:
@@ -1377,7 +1435,7 @@ def mechanism_graph(parts, links, joints, driver, *, loop, lift_mm=0., carrier=N
             graph.compound(WORLD, [base], (0, 0, 0), [carrier])
     for p in parts:
         graph.part(p["id"], p["mesh"], density=p["density"], mass=p.get("mass_g"), collide=(shapes or {}).get(p["id"], "hull"),
-                   geom=geom, exact=True)
+                   geom={**(geom or {}), **rgba(p.get("color"))}, exact=True)
         if p["id"] not in moving:
             graph.fix(p["id"], base)
 
@@ -1402,7 +1460,7 @@ def loose_graph(parts, groups, *, lift_mm=0., shapes=None, geom=None, static=(),
     for p in parts:
         still = p["id"] in static
         graph.part(p["id"], p["mesh"], density=p["density"], mass=p.get("mass_g"), collide=(shapes or {}).get(p["id"], "hull"),
-                   geom=dict(name="ref_" + p["id"], **(static_geom or {})) if still else geom)
+                   geom={**(dict(name="ref_" + p["id"], **(static_geom or {})) if still else geom or {}), **rgba(p.get("color"))})
         if still:
             graph.fix(p["id"], WORLD)
     for group in groups:

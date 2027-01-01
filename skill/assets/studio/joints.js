@@ -246,7 +246,7 @@ if (robotTree) {
 // Try it --------------------------------------------------------------------------------------
 const CONTROLLERS = { hold: ['姿勢保持', 'Hold pose'], limp: ['脱力', 'Limp'], manual: ['手動', 'Manual'] };
 function renderRobotDock(wrap) {
-  const on = mj.on, btn = (id, label) => `<button class="dock-btn" id="${id}">${label}</button>`, tilt = on ? Math.round(mj.state.gravityTilt || 0) : 0;
+  const on = mj.on, btn = (id, label) => `<button class="dock-btn" id="${id}">${label}</button>`;
   const stats = [['Grab', 'try-f'], ['Tilt', 'try-tilt'], ['Effort', 'try-effort'], ['Contact', 'try-imp']];
   wrap.innerHTML = `
     <div class="try-hud robot-hud">
@@ -258,15 +258,11 @@ function renderRobotDock(wrap) {
         ${posesHtml()}
         ${robotJoints.size ? btn('try-joints', T('関節', 'Joints')) : ''}
         ${on && mj.info.freeBase ? btn('try-flick', T('押す', 'Push')) + btn('try-drop', ui('Drop')) : ''}
-        ${on ? `${btn('try-pause', ui('Pause'))}${btn('try-restart', ui('Restart'))}<label class="try-tilt">${ui('Gravity')}<input id="try-gravity" type="range" min="-40" max="40" step="1" value="${tilt}"><output id="try-gravity-val">${tilt}°</output></label>` : ''}
+        ${on ? `${btn('try-pause', ui('Pause'))}${btn('try-restart', ui('Restart'))}${tiltHtml(tiltNow())}` : ''}
         <button class="dock-btn cta" id="dock-change">Change</button>
       </div>
     </div>`;
   const click = (id, fn) => document.getElementById(id)?.addEventListener('click', () => { tryHintDismissed = true; fn(); });
-  const setTilt = deg => {
-    document.getElementById('try-gravity').value = deg; setText('try-gravity-val', `${deg}°`);
-    sendCmd({ cmd: 'tilt', degrees: deg });
-  };
   document.getElementById('try-gravity')?.addEventListener('input', e => setTilt(Number(e.target.value)));
   click('try-joints', () => showScope(!drawerOpen));
   click('try-flick', () => sendCmd({ cmd: 'flick', dir: 1 }));
@@ -286,7 +282,39 @@ function updateRobotHud(s) {
 // Notice that the page and its physics are older than design.py ---------------------------------
 const buildNote = () => DATA.unbuiltEdits ? T('デザイン変更済み — 先に build してください', 'Design edited — run build first')
   : physOutdated() && activeTab === 'try' ? T('デザイン変更済み — 物理を再実行してください', 'Design edited — run physics again') : '';
-const buildNoteHtml = () => `<p class="calc-stale build-note" role="status" ${buildNote() ? '' : 'hidden'}>${esc(buildNote())}</p>`;
-function paintBuildNotes() {
-  for (const el of document.querySelectorAll('.build-note')) { el.textContent = buildNote(); el.hidden = !el.textContent; }
+// The note and, where a server can do it, the button that builds. A running build keeps its clock when the panel is drawn anew.
+const rebuild = { began: 0, clock: 0, error: '' };
+function rebuildHtml() {
+  if (!DATA.liveServer || (!DATA.unbuiltEdits && !rebuild.began)) return '';
+  const seconds = rebuild.began && Math.round((performance.now() - rebuild.began) / 1000);
+  return `<button type="button" class="rebuild-btn" ${rebuild.began ? 'disabled' : ''}>${rebuild.began ? T(`ビルド中… ${seconds} 秒`, `Building… ${seconds} s`) : T('再ビルド', 'Rebuild')}</button>${rebuild.error ? `<small class="rebuild-error" role="alert">${esc(rebuild.error)}</small>` : ''}`;
 }
+const buildNoteHtml = () => `<div class="build-box" ${buildNote() || rebuild.began ? '' : 'hidden'}><p class="calc-stale build-note" role="status" ${buildNote() ? '' : 'hidden'}>${esc(buildNote())}</p><span class="rebuild">${rebuildHtml()}</span></div>`;
+function paintBuildNotes() {
+  if (!DATA.unbuiltEdits) rebuild.error = '';
+  for (const box of document.querySelectorAll('.build-box')) {
+    const note = box.querySelector('.build-note'), button = box.querySelector('.rebuild'), html = rebuildHtml();
+    note.textContent = buildNote();
+    note.hidden = !note.textContent;
+    box.hidden = !note.textContent && !html;
+    if (button.innerHTML !== html) button.innerHTML = html;
+  }
+}
+// One click for what `t3build build` does. The new meshes come with a new page, which opens where this one was.
+async function rebuildDesign() {
+  if (rebuild.began || tools.job) return tools.job && showToast(T('別の処理が終わってから押してください', 'Another action is still running'));
+  const savedScroll = panelScroll();
+  Object.assign(rebuild, { began: performance.now(), error: '', clock: setInterval(paintBuildNotes, 1000) });
+  paintBuildNotes();
+  const answer = await runTool(T('再ビルド', 'Rebuild'), '/tool/build', {});
+  clearInterval(rebuild.clock);
+  rebuild.began = 0;
+  if (answer?.ok) {
+    remember('open3dbuilds-rebuilt', answer.built);
+    return reopen(null, savedScroll);
+  }
+  rebuild.error = T(`ビルドできませんでした: ${answer?.error || '原因不明'}`, `The build failed: ${answer?.error || 'unknown reason'}`);
+  tools.say = null;
+  paintBuildNotes();
+}
+for (const id of ['drawer', 'dock-wrap']) document.getElementById(id).addEventListener('click', e => { if (e.target.closest('.rebuild-btn')) rebuildDesign(); });

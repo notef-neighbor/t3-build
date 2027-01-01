@@ -574,15 +574,23 @@ class RevisionTest(unittest.TestCase):
             project = Path(folder)
             self.assertEqual(pipeline.revision(project), "live")
             (project / "design.py").write_text("ANGLE = 28")
+            st0 = (project / "design.py").stat()
             first = pipeline.revision(project)
             self.assertEqual(first, "live-" + pipeline.fingerprint(project)[:12])
-            with mock.patch.object(pipeline, "fingerprint", side_effect=AssertionError("read again")):
-                self.assertEqual(pipeline.revision(project), first)
+            # Same byte length and identical mtime_ns (coarse Linux filesystems) must still advance revision.
             (project / "design.py").write_text("ANGLE = 52")
+            os.utime(project / "design.py", ns=(st0.st_atime_ns, st0.st_mtime_ns))
             second = pipeline.revision(project)
+            self.assertNotEqual(second, first)
             (project / "inputs").mkdir()
             (project / "inputs" / "size.txt").write_text("4")
             self.assertEqual(len({first, second, pipeline.revision(project)}), 3)
+            # Large inputs (>256 KB) still use the stat cache when untouched.
+            (project / "inputs" / "big.step").write_bytes(b"0" * (300 * 1024))
+            big_rev = pipeline.revision(project)
+            with mock.patch.object(pipeline, "fingerprint", side_effect=AssertionError("read again")):
+                self.assertEqual(pipeline.revision(project), big_rev)
+            (project / "inputs" / "big.step").unlink()
             # Non-CAD drafts (SPICE netlist / firmware source) must NOT invalidate the CAD revision (R18 #43 P2-1).
             with_input = pipeline.revision(project)
             for draft in ("circuit.cir", "firmware.c", "firmware.rs"):
@@ -767,7 +775,7 @@ TOOL_POSTS = [
     "/easyeda/start-bridge", "/easyeda/pull", "/easyeda/import", "/easyeda/update-heights", "/easyeda/enclosure",
     "/easyeda/export-outline", "/sculta/eval", "/sculta/render", "/sculta/draw", "/sculta/convert",
     "/circuit/simulate", "/circuit/from-pcb", "/circuit/netlist", "/circuit/gadget", "/pcb/generate",
-    "/firmware/flash", "/firmware/step",
+    "/firmware/flash", "/firmware/step", "/tool/build",
 ]  # fmt: skip
 
 
@@ -1396,7 +1404,7 @@ class PageTest(BrowserCase):
         began = time.monotonic()
         page.wait("!mj.on", 4500)
         self.assertTrue(2.0 < time.monotonic() - began < 4.0)
-        self.assertEqual(page.js("document.getElementById('try-engine').textContent"), "Offline JS")
+        self.assertEqual(page.js("document.getElementById('try-engine').textContent"), "Local physics")
         self.assertEqual(page.js("document.getElementById('toast').style.display"), "block")
         self.assertGreater(page.js("mech.t"), 0.1)
         self.assertNotIn("try-pause", page.js("document.getElementById('dock-wrap').innerHTML"))
@@ -1408,13 +1416,13 @@ class PageTest(BrowserCase):
         page("click", sel="[data-tab=editor]")
         page("click", sel="[data-tab=try]")
         time.sleep(0.4)
-        self.assertFalse(page.js("mj.on || mj.connecting"), "the choice of Offline JS is kept")
+        self.assertFalse(page.js("mj.on || mj.connecting"), "the choice of local physics is kept")
 
     def test_unavailable_engine_stays_offline(self):
         with mock.patch.object(studio_server, "create_engine", side_effect=ImportError("no mujoco")):
             self.open("try")
             self.page.wait("mj.info && !mj.connecting")
-            self.assertEqual(self.page.js("document.getElementById('try-engine').textContent"), "Offline JS")
+            self.assertEqual(self.page.js("document.getElementById('try-engine').textContent"), "Local physics")
             self.page("click", sel="#try-flick")
             self.page.wait("mech.t > 0.02")
         self.assertFalse([r for r in self.page("requests") if "/physics/stream" in r or "/physics/cmd" in r])
@@ -1491,10 +1499,10 @@ class PageTest(BrowserCase):
         self.assertGreater(seen["onMesh"], 100)
         self.assertEqual(seen["found"], {"case": seen["onMesh"]})
         # The note names the place on the part as designed, also where the drawing exaggerates the bending.
-        page.js("(() => { const st = activeStudy(); for (let i = 2; i < st.d.length; i += 3) st.d[i] = 1; stressCache.clear(); setView('top'); cam.target = [0, 0, 0]; })()")
+        page.js("(() => { const st = activeStudy(); for (let i = 2; i < st.d.length; i += 3) st.d[i] = 0.05; stressCache.clear(); setView('top'); cam.target = [0, 0, 0]; })()")
         hit = page.js("""(() => { const r = canvas.getBoundingClientRect();
           const h = pickSurface({ clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }); return [h.hitWorld[2], h.hitCad[2]]; })()""")
-        np.testing.assert_allclose(hit, [10, 4], atol=0.01)
+        np.testing.assert_allclose(hit, [4.3, 4], atol=0.01)
         self.assertEqual(page.js(look)["found"].keys(), {"case"})
         self.assertIsNone(page.js("pickSurface({ clientX: 500, clientY: 300 }, true)"))
 
@@ -1502,9 +1510,9 @@ class PageTest(BrowserCase):
         self.open("study-1")
         self.assertEqual(self.page.js("[0.004, 0.43, 9.96, 21.4].map(percent)"), ["< 0.1%", "0.4%", "10.0%", "21%"])
         self.page.js("(() => { const st = activeStudy(); st.p95 = 0.13; st.peak = 0.24; st.peakPctStrength = 0; renderDrawer(); renderDock(); })()")
+        self.page.wait("document.body.innerText.includes('Peak 0.5% of strength')")
         text = self.page.js("document.body.innerText")
-        self.assertIn("Red = 0.4% of yield", text)
-        self.assertNotRegex(text, r"\b0(\.0)?% of yield")
+        self.assertNotRegex(text, r"(?<![\d.])0(\.0)?% of (yield|strength)")
 
     def test_pins_hide_on_the_print_bed(self):
         page = self.page
@@ -1691,7 +1699,7 @@ class ScopeTest(BrowserCase):
         # The open panel follows the engine that runs.
         page("click", sel="#try-engine")
         page.wait("!mj.on")
-        self.assertIn("Offline JS (approx)", page.js(self.TEXT))
+        self.assertIn("Local physics (approx)", page.js(self.TEXT))
         self.assertIsNone(page.js("document.getElementById('try-contact-scope')"))
         page("click", sel="#btn-try-scope")
         self.assertTrue(page.js("document.getElementById('drawer').inert"))
@@ -1712,7 +1720,7 @@ class ScopeTest(BrowserCase):
         page("size", width=390, height=844)
         fits = """['stage-tr', 'drawer'].every(id => { const r = document.getElementById(id).getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth; })
           && document.documentElement.scrollWidth <= innerWidth"""
-        for lang, title, words in (("en", "Mock crank", ("Not evaluated", "Offline JS (approx)", "coupled parts")),
+        for lang, title, words in (("en", "Mock crank", ("Not evaluated", "Local physics (approx)", "coupled parts")),
                                    ("ja", "歯車ハンドル", ("未評価", "計算範囲", "固定部品", "有効慣性"))):  # fmt: skip
             with self.subTest(lang):
                 publish(self.project, f"v00{2 if lang == 'en' else 3}", SLEEVE, title=title)
@@ -1740,7 +1748,7 @@ class ScopeTest(BrowserCase):
         self.page("goto", url=Path(export_preview(self.project)["html"]).as_uri() + "?tab=try")
         self.page("click", sel="#btn-try-scope")
         text = self.page.js(self.TEXT)
-        for words in ("Last run (mechanism)", "Offline JS approximation", "Driver held at 191 rpm", "9.58e-7 kg·m²"):
+        for words in ("Last run (mechanism)", "local physics approximation", "Driver held at 191 rpm", "9.58e-7 kg·m²"):
             self.assertIn(words, text)
         # The inertia of a design with other joints says nothing about this one.
         run["mechanism"] = {**COUPLED, "joints": [coupled("j_crank_rot", ["crank"], 1.0, True)]}
@@ -1776,7 +1784,7 @@ class StalePhysicsTest(BrowserCase):
         self.assertIn("sleeve", text)
         self.assertNotIn("e-7", text)
         text = self.show("v001", "try")
-        for words in ("Last physics run is from an older revision. Re-run physics", "Offline JS (approx)", "sleeve"):
+        for words in ("Last physics run is from an older revision. Re-run physics", "Local physics (approx)", "sleeve"):
             self.assertIn(words, text)
         for words in ("e-7", "191 rpm", "Last run", "0.125 N"):
             self.assertNotIn(words, text)
@@ -1922,7 +1930,7 @@ class ExternalReplayTest(BrowserCase):
         text = page.js(ScopeTest.TEXT)
         for words in ("External calculation", "Planar C++ contact solver", "2D <planar> approximation", "outside T3 Build", "2.00 s", "Frames"):
             self.assertIn(words, text)
-        self.assertNotIn("Offline JS", text)
+        self.assertNotIn("Local physics", text)
         self.assertNotIn("older revision", text)
         page("click", sel="[data-tab=editor]")
         self.assertFalse(page.js(self.BADGE))
@@ -3224,12 +3232,12 @@ class LampFrameTest(LampCase, BrowserCase):
         page("size", width=390, height=844)
         page("goto", url=self.file)
         seen = "(() => { const e = document.getElementById('try-offline'), r = document.getElementById('stage-tr').getBoundingClientRect(); return [e.tagName, e.textContent, e.checkVisibility(), r.left >= 0 && r.right <= innerWidth]; })()"
-        self.assertEqual(page.js(seen), ["SPAN", "Offline JS · approx", True, True])
+        self.assertEqual(page.js(seen), ["SPAN", "Local physics · approx", True, True])
         self.live.emit("session.start", lang="ja")
         design = self.project / "design.py"
         design.write_text(design.read_text("utf-8").replace('"Lamp"', '"ランプ"'), "utf-8")
         page("goto", url=Path(export_preview(self.project)["html"]).as_uri() + "?tab=try")
-        self.assertEqual(page.js(seen), ["SPAN", "オフライン物理（近似）", True, True])
+        self.assertEqual(page.js(seen), ["SPAN", "ローカル計算（近似）", True, True])
         with mock.patch.object(studio_server, "create_engine", side_effect=ImportError("no mujoco")):
             self.open("try")
             self.assertTrue(page.js("Boolean(document.getElementById('try-engine')) && !document.getElementById('try-offline')"))

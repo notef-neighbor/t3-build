@@ -95,9 +95,9 @@ t3build firmware step ./pocket --btn btn_a --ticks 3 --dt-ms 16.5 --png ./screen
 
 - **マルチモデル＆マルチ環境対応**: **T3 Code** 上で **Claude / GPT・Codex / Gemini** どのモデルからでも利用でき、**Codex・Claude Code・Gemini CLI** 単体でもそのまま動作
 - **パラメトリック B-Rep CAD（`Editor`）**: CadQuery + OpenCASCADE 厳密ソリッド、分解表示、2 点計測、**Pin-to-Edit**（`Change`）、`Following Agent` ライブ追従
-- **500 Hz 物理シミュレーション＆汎用ロボティクス（`Try it`）**: **MuJoCo 4.2** による歯車・スライド・4 節閉リンク・凹形状 SDF 衝突＆**6 語 API（`base`/`joint`/`fix`/`couple`/`pose`/`sensor`）で組める多関節ロボット・ヒューマノイド**（`t3build robot export` で単一正本 **`robot.xml` (MJCF) / `robot.urdf` / `contract.json`** を自動パリティ検証付き出力、Studio 階層関節ツリー＆左右対称ペア表示、`Hold / Limp / Manual` 姿勢保持、**Pure-Rust WASM+Native 3D 核（`t3_kernel.wasm`）**＋**4 握りリアル 3D ハンド**）
+- **500 Hz 物理シミュレーション＆汎用ロボティクス（`Try it`）**: **MuJoCo 4.2** による歯車・スライド・4 節閉リンク・凹形状 SDF 衝突＆**6 語 API（`base`/`joint`/`fix`/`couple`/`pose`/`sensor`）で組める多関節ロボット・ヒューマノイド**（`t3build robot export` で単一正本 **`robot.xml` (MJCF) / `robot.urdf` / `contract.json`** を自動パリティ検証付き出力、`t3build video` で物理・歩行・機構シミュレーションの **MP4 動画書き出し**、Studio 階層関節ツリー＆左右対称ペア表示、`Hold / Limp / Manual` 姿勢保持、**Pure-Rust WASM+Native 3D 核（`t3_kernel.wasm`）**＋**4 握りリアル 3D ハンド**）
 - **0.13 ms 触れる 3D 四面体 FEA 強度解析**: **gmsh + scikit-fem + `t3_kernel.wasm`** による 3 軸厳密 2 次形式応力解析 — 3D 荷重矢印の大きさ＆向きを **0.13 ms**（オフライン HTML でも！）で厳密リアルタイム更新、**最弱方向の自動検出**、ライブ荷重位置移動（`30〜120 ms`）、断面カット表示、固定面破線枠＆誠実な変形開始荷重目安（未知材料は `notEvaluated`）
-- **半自動プライバシー保護 Issue 報告（`t3build report`）**: ローカルパスや秘密情報を自動マスクした GitHub Issue ドラフトを作成し、ユーザーの明示承認後のみ `--submit` で投稿（MCP 全 37 ツール対応）
+- **半自動プライバシー保護 Issue 報告（`t3build report`）**: ローカルパスや秘密情報を自動マスクした GitHub Issue ドラフトを作成し、ユーザーの明示承認後のみ `--submit` で投稿（MCP 全 38 ツール対応）
 - **1 プロンプト Pure-Rust PCB（`PCB` / `t3-pcb` v0.2.2）**: Node.js 不要のネイティブ Rust 配線エンジン（**SOIC / TSSOP / QFN・LGA / QFP / DIP・Pico 40ピン / SOT-223 / 任意 `custom` パッド**・**0.125〜0.5 mm 自動ファインピッチグリッド**・**0.15 mm〜大電流 1.0–2.0 mm+ 可変配線幅**・**標準記号＋直交実配線の可読 KiCad/SVG 回路図**・広範電源短絡＆LCSC 実品番台帳ガード付き）で **JLCPCB 発注 ZIP**・**KiCad プロジェクト**・SVG・自動筐体を一括生成（PCA9685＋BMI270 搭載の `imu_servo_controller` テンプレ同梱）＋**EasyEDA Pro** ライブ連携
 - **SPICE 回路連成（`Circuit`）**: **ngspice 47** によるモータードライバ＆電力保存 PCB 電源ツリー過渡解析（単独再実行可能な `circuit.cir`）
 - **実コンパイル C / Rust ファームウェア HIL（`Firmware`）**: `clang` / `rustc` でネイティブコンパイルし、3D WebGL 2 液晶＋物理 3D ボタン＋`ngspice` 連動 3.3V 電圧降下再起動をライブ動作

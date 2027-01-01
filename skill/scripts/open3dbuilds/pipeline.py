@@ -22,6 +22,7 @@ from .live import Live, locked, patient, swap
 from .printers import updated
 
 ROOT = Path(__file__).resolve().parents[2]
+NOTE = "note.txt"  # beside files/ of a version, so that verify still finds the exact kit
 UNBUILT = "live"  # the version of a project without a build, and how its revisions begin
 
 
@@ -57,7 +58,9 @@ def versions(project):
 def summary(project):
     return [
         dict(
-            version=v.name, **{k: r[k] for k in ("title", "revision", "sourceHash", "time", "settings")}
+            version=v.name,
+            **{k: r[k] for k in ("title", "revision", "sourceHash", "time", "settings")},
+            **({"note": (v / NOTE).read_text("utf-8").strip()} if (v / NOTE).is_file() else {}),
         )
         for v in versions(project)
         for r in [read_json(v / "files/report.json")]
@@ -104,6 +107,7 @@ def fingerprint(project, files=None):
 
 
 _live_revisions = {}  # project -> (stamps of its CAD sources, revision)
+_LARGE_REVISION_BYTES = 256 * 1024  # small CAD sources hash in ~30 us, avoiding coarse mtime races
 
 
 def revision(project: Path) -> str:
@@ -113,7 +117,10 @@ def revision(project: Path) -> str:
         return built[-1].name
     try:
         files = _revision_files(project)
-        stamps = [(str(f), s.st_mtime_ns, s.st_size) for f in files for s in [f.stat()]]
+        stats = [(f, f.stat()) for f in files]
+        if sum(s.st_size for _, s in stats) <= _LARGE_REVISION_BYTES:
+            return f"{UNBUILT}-{fingerprint(project, files)[:12]}"
+        stamps = [(str(f), s.st_mtime_ns, s.st_size, s.st_ino) for f, s in stats]
         known_stamps, found = _live_revisions.get(project, (None, None))
         if stamps != known_stamps:
             found = f"{UNBUILT}-{fingerprint(project, files)[:12]}"
@@ -217,6 +224,31 @@ def known(d, asked):
         raise ValueError(f"Unknown parameter(s): {', '.join(unknown)}. This design has {list(d.params)}")
 
 
+def check_poses(robot, t):
+    """Parts that share space in a pose of d.pose, for the report, with a sentence for each pair.
+
+    A warning and no error: a pose is a target for a controller, and the parts can still be printed.
+    """
+    from .robot import pose_overlaps
+
+    names = list(robot.poses)
+    try:
+        overlaps = pose_overlaps(robot)
+    except (ImportError, ValueError) as exc:  # without the solver nobody can tell where a pose puts the parts
+        return dict(checked=0, names=names, overlaps=[]), [
+            t(f"未能检查姿势中的干涉：{exc}", f"The poses could not be checked for interference: {exc}",
+              f"ポーズの干渉を確認できませんでした: {exc}")
+        ]
+    return dict(checked=len(names), names=names, overlaps=overlaps), [
+        t(f"姿势“{o['pose']}”中 {o['a']} 与 {o['b']} 重叠 {o['volumeMm3']:.10g} mm³，请调整 d.pose 或零件形状",
+          f"Pose \"{o['pose']}\": {o['a']} and {o['b']} overlap by {o['volumeMm3']:.10g} mm³. "
+          "Change d.pose(...) or the parts",
+          f"ポーズ「{o['pose']}」で {o['a']} と {o['b']} が {o['volumeMm3']:.10g} mm³ 重なっています。"
+          "d.pose(...) か部品の形を直してください")
+        for o in overlaps
+    ]
+
+
 def render(source, work, version, settings, parent, asked=()):
     import numpy as np
 
@@ -259,11 +291,13 @@ def render(source, work, version, settings, parent, asked=()):
             recorder.finish(complete=hasattr(d, "machine"))
     write_json(snapshot / "settings.json", d.settings)
     prepare(d)
+    robot = None
     if d.has_robot_graph():
         from .robot import robot_graph
 
         parts = [{**p.info, **vars(p), "mesh": p.mesh} for p in d.parts.values()]
-        robot_graph({"parts": parts, "robot": d.robot_spec()}, friction=0).check()
+        robot = robot_graph({"parts": parts, "robot": d.robot_spec()}, friction=0)
+        robot.check()
     check = sweep()
     scenes = []
     for scene in d.scenes:
@@ -275,6 +309,9 @@ def render(source, work, version, settings, parent, asked=()):
     if d.spin_settings:
         d.driver["spin"] = spin_model(d)
     beds = lay_out(d)
+    if robot and robot.poses:
+        check["poses"], warnings = check_poses(robot, d.t)
+        d.warnings += warnings
     manufacturing(files, d, beds)
     published.save(files, {p.id: p.mesh for p in d.parts.values()})
     studies = []

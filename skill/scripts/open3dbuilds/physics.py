@@ -245,6 +245,7 @@ MIN_PROBE_G = .005  # keeps the default probe of a millimetre well above the sma
 MIN_PROBE_INERTIA = 1e-14  # kg·m². MuJoCo refuses anything below 1e-15
 MAX_SCATTER = 64
 SCATTER_TRIES = 31  # the first draw and 30 more
+FLOOR_WINDOW_S = .2  # averages out the rocking of a robot that stands. Longer would still see a landing
 # A ball at rest on an SDF surface buzzes at up to 10 mm/s without going anywhere. Over 50 ms that
 # averages out, while a probe that is still under way keeps its speed.
 SPEED_WINDOW_S = .05
@@ -485,7 +486,7 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
                                                     "駆動は直動なので、回転数はありません。")))
         limits.append(Say("Joints follow their designed ratios exactly: no backlash, bearing friction or motor limits.",
                           "関節は設計どおりの比で正確に動きます。ガタ、軸受の摩擦、モーターの限界は含みません。"))
-    contacts = True
+    contacts, on_floor = True, False
     if mode == "mechanism":
         exclude("mechanism parts <-> mechanism parts",
                 "Joint ratios only. Teeth, surfaces and stops made of geometry do not touch.",
@@ -498,6 +499,7 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
             limits.append(Say("Floor contact covers the whole assembly on its free base, moving parts included.",
                               "床との接触は、固定していないベースに載った全体（動く部品を含む）で計算します。"))
             metrics = joints + motion + ["max_contact_force_N"] + tilt
+            on_floor = True
         else:
             contacts = False
             exclude("parts <-> floor", "The base is fixed in space and there is no floor.",
@@ -564,9 +566,11 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
         if robot.graph.floor is None:
             exclude("parts <-> floor", "The base is fixed in space and there is no floor.", "ベースは空間に固定され、床はありません。")
             skipped.update(dict.fromkeys(tilt, Say("The base is fixed in space and cannot tip.", "ベースは空間に固定され、倒れません。")))
+            skipped["totalFloorForceN"] = excluded[-1]["reason"]
         else:
             pairs.append("parts <-> floor")
             metrics += tilt
+            on_floor = True
         limits.append(Say("Each motor holds its joint with a PD controller inside a straight line from stall force to free speed. "
                           "No heat, battery sag, gear backlash, bearing play or sensor noise.",
                           "各モーターは、停動の力から無負荷の速さまでの直線の範囲で、PD 制御により関節を保ちます。"
@@ -576,7 +580,7 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
             limits.append(Say(f"The rotor inertia is an estimate for: {', '.join(guessed)}. Set d.joint(armature=) to state it.",
                               f"回転子の慣性は推定値です: {', '.join(guessed)}。d.joint(armature=) で指定できます。"))
     else:
-        moving, fixed = [p["id"] for p in dynamic], []
+        moving, fixed, on_floor = [p["id"] for p in dynamic], [], True
         pairs.append("dynamic parts <-> floor")
         if any(not PAYLOAD_REF_RE.match(pid) for pid in reference):
             pairs.append("dynamic parts <-> reference parts")
@@ -597,6 +601,12 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
     if reference and "dynamic parts <-> reference parts" not in pairs:
         exclude("reference parts <-> everything", "Reference parts are only shown. They have no mass and no contact.",
                 "参照部品は表示だけです。質量も接触もありません。")
+    if on_floor and (robot or source["kind"] != "interactive"):  # the live stream only has it for a robot
+        metrics.append("totalFloorForceN")
+        limits.append(Say("max_contact_force_N is the largest force at a single contact point. totalFloorForceN adds up all "
+                          f"contacts with the floor, in a run as the mean over its last {FLOOR_WINDOW_S * 1000:g} ms.",
+                          "max_contact_force_N は 1 つの接触点での最大の力です。totalFloorForceN は床とのすべての接触の合計で、"
+                          f"実行結果では最後の {FLOOR_WINDOW_S * 1000:g} ms の平均です。"))
     if source["kind"] == "interactive":
         # The same quantities under their names in the live stream.
         metrics += ["grabN"] if robot else ["phase", "rpm", "torqueNm", "grabN"]
@@ -1092,6 +1102,19 @@ def _contact_force(model, data, log=None):
     return peak
 
 
+def _floor_force(model, data):
+    """What presses on the floor over all of its contacts, in newtons. A thing at rest shows its weight here."""
+    import mujoco
+
+    floor = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+    total, force = 0., np.zeros(6)
+    for i in range(data.ncon if floor >= 0 else 0):
+        if floor in data.contact[i].geom:
+            mujoco.mj_contactForce(model, data, i, force)
+            total += float(force[0])
+    return total
+
+
 def _set_gravity(model, degrees):
     angle = math.radians(degrees)
     model.opt.gravity[:] = [9.81 * math.sin(angle), 0., -9.81 * math.cos(angle)]
@@ -1498,7 +1521,8 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         reference_centers = {p["id"]: p["mesh"].center_mass for p in parts if p["process"] == "reference"}
         part_max_speed = dict.fromkeys(centers, 0.)
         max_disp = max_tilt = max_contact_f = peak_rpm = max_error = 0.
-        instability, trials = [], []
+        instability, trials, floor_forces = [], [], []
+        weighs = "totalFloorForceN" in scope["evaluatedMetrics"]
         # Automatic resets can clear warning counts before the last frame.
         warning_counts = data.warning.number.copy()
         tilt_bodies = set(body_ids.values())
@@ -1549,6 +1573,8 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
                     instability.append("Non-finite MuJoCo state. Replay stopped at the last valid frame.")
                     replay_s = frames[-1]["t"]
                     break
+                if weighs and t_now > replay_s - FLOOR_WINDOW_S:
+                    floor_forces.append(_floor_force(model, data))
                 if step and mechanism:
                     max_error = max(max_error, _coupling_error(sim))
                     if driver and driver["type"] == "hinge":
@@ -1682,6 +1708,7 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
             "final_tilt_deg": round(final_tilt, 1),
             "max_displacement_mm": round(max_disp, 2),
             "max_contact_force_N": _significant(max_contact_f) if trial else round(max_contact_f, 2),
+            **({"totalFloorForceN": round(float(np.mean(floor_forces or [0.])), 2)} if weighs else {}),
             "parts": part_results,
             "frames_count": len(frames),
             "frames": frames,

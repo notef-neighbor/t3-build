@@ -230,7 +230,7 @@ class HumanoidOfflineTest(RobotPage):
                                  [None, False, False, False, False])
                 self.assertIn("t3build studio", page.js("document.getElementById('try-pose-only').textContent"))
                 self.assertIn("No physics is computed here", page.js("document.getElementById('calc-scope').textContent"))
-                self.assertNotIn("Offline JS", page.js("document.body.innerText"))
+                self.assertNotIn("Local physics", page.js("document.body.innerText"))
                 before = page.js(MATRICES)
                 time.sleep(0.3)
                 self.assertEqual(page.js(MATRICES), before)
@@ -252,6 +252,7 @@ class HumanoidOfflineTest(RobotPage):
                     page = self.offline(tab, size)
                     self.assertEqual(page.js(f"document.querySelector('{box} .build-note').innerText"), UNBUILT)
                     self.assertTrue(page.js(f"document.querySelector('{box} .build-note').checkVisibility()"))
+                    self.assertFalse(page.js("Boolean(document.querySelector('.rebuild-btn'))"), "nothing could build it here")
         # A page of design.py as it is now is not behind.
         self.assertFalse(t3_preview.render_html(self.project, force_source=True)[1]["unbuiltEdits"])
         pipeline.build(self.project)
@@ -262,6 +263,7 @@ class HumanoidOfflineTest(RobotPage):
             write_json(self.project, "try_physics.json", {"mode": "stability", "revision": revision})
             page = self.offline("try")
             self.assertEqual(page.js("document.querySelector('#dock-wrap .build-note').textContent"), words)
+            self.assertFalse(page.js("Boolean(document.querySelector('.rebuild-btn'))"))
 
     def test_an_unfinished_robot_still_has_a_page(self):
         with tempfile.TemporaryDirectory(prefix="o3d_test_") as tmp:
@@ -317,6 +319,22 @@ class HumanoidLiveTest(RobotPage):
                 self.assertGreaterEqual(min(bars), 0)
                 self.assertEqual(self.page("logged"), [])
 
+    def test_a_robot_on_tilted_gravity_stays_in_sight(self):
+        """Limp on the steepest slope it slides, and is still there at the end, with the gravity level before it leaves the desk."""
+        page = self.start()
+        self.assertEqual(page.js("(({ min, max }) => [min, max])(document.getElementById('try-gravity'))"), ["-25", "25"])
+        page.js("setTilt(90)")
+        page.wait("mj.state.gravityTilt === 25")
+        self.assertEqual(self.text("#try-gravity-val"), "25°")
+        page("click", sel='[data-controller="limp"]')
+        for _ in range(25):
+            time.sleep(0.4)
+            place, away = page.js("(() => { const at = strayed(); return [matPt(partMatrix(looseParts[0]), looseParts[0].com), V3.len(at.off) / radius]; })()")
+            x, y = self.screen(place)
+            self.assertTrue(0 < x < DESKTOP[0] and 0 < y < DESKTOP[1], (x, y))
+            self.assertLess(away, 6)
+            self.assertGreater(place[2], -50)
+
     def test_parts_follow_the_joints_of_the_engine(self):
         page = self.start()
         page("click", sel='#dock-wrap [data-pose="crouch"]')
@@ -347,6 +365,191 @@ class HumanoidLiveTest(RobotPage):
         source.write_text(old, encoding="utf-8")
         page.wait("document.querySelector('.build-note').hidden")
         self.assertNotIn("unbuiltEdits", self.status())
+
+
+class WorkbenchTest(RobotPage):
+    """Sliders, the parts list and the button that builds, in the Studio with a real design."""
+
+    DESIGN = """import cadquery as cq
+def build(d):
+    d.title = "Tray"
+    width = d.param("width", 40, 20, 80, label="Width")
+    for i in range(9):
+        d.param(f"spare_{i}", 10 + i, 1, 40, label=f"Spare {i}")
+    if width > 75:
+        raise ValueError("Wider than the drawer")
+    for i in range(14):
+        d.part(f"tile_{i:02d}", cq.Workplane().box(width / 4, 8, 4).translate((0, 11 * i, 2)), label=f"Tile {i}")
+"""
+    VALUES = "[...document.querySelectorAll('#drawer [data-param]')].map(s => [s.dataset.param, Number(s.value)])"
+    SCROLL = "document.querySelector('#drawer .drawer-scroll').scrollTop"
+
+    def start(self, size=DESKTOP):
+        self.resize(size)
+        self.open("editor")
+        if not self.page.js("drawerOpen"):
+            self.page("click", sel="#btn-drawer")
+        time.sleep(0.4)
+        return self.page
+
+    def middle(self, selector):
+        return self.page.js(f"(() => {{ const r = document.querySelector({json.dumps(selector)}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()")
+
+    def finger(self, start, by, steps=12, end=True):
+        page = self.page
+        page("touch", type="touchStart", points=[start])
+        for k in range(1, steps + 1):
+            page("touch", type="touchMove", points=[[start[0] + by[0] * k / steps, start[1] + by[1] * k / steps]])
+        if end:
+            page("touch", type="touchEnd", points=[])
+            time.sleep(0.35)
+
+    def saved(self):
+        file = self.project / "settings.json"
+        return json.loads(file.read_text()).get("params", {}) if file.is_file() else {}
+
+    def test_a_finger_scrolls_past_the_sliders(self):
+        page = self.start((390, 844))
+        first, kept = page.js(self.VALUES), self.saved()
+        page.js("globalThis.events = []; for (const t of ['input', 'change']) document.getElementById('drawer').addEventListener(t, e => events.push(t)); void 0")
+        travelled = 0
+        for share in (0.1, 0.35, 0.6, 0.9):
+            for drift in (0, 14, -14):
+                page.js(f"document.querySelector('#drawer .drawer-scroll').scrollTop = 0")
+                box = page.js("(() => { const r = document.querySelector('[data-param=spare_1]').getBoundingClientRect(); return [r.left, r.width, r.top + r.height / 2]; })()")
+                self.finger([box[0] + box[1] * share, box[2]], (drift, -110))
+                travelled += page.js(self.SCROLL) > 40
+        self.assertEqual(travelled, 12, "every stroke scrolls")
+        for share in (0.05, 0.5, 0.95):
+            page.js(f"document.querySelector('#drawer .drawer-scroll').scrollTop = 0")
+            box = page.js("(() => { const r = document.querySelector('[data-param=spare_0]').getBoundingClientRect(); return [r.left, r.width, r.top + r.height / 2]; })()")
+            self.finger([box[0] + box[1] * share, box[2]], (0, 0), steps=1)
+        time.sleep(0.8)
+        self.assertEqual((page.js(self.VALUES), page.js("events"), self.saved()), (first, [], kept))
+        self.assertFalse([r for r in page("requests") if r.startswith("POST")])
+
+    def test_a_finger_moves_a_slider_sideways(self):
+        page = self.start((390, 844))
+        box = page.js("(() => { const r = document.querySelector('[data-param=width]').getBoundingClientRect(); return [r.left, r.width, r.top + r.height / 2]; })()")
+        # From the far end of the track: the value goes on from 40 and does not jump to the finger.
+        self.finger([box[0] + box[1] * 0.6, box[2]], (box[1] / 4 + 9, 2), end=False)
+        value = page.js("Number(document.querySelector('[data-param=width]').value)")
+        self.assertAlmostEqual(value, 55, delta=2.5)
+        page("touch", type="touchEnd", points=[])
+        page.wait("!document.querySelector('.build-box').hidden")
+        self.assertEqual(self.saved()["width"], value)
+        self.assertAlmostEqual(page.js("Number(document.querySelector('[data-param=width]').value)"), value)
+
+    def test_reset_of_one_parameter(self):
+        page = self.start()
+        button = "document.querySelector('[data-reset=\"width\"]')"
+        self.assertEqual(page.js("[...document.querySelectorAll('.param-reset')].filter(b => !b.hidden).length"), 0)
+        page.js("(() => { const s = document.querySelector('[data-param=width]'); s.value = 62; for (const t of ['input', 'change']) s.dispatchEvent(new Event(t, { bubbles: true })); })()")
+        self.assertTrue(page.js(f"{button}.checkVisibility()"))
+        self.assertEqual(page.js(f"{button}.title"), "Reset Width to 40 mm")
+        page.wait("!document.querySelector('.build-box').hidden")
+        page("click", sel='[data-reset="width"]')
+        self.assertEqual(page.js(self.VALUES)[0], ["width", 40])
+        self.assertTrue(page.js(f"{button}.hidden"))
+        page.wait("document.querySelector('.build-box').hidden")
+
+    def test_one_click_builds_the_new_design(self):
+        page = self.start()
+        self.assertFalse(page.js("Boolean(document.querySelector('.rebuild-btn'))"))
+        page.js("(() => { const s = document.querySelector('[data-param=width]'); s.value = 60; s.dispatchEvent(new Event('change', { bubbles: true })); })()")
+        page.wait("document.querySelector('#drawer .rebuild-btn')?.checkVisibility()", 3000)
+        self.assertEqual((self.text(".build-note"), self.text(".rebuild-btn")), (UNBUILT, "Rebuild"))
+        page.js(f"{self.SCROLL} = 90")
+        self.assertTrue(page.js("(() => { const r = document.querySelector('.rebuild-btn').getBoundingClientRect(); return document.elementFromPoint(r.left + 9, r.top + 9)?.className === 'rebuild-btn'; })()"), "in reach while scrolled")
+        page("click", sel=".rebuild-btn")
+        self.assertRegex(self.text(".rebuild-btn"), r"^Building… \d+ s$")
+        self.assertTrue(page.js("document.querySelector('.rebuild-btn').disabled"))
+        page.wait("typeof DATA !== 'undefined' && DATA.version === 'v002'", 60000)
+        page.wait("document.getElementById('toast').textContent === 'Rebuilt as v002'")
+        bounds = page.js("DATA.parts[0].bounds")
+        self.assertAlmostEqual(bounds[1][0] - bounds[0][0], 15, places=1)
+        self.assertEqual(page.js("[document.querySelector('.build-box').hidden, activeTab, Boolean(document.querySelector('.rebuild-btn'))]"), [True, "editor", False])
+        # The banner grew and went, and the rows held their place on the screen meanwhile.
+        self.assertAlmostEqual(page.js(self.SCROLL), 90, delta=30)
+
+    def test_a_build_that_fails_says_why(self):
+        page = self.start()
+        page.js("(() => { const s = document.querySelector('[data-param=width]'); s.value = 78; s.dispatchEvent(new Event('change', { bubbles: true })); })()")
+        page.wait("document.querySelector('#drawer .rebuild-btn')?.checkVisibility()", 3000)
+        page("click", sel=".rebuild-btn")
+        page.wait("document.querySelector('.rebuild-error')", 60000)
+        self.assertIn("Wider than the drawer", self.text(".rebuild-error"))
+        self.assertEqual(page.js("[DATA.version, document.querySelector('.rebuild-btn').disabled, document.querySelector('.rebuild-btn').textContent]"), ["v001", False, "Rebuild"])
+        page("clear")  # Chromium logs the answer with 422
+
+    STYLES = "DATA.parts.map(p => [p.id, jointStyle(p, partStyle(p))]).map(([id, s]) => [id, s.terra === true, s.ghost, s.boost, s.alpha])"
+
+    def test_a_chosen_part_stands_out_and_the_list_stays(self):
+        for size in (DESKTOP, (390, 844)):
+            with self.subTest(size):
+                page = self.start(size)
+                self.assertFalse(any(lit for _, lit, *_ in page.js(self.STYLES)))
+                row = '.part-item[data-pid="tile_09"] .part-row'
+                page.js(f"document.querySelector({json.dumps(row)}).scrollIntoView({{ block: 'center' }}); document.querySelector({json.dumps(row)}).mark = 1; void 0")
+                at = page.js(self.SCROLL)
+                self.assertGreater(at, 50)
+                page("click", sel=row)
+                self.assertEqual(page.js(self.SCROLL), at)
+                self.assertEqual(page.js(f"document.querySelector({json.dumps(row)}).mark"), 1, "not drawn anew")
+                self.assertEqual(page.js("[...document.querySelectorAll('.part-row.selected')].map(r => r.closest('.part-item').dataset.pid)"), ["tile_09"])
+                for key, lit, ghost, boost, alpha in page.js(self.STYLES):
+                    self.assertEqual((lit, ghost), (key == "tile_09", key != "tile_09"), key)
+                    self.assertTrue(boost > 0.15 and alpha > 0.85 if lit else alpha < 0.5, key)
+                page.js("renderDrawer()")
+                self.assertEqual(page.js(self.SCROLL), at, "also when the whole list is drawn anew")
+                page("press", key="Escape")
+                self.assertEqual(page.js("[litPartId, document.querySelectorAll('.part-row.selected').length]"), [None, 0])
+                self.assertFalse(any(lit for _, lit, *_ in page.js(self.STYLES)))
+
+    def test_a_part_chosen_on_the_model_shows_its_row(self):
+        page = self.start()
+        page.js(f"{self.SCROLL} = 0")
+        page.wait("T3Kernel.bvhBuild() === 0")
+        x, y = self.screen(page.js("(p => matPt(partMatrix(p), [p.com[0], p.com[1], p.bounds[1][2]]))(DATA.parts[13])"))
+        page("mouse", do="click", args=[x, y])
+        self.assertEqual(page.js("litPartId"), "tile_13")
+        self.assertTrue(page.js("""(() => { const r = document.querySelector('.part-row.selected').getBoundingClientRect(), box = document.querySelector('.drawer-scroll').getBoundingClientRect();
+          return r.top >= box.top - 1 && r.bottom <= box.bottom + 1; })()"""))
+        page("mouse", do="click", args=[60, 640])
+        self.assertIsNone(page.js("litPartId"))
+
+    def text(self, selector):
+        return self.page.js(f"document.querySelector({json.dumps(selector)}).textContent")
+
+
+class RollingTest(RobotPage):
+    """Nothing holds a ball on a slope."""
+
+    DESIGN = """import cadquery as cq
+def build(d):
+    d.title = "Ball"
+    d.part("ball", cq.Workplane().sphere(12).translate((0, 0, 12)), label="Ball")
+"""
+
+    def test_a_ball_never_leaves_the_screen(self):
+        page = self.offline("editor")
+        page.js("switchTab('try')")
+        page.wait("sim.body && sim.body.origin[2] - deskShift < 0.6")
+        page.js("(() => { const s = document.getElementById('try-gravity'); s.value = 25; s.dispatchEvent(new Event('input')); })()")
+        self.assertEqual(page.js("sim.tiltDeg"), 25)
+        most = 0
+        for _ in range(60):
+            time.sleep(0.15)
+            # All read between the same two frames: it moves several times its size in one call.
+            x, y, away, back = page.js("""(() => { const r = canvas.getBoundingClientRect();
+              const vp = M4.mul(M4.persp(0.62, r.width / r.height, 0.5, 9999), M4.lookAt(getEye(), cam.target, [0, 0, 1]));
+              const p = project2D(vp, matPt(partMatrix(looseParts[0]), looseParts[0].com), r.width, r.height);
+              return [p[0] + r.left, p[1] + r.top, V3.len(strayed().off) / radius, sim.tiltDeg]; })()""")
+            self.assertTrue(0 < x < DESKTOP[0] and 45 < y < DESKTOP[1], (x, y, away))
+            most = max(most, away)
+        self.assertGreater(most, 1, "it did roll")
+        self.assertLess(most, 6)
+        self.assertEqual((back, page.js("document.getElementById('try-gravity-val').textContent")), (0, "0°"))
 
 
 class FourBarTest(RobotPage):

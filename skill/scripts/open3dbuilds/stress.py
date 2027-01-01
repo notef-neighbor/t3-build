@@ -1,9 +1,12 @@
 """Optional small-strain isotropic linear elasticity. N, mm, MPa.
 
-The stiffness of a study is factorised once. Three loads of 1 N at the loaded site then give, for every
-tetrahedron, the six numbers of a quadratic form Q with vm² = fᵀQf, and for every node a displacement that is
-linear in f. So any force at that site is a multiplication, on the page too, and a load that moves to
-another site is one more solve with the same factors.
+The stiffness of a study is factorised once. Three loads of 1 N at the loaded site then give, for every node,
+a stress and a displacement that are linear in the force f, and so the six numbers of a quadratic form Q with
+vm² = fᵀQf. So any force at that site is a multiplication, on the page too, and a load that moves to another
+site is one more solve with the same factors.
+
+The stress is read at the corners of the tetrahedra and averaged at each node, not read at their centroids:
+bending is largest at the surface, which no centroid reaches.
 """
 
 from __future__ import annotations
@@ -24,9 +27,10 @@ import numpy as np
 from .answer import Say, japanese
 from .scene import study_relations
 
-PAIRS = np.array([[0, 1, 2, 0, 0, 1], [0, 1, 2, 1, 2, 2]])  # the order xx, yy, zz, xy, xz, yz in Q
+PAIRS = np.array([[0, 1, 2, 0, 0, 1], [0, 1, 2, 1, 2, 2]])  # the order xx, yy, zz, xy, xz, yz in Q and in a stress
+TWICE = np.array([1, 1, 1, 2, 2, 2])  # xy, xz and yz stand for two numbers of a symmetric tensor
 KGF = 9.80665  # N per kg of load
-WEAKER = 1.25  # how much more stress another direction must cause to be worth a warning. 1.1 to 1.5 is sensible
+WEAKER = 1.20  # how much more stress another direction must cause to be worth a warning. 1.1 to 1.5 is sensible
 MOVED_SHARE = 0.02  # a moved load covers at most this part of the surface, on a palm-sized case about a fingertip
 CACHED_MODELS = 2  # factorised studies kept in memory. A large one takes about 0.4 GB
 
@@ -104,9 +108,9 @@ YIELD_MPA = {
 }
 TARGET_SF = 2.0
 VERDICTS = {
-    "pass": Say("Estimated pass", "合格の見込み"),
+    "pass": Say("Estimated pass", "合格見込み"),
     "review": Say("Review required", "要確認"),
-    "marginal": Say("Marginal", "余裕が小さい"),
+    "marginal": Say("Marginal", "余裕小"),
     "weak": Say("Likely weak", "強度不足の恐れ"),
     "notEvaluated": Say("Strength not evaluated", "強度は未評価"),
 }
@@ -150,7 +154,7 @@ def strength(material, peak, p95) -> dict:
 def von_mises(q, force):
     """The stress of each row of Q for a force, or for each row of many forces."""
     f = np.asarray(force, float)
-    return np.sqrt(np.maximum((f[..., PAIRS[0]] * f[..., PAIRS[1]] * (1, 1, 1, 2, 2, 2)) @ q.T, 0))
+    return np.sqrt(np.maximum((f[..., PAIRS[0]] * f[..., PAIRS[1]] * TWICE) @ q.T, 0))
 
 
 def weakest(q):
@@ -158,6 +162,11 @@ def weakest(q):
     values, vectors = np.linalg.eigh(q[:, [[0, 3, 4], [3, 1, 5], [4, 5, 2]]])
     worst = int(values[:, -1].argmax())
     return vectors[worst, :, -1], math.sqrt(values[worst, -1])
+
+
+def quadratic(unit_stress):
+    """Q[node] of the deviatoric stresses [node, load] of three unit loads."""
+    return 1.5 * (unit_stress[:, PAIRS[0]] * unit_stress[:, PAIRS[1]]) @ TWICE
 
 
 def _area_vectors(triangles):
@@ -180,10 +189,8 @@ class Model:
 
     def factorise(self, young, poisson):
         from scipy.sparse.linalg import splu
-        from skfem import Basis, asm
-        from skfem.models.elasticity import lame_parameters, linear_elasticity, linear_stress
-        from skfem.quadrature import get_quadrature
-        from skfem.refdom import RefTet
+        from skfem import asm
+        from skfem.models.elasticity import lame_parameters, linear_elasticity
 
         lame = lame_parameters(young, poisson)
         stiffness = asm(linear_elasticity(*lame), self.basis).tocsr()
@@ -197,10 +204,43 @@ class Model:
         for i, dofs in enumerate(self.basis.split_indices()):
             axis[dofs] = i
         self.held_axis = axis[self.held]
-        # One stress tensor at the centroid of each tetrahedron.
-        self.centroids = Basis(self.mesh, self.element, quadrature=get_quadrature(RefTet, 1))
-        self.stress = linear_stress(*lame)
+        self.shear = lame[1]
+        self._corners()
         self._surface()
+
+    def _corners(self):
+        """How the stress at the nodes follows from the displacement: the slope of each shape function at each corner."""
+        from scipy.sparse import csr_matrix
+        from skfem.refdom import RefTet
+
+        mesh, cells = self.mesh, self.mesh.t.shape[1]
+        square = np.concatenate([np.ones((cells, 4, 1)), mesh.p.T[mesh.t.T]], axis=2)
+        inverse = np.linalg.inv(square)
+        toward = inverse[:, 1:].transpose(0, 2, 1)  # [cell, corner, axis], the slope of each barycentric coordinate
+        slopes = np.zeros((cells, 4, 10, 3))
+        # A quadratic shape function is λ(2λ - 1) at a corner of the cell and 4λμ in the middle of an edge.
+        for corner in range(4):
+            slopes[:, corner, :4] = -toward
+            slopes[:, corner, corner] = 3 * toward[:, corner]
+            for edge, ends in enumerate(RefTet.edges):
+                if corner in ends:
+                    slopes[:, corner, 4 + edge] = 4 * toward[:, ends[0] + ends[1] - corner]
+        self.slopes = slopes
+        self.cell_dofs = np.concatenate([self.basis.nodal_dofs[:, mesh.t], self.basis.edge_dofs[:, mesh.t2e]], axis=1)
+        volumes = np.repeat(np.abs(np.linalg.det(square)), 4)
+        nodes = mesh.t.T.ravel()
+        shares = volumes / np.bincount(nodes, volumes)[nodes]
+        self.average = csr_matrix((shares, (nodes, np.arange(len(nodes)))), (mesh.p.shape[1], len(nodes)))
+
+    def unit_stress(self, moved):
+        """[node, load, 6] deviatoric stress for displacements[dof, load], averaged over the cells around each node by volume."""
+        found = np.empty((self.mesh.p.shape[1], moved.shape[1], 6))
+        for load, u in enumerate(moved.T):
+            slope = np.einsum("tcka,bkt->tcab", self.slopes, u[self.cell_dofs], optimize=True)
+            sigma = self.shear * (slope[:, :, PAIRS[0], PAIRS[1]] + slope[:, :, PAIRS[1], PAIRS[0]])
+            sigma[:, :, :3] -= sigma[:, :, :3].mean(axis=2, keepdims=True)
+            found[:, load] = self.average @ sigma.reshape(-1, 6)
+        return found
 
     def _surface(self):
         mesh = self.mesh
@@ -215,7 +255,7 @@ class Model:
         self.faces = faces
 
     def press(self, facets):
-        """1 N along x, y and z, spread evenly over the facets → (Q per tetrahedron, displacement[dof, load], reaction[load])."""
+        """1 N along x, y and z, spread evenly over the facets → (stress[node, load, 6], displacement[dof, load], reaction[load])."""
         from skfem import FacetBasis, LinearForm, asm
         from skfem.helpers import sym_grad
 
@@ -228,9 +268,7 @@ class Model:
         reaction = np.stack([np.bincount(self.held_axis, pull[:, i], 3) for i in range(3)])
         if not np.isfinite(moved).all() or np.linalg.norm(reaction + np.eye(3), axis=1).max() > 1e-5:
             raise ValueError("Unbalanced reactions. Review constraints and mesh.")
-        sigma = np.stack([self.stress(sym_grad(self.centroids.interpolate(u))).mean(axis=-1) for u in moved.T])
-        sigma -= np.eye(3)[:, :, None] * np.trace(sigma, axis1=1, axis2=2)[:, None, None] / 3
-        return 1.5 * np.einsum("aije,aije->ea", sigma[PAIRS[0]], sigma[PAIRS[1]]), moved, reaction
+        return self.unit_stress(moved), moved, reaction
 
     def at_nodes(self, moved):
         """[node, load, axis] of the displacement at the corners of the tetrahedra."""
@@ -385,7 +423,8 @@ def solve(path, case, volume):
     if error > 0.04:
         raise ValueError("Volume mesh deviates by >4% from CAD. Refine the study.")
     model.factorise(E, nu)
-    q, moved, reaction = model.press(model.loaded)
+    unit_stress, moved, reaction = model.press(model.loaded)
+    q = quadratic(unit_stress)
     judged = assess(case, model, q, model.loaded, force)
     unit, nodes, mesh = model.at_nodes(moved), model.mesh.p.T, model.mesh
     result = dict(
@@ -396,20 +435,21 @@ def solve(path, case, volume):
         reaction=(force @ reaction).tolist(),
         displacement=float(np.linalg.norm((moved @ force).reshape(-1, 3), axis=1).max()),
         volumeError=error,
-        method="Quadratic tetrahedra / centroid von Mises / linear static",
+        method="Quadratic tetrahedra / nodal averaged von Mises / linear static",
         **judged,
     )
     data = {
         "vertices": nodes,
         "faces": model.faces,
         "disp": np.einsum("nfa,f->na", unit, force),
-        "stress": von_mises(q, force)[model.owner],
+        "stress": von_mises(q, force)[model.faces].max(axis=1),  # of the three nodes of each face
         "fixedCenter": nodes[mesh.facets[:, model.fixed]].mean(axis=(0, 1)).tolist(),
         "loadCenter": nodes[mesh.facets[:, model.loaded]].mean(axis=(0, 1)).tolist(),
         # For any other force or place: see pack_mesh, pack_basis and move_load_site.
         "tets": mesh.t.T.astype(np.uint32),
         "faceTet": model.owner.astype(np.uint32),
         "q": q,
+        "unitStress": unit_stress.astype(np.float32),
         "unitDisp": unit.astype(np.float32),
     }
     return result, data
@@ -435,7 +475,7 @@ def unpack(packed) -> dict:
 def pack_mesh(data, level=9) -> dict:
     """The tetrahedra of a study with their outer faces, for cuts through the inside. It stays the same when the load moves.
 
-    A node is at `low + step * nodes`. `faceTet` is the tetrahedron, and so the row of Q, behind each face.
+    A node is at `low + step * nodes`. `faceTet` is the tetrahedron behind each face.
     """
     nodes = np.asarray(data["vertices"], float)
     low = nodes.min(axis=0)
@@ -446,15 +486,17 @@ def pack_mesh(data, level=9) -> dict:
                       faceTet=np.asarray(data["faceTet"]).astype("<u2"), **ids)}  # fmt: skip
 
 
-def pack_basis(q, unit_disp, level=9) -> dict:
+def pack_basis(q, unit_disp, level=9, unit_stress=None) -> dict:
     """Stress and displacement for every force at one site, in 16 bits per number.
 
     With g = frame · f, the force in N in the axes in which the part is measured, `Q = q * qScale[0]` and `U = u * uScale[load]`:
 
-        vm² = Q0 g0² + Q1 g1² + Q2 g2² + 2 (Q3 g0 g1 + Q4 g0 g2 + Q5 g1 g2)     MPa², per tetrahedron
+        vm² = Q0 g0² + Q1 g1² + Q2 g2² + 2 (Q3 g0 g1 + Q4 g0 g2 + Q5 g1 g2)     MPa², per row of Q
         displacement[axis] = Σ g[load] U[load][axis]                               mm, per node
 
-    `q` has 6 numbers per tetrahedron and `u` 3 loads × 3 axes per node, the order that `fea_open` of the kernel takes.
+    `q` has 6 numbers per row and `u` 3 loads × 3 axes per node, the order that `fea_open` of the kernel takes.
+    With `unit_stress` the page gets `s` instead, 3 loads × 6 numbers of the deviatoric stress `S = s * qScale[0]` per node
+    in the axes of the part, and makes Q from it. Unlike Q, a stress may be interpolated between nodes, for a cut.
     Everything stays in the frame: give the kernel g instead of f. Its `fea_weakest` would then answer in the frame
     and per unit of g, so take the direction from `weakestDir`.
     A long part is thousands of times stiffer along its length than across. Without the frame, 16 bits would
@@ -467,9 +509,13 @@ def pack_basis(q, unit_disp, level=9) -> dict:
     turned = (full / np.outer(most, most))[:, PAIRS[0], PAIRS[1]]
     moved = np.einsum("nfa,fg->nga", unit_disp, axes / most)
     reach = np.abs(moved).max(axis=(0, 2)) / 32767
-    return {"tetCount": len(q), "nodeCount": len(unit_disp), "frame": (most[:, None] * axes.T).tolist(),
+    if unit_stress is None:
+        lists = {"q": np.rint(turned * 32767).astype("<i2")}
+    else:
+        lists = {"s": np.rint(np.einsum("nfk,fg->ngk", unit_stress, axes / most) * 32767).astype("<i2")}
+    return {"rowCount": len(q), "nodeCount": len(unit_disp), "frame": (most[:, None] * axes.T).tolist(),
             "qScale": [1 / 32767], "uScale": reach.tolist(),
-            **_packed(level, q=np.rint(turned * 32767).astype("<i2"),
+            **_packed(level, **lists,
                       u=np.rint(moved / reach[:, None]).astype("<i2"))}  # fmt: skip
 
 
@@ -477,7 +523,9 @@ def unpack_basis(packed):
     """(frame, Q, U[node, load, axis]) in the axes of the frame, as the page computes them."""
     arrays = unpack(packed)
     u = arrays["u"].reshape(-1, 3, 3) * np.array(packed["uScale"])[:, None]
-    return np.array(packed["frame"]), arrays["q"].reshape(-1, 6) * packed["qScale"][0], u
+    scale = packed["qScale"][0]
+    q = quadratic(arrays["s"].reshape(-1, 3, 6) * scale) if "s" in arrays else arrays["q"].reshape(-1, 6) * scale
+    return np.array(packed["frame"]), q, u
 
 
 # A load that moves ---------------------------------------------------------------------------------------
@@ -547,7 +595,8 @@ def move_load_site(project, study, load_origin_mm, load_dir=None, load_n=None) -
         case, model = _model(version, number)
         start = time.perf_counter()
         facets = model.footprint(origin)
-        q, moved, _ = model.press(facets)
+        unit_stress, moved, _ = model.press(facets)
+        q = quadratic(unit_stress)
     given = np.array(case["force"], float)
     towards = given if towards is None else towards
     force = towards / np.linalg.norm(towards) * (np.linalg.norm(given) if newtons is None else newtons)
@@ -565,6 +614,6 @@ def move_load_site(project, study, load_origin_mm, load_dir=None, load_n=None) -
         **result,
         "force": force.tolist(),
         "displacement": float(np.linalg.norm((moved @ force).reshape(-1, 3), axis=1).max()),
-        "basis": pack_basis(q, model.at_nodes(moved), level=1),
+        "basis": pack_basis(q, model.at_nodes(moved), level=1, unit_stress=unit_stress),
         "solveMs": round((time.perf_counter() - start) * 1000, 1),
     }

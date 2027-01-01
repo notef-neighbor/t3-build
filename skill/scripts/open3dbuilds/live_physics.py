@@ -164,7 +164,7 @@ class LivePhysicsEngine:
                               strokeQ=j["Q"] * j["scale"])
                 joints = physics._joint_report(self.sim)
             elif self.mode == "robot":
-                inertia = dict(robotTree=robot_tree_summary(self.scene), controllers=list(_CONTROLLERS))
+                inertia = dict(robotTree=robot_tree_summary(self.scene), controllers=list(_CONTROLLERS), **self._floor_force())
             return dict(available=not self._closed, engine=f"MuJoCo {self._mj.__version__}",
                         mode=self.mode, freeBase=self.free_base, zShiftMm=self.sim.z_shift_mm,
                         driver=driver, joints=joints, movable=list(self._movable), warnings=list(self.sim.warnings),
@@ -227,7 +227,7 @@ class LivePhysicsEngine:
             self._mj.mj_kinematics(self.model, self.data)
             state = dict(poses=physics._free_poses(self.sim, self.scene), joints={}, phase=0., rpm=0.)
         if self.mode == "robot":
-            state.update(joints=physics.robot_joints(self.sim), controller=self._controller, pose=self._pose)
+            state.update(joints=physics.robot_joints(self.sim), controller=self._controller, pose=self._pose, **self._floor_force())
         tether = None
         if self._grab:
             tether = [(self._anchor() * 1000).tolist(), (self._grab["target"] * 1000).tolist()]
@@ -243,6 +243,9 @@ class LivePhysicsEngine:
                     paused=self._paused, driving=self._driving, **state, torqueNm=self._torque,
                     grabN=self._grab_n, contactN=physics._contact_force(self.model, self.data),
                     tilt=tilt, gravityTilt=self._gravity, tether=tether)
+
+    def _floor_force(self):
+        return dict(totalFloorForceN=physics._floor_force(self.model, self.data)) if self.free_base else {}
 
     def _expire_grab(self):
         if self._grab and time.monotonic() - self._grab["updated"] >= 2:

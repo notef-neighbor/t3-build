@@ -12,15 +12,16 @@ const factor = sf => sf == null ? '–' : `${sf.toFixed(2)}×`;
 const yieldText = st => rated(st) ? `${st.yieldMpa} MPa` : T('不明', 'unknown');
 function safetyHead(st) {
   const s = safetyStatus(st);
-  return `<div class="sf-head"><span class="sf-num">Safety factor ${rated(st) ? sfText(st.safetyFactor) : '–'}</span><span class="${s.cls}">${esc(s.text)}</span></div>`;
+  return `<div class="sf-head"><span class="sf-num">${T('安全率', 'Safety factor')} ${rated(st) ? sfText(st.safetyFactor) : '–'}</span><span class="${s.cls}">${esc(s.text)}</span></div>`;
 }
 // Some stress is never 0%.
 const percent = x => x >= 10 ? `${Math.round(x)}%` : x >= 0.1 ? `${x.toFixed(1)}%` : x > 0 ? '< 0.1%' : '0%';
-const peakShare = st => !rated(st) ? T('降伏強度が不明', 'yield unknown') : `${st.peakPctStrength > 0 ? `${st.peakPctStrength}%` : percent(st.peak / st.yieldMpa * 100)} of yield`;
+const peakShare = st => !rated(st) ? T('降伏強度が不明', 'yield unknown') : T(`降伏強度の ${peakPct(st)}`, `${peakPct(st)} of yield`);
+// The scale stands still while the load changes. The mark shows where the peak of now is on it.
 function mpaScaleHtml(st) {
-  const top = colorTop(st);
-  const note = !rated(st) ? safetyStatus(st).text : top < st.yieldMpa ? `Red = ${percent(top / st.yieldMpa * 100)} of yield, not failure` : 'Red is beyond the assumed yield';
-  return `<div class="mpa-scale" id="mpa-scale"><span>0</span><span class="mpa-bar" style="background:${JET_CSS}"></span><span>≥ ${top.toFixed(2)} MPa</span><small>${esc(note)}</small></div>`;
+  const top = colorTop(st), at = Math.min(100, 100 * st.peak / top);
+  const note = st.yieldMpa ? T(`0 → 降伏強度 ${st.yieldMpa} MPa (赤 = 100%以上)`, `0 → Yield ${st.yieldMpa} MPa (Red ≥ 100%)`) : T('相対スケール（材料強度未評価）', 'Relative scale (yield not evaluated)');
+  return `<div class="mpa-scale" id="mpa-scale"><span>0</span><span class="mpa-bar" style="background:${JET_CSS}"><i class="mpa-now" style="left:${at.toFixed(1)}%" title="${T('今の最大応力', 'Peak now')} ${st.peak} MPa"></i></span><span>${mpa(top)} MPa</span><small>${note}</small></div>`;
 }
 function marginBar(sf) {
   if (sf == null) return '';
@@ -34,14 +35,14 @@ function hideTabTip() { clearTimeout(tabTipTimer); tabTip.classList.remove('open
 function showTabTip(btn, st) {
   tabTip.innerHTML = `
     ${safetyHead(st)}
-    <div class="sf-sub"><span>${esc(st.label)}</span><span>Target ${st.targetSf.toFixed(1)}</span></div>
+    <div class="sf-sub"><span>${esc(st.label)}</span><span>${T('目標', 'Target')} ${st.targetSf.toFixed(1)}</span></div>
     <div class="margin-wrap">
-      <div class="margin-labels"><span>Applied load (1×)</span><span>Yield capacity</span></div>
+      <div class="margin-labels"><span>${T('かけた荷重 (1×)', 'Applied load (1×)')}</span><span>${T('降伏する荷重', 'Yield capacity')}</span></div>
       ${marginBar(st.safetyFactor)}
     </div>
-    <div class="kv"><span>Peak von Mises (${esc(peakShare(st))})</span><b>${st.peak} MPa</b></div>
-    <div class="kv"><span>Filtered SF (reference)</span><b>${factor(st.filteredSafetyFactor)}</b></div>
-    <div class="kv"><span>Assumed yield (${esc(st.material)})</span><b>${yieldText(st)}</b></div>`;
+    <div class="kv"><span>${T('最大応力', 'Peak von Mises')} (${esc(peakShare(st))})</span><b>${st.peak} MPa</b></div>
+    <div class="kv"><span>${T('平滑化した安全率（参考）', 'Filtered SF (reference)')}</span><b>${factor(st.filteredSafetyFactor)}</b></div>
+    <div class="kv"><span>${T('降伏強度の仮定', 'Assumed yield')} (${esc(st.material)})</span><b>${yieldText(st)}</b></div>`;
   const box = tabTip.parentElement.getBoundingClientRect(), r = btn.getBoundingClientRect();
   tabTip.style.left = Math.max(8, Math.min(r.left - box.left, box.width - tabTip.offsetWidth - 8)) + 'px';
   tabTip.classList.add('open');
@@ -65,6 +66,7 @@ document.addEventListener('keydown', e => {
     if (document.getElementById('note-pop').classList.contains('open')) closeNotePop();
     else if (pins.open !== null) showPin(null);
     else if (editorTool === 'change' || editorTool === 'measure') { setAnnotateMode(false); renderDock(); }
+    else if (litPartId) lightPart(null);
     else if (selectedJointName) selectJoint(null);
   }
 });
@@ -307,6 +309,7 @@ function switchTab(id) {
   activeTab = id;
   if (id !== 'try') setExtReplay(false);
   selectJoint(null);
+  lightPart(null);
   stopFirmwareTicks();
   resetHand();
   tools.say = null;
@@ -327,7 +330,7 @@ function switchTab(id) {
   if (id === 'try') {
     tr.innerHTML = (DATA.liveServer ? '<button class="icbtn" id="try-engine"></button>'
       : robotTree ? `<span class="engine-pill" id="try-offline" title="${T('姿勢だけを表示します。Studio（t3build studio）では MuJoCo で動きます', 'Shows poses only. Studio (t3build studio) runs MuJoCo')}">${OFFLINE}</span>`
-      : `<span class="engine-pill" id="try-offline" title="${T('ブラウザ内の簡易計算です。Studio（t3build studio）では MuJoCo で動きます', 'A simple approximation in this page. Studio (t3build studio) runs MuJoCo')}">${T('オフライン物理（近似）', 'Offline JS · approx')}</span>`)
+      : `<span class="engine-pill" id="try-offline" title="${T('ブラウザ内の簡易計算です。Studio（t3build studio）では MuJoCo で動きます', 'A simple approximation in this page. Studio (t3build studio) runs MuJoCo')}">${T('ローカル計算（近似）', 'Local physics · approx')}</span>`)
       + '<span class="sep"></span>'
       + (extTraj ? `<button class="icbtn" id="btn-ext-replay" aria-pressed="false" title="${T('T3 Build の外で計算した動きを再生します', 'Plays a motion that was computed outside T3 Build')}">${T('外部計算<span class="wide-only">再生</span>', 'External<span class="wide-only"> replay</span>')}</button>` : '')
       + `<button class="icbtn" id="btn-try-scope" aria-controls="drawer" aria-expanded="false" title="${T('何を計算し、何を計算していないか', 'What is calculated and what is not')}">${T('計算範囲', 'Scope')}</button>`
@@ -365,7 +368,7 @@ function switchTab(id) {
       <button class="icbtn ${shadeMode==='xray'?'active':''}" id="btn-shade-xray" title="X-Ray"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M4.5 12h15M12 4.5v15"/></svg></button>
       <button class="icbtn ${shadeMode==='wire'?'active':''}" id="btn-shade-wire" title="Blueprint"><svg viewBox="0 0 24 24"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9Z" stroke-dasharray="2.5 2"/></svg></button>
       <span class="sep"></span>
-      <button class="icbtn ${drawerOpen?'active':''}" id="btn-drawer">${id==='build'?'Steps':activeStudy()?'Results':panel?'Panel':'Parts'}</button>`;
+      <button class="icbtn ${drawerOpen?'active':''}" id="btn-drawer">${id==='build'?'Steps':activeStudy()?T('結果', 'Results'):panel?'Panel':'Parts'}</button>`;
     bindTopRight();
   }
   setView('iso');
@@ -475,7 +478,7 @@ function bindJoints(el) {
 }
 const SCOPE_FROM = {
   live: () => T('いま動いている計算', 'Running now'),
-  run: () => robotTree ? T(`前回の実行（${lastRun.mode || 'physics'}）。この画面は姿勢だけを表示します`, `Last run (${lastRun.mode || 'physics'}). This page only shows poses`) : T(`前回の実行（${lastRun.mode || 'physics'}）。この画面の動きは Offline JS の近似です`, `Last run (${lastRun.mode || 'physics'}). The motion on this page is an Offline JS approximation`),
+  run: () => robotTree ? T(`前回の実行（${lastRun.mode || 'physics'}）。この画面は姿勢だけを表示します`, `Last run (${lastRun.mode || 'physics'}). This page only shows poses`) : T(`前回の実行（${lastRun.mode || 'physics'}）。この画面の動きは、ローカル計算による近似です`, `Last run (${lastRun.mode || 'physics'}). The motion on this page is a local physics approximation`),
   page: () => robotTree ? T('物理は計算していません。t3build studio で開くと MuJoCo が計算します', 'No physics is computed here. Open with t3build studio to run MuJoCo') : T('このページ内の簡易計算', 'A simple approximation in this page'),
 };
 const staleNote = text => `<p class="calc-stale" role="note">${text}</p>`;
@@ -551,29 +554,114 @@ function renderScopePanel(el) {
 // Parameters of d.param(). A moved slider is saved for the next run of design.py. This page keeps showing the model it has.
 let paramsOpen = true;
 const paramText = p => `${Number(p.value.toFixed(3))}${p.unit === '°' ? '' : ' '}${p.unit}`.trim();
+const rebuilt = recall('open3dbuilds-rebuilt', null);
+if (rebuilt) {
+  remember('open3dbuilds-rebuilt', null);
+  showToast(T(`再ビルドしました（${rebuilt}）`, `Rebuilt as ${rebuilt}`), 4000);
+}
 const paramsHtml = () => !DATA.params?.length ? '' : `
     <details class="param-box" ${paramsOpen ? 'open' : ''}><summary>${T('パラメータ', 'Parameters')} <span class="lcount">${DATA.params.length}</span></summary>
-      ${DATA.params.map(p => `<label class="param-row"><span>${esc(p.label)}</span><output>${esc(paramText(p))}</output>
+      ${DATA.params.map(p => `<label class="param-row"><span>${esc(p.label)}</span>${DATA.liveServer ? `<button type="button" class="param-reset" data-reset="${esc(p.key)}" title="${esc(resetSays(p))}" aria-label="${esc(resetSays(p))}" ${changedParam(p) ? '' : 'hidden'}>↺</button>` : ''}<output>${esc(paramText(p))}</output>
         <input type="range" data-param="${esc(p.key)}" min="${p.min}" max="${p.max}" step="${p.step}" value="${p.value}" ${DATA.liveServer ? '' : 'disabled'}></label>`).join('')}
       ${DATA.liveServer ? '' : `<div class="caption">${T('t3build studio で開くと変更できます', 'Open with t3build studio to change them')}</div>`}
     </details>`;
+const changedParam = p => p.default != null && Math.abs(p.value - p.default) > 1e-9;
+const resetSays = p => p.default == null ? '' : T(`${p.label} を初期値 ${paramText({ ...p, value: p.default })} に戻す`, `Reset ${p.label} to ${paramText({ ...p, value: p.default })}`);
 const paramOf = e => DATA.params?.find(p => p.key === e.target.dataset?.param);
-document.getElementById('drawer').addEventListener('input', e => {
-  const p = paramOf(e);
-  if (p) e.target.previousElementSibling.textContent = paramText({ ...p, value: Number(e.target.value) });
-});
-document.getElementById('drawer').addEventListener('change', async e => {
-  const p = paramOf(e), before = p?.value;
+function paintParam(p, value = p.value) {
+  const slider = document.querySelector(`#drawer [data-param="${CSS.escape(p.key)}"]`), row = slider?.closest('.param-row');
+  if (!row) return;
+  if (Number(slider.value) !== value) slider.value = value;
+  row.querySelector('output').textContent = paramText({ ...p, value });
+  row.querySelector('.param-reset').hidden = !changedParam({ ...p, value });
+}
+async function saveParam(p, value) {
+  const before = p.value;
+  p.value = value;
+  paintParam(p);
+  const answer = await callTool('/param', { key: p.key, value });
+  if (!answer.ok) { p.value = before; paintParam(p); return showToast(answer.error); }
+  showToast(DATA.version === 'live' ? T(`${p.label} を保存しました。次の実行から反映されます`, `${p.label} saved. The next run uses it`)
+    : T(`${p.label} を保存しました。「再ビルド」で形に反映されます`, `${p.label} saved. Rebuild to apply it to the model`));
+  pollStatus();
+}
+document.getElementById('drawer').addEventListener('input', e => { const p = paramOf(e); if (p) paintParam(p, Number(e.target.value)); });
+document.getElementById('drawer').addEventListener('change', e => { const p = paramOf(e); if (p) saveParam(p, Number(e.target.value)); });
+document.getElementById('drawer').addEventListener('click', e => {
+  const key = e.target.closest('[data-reset]')?.dataset.reset, p = key && DATA.params.find(q => q.key === key);
   if (!p) return;
-  p.value = Number(e.target.value);
-  const answer = await callTool('/param', { key: p.key, value: p.value });
-  if (answer.ok) return showToast(T(`${p.label} を保存しました。次の実行から反映されます`, `${p.label} saved. The next run uses it`));
-  p.value = before;
-  if (activeTab === 'editor') renderDrawer();
-  showToast(answer.error);
+  e.preventDefault(); // the row is a label, which would pass the click on to the slider
+  saveParam(p, p.default);
+  document.querySelector(`#drawer [data-param="${CSS.escape(key)}"]`).focus();
 });
+
+// A finger that scrolls the panel must not move a slider that it happens to touch. Browsers put the thumb under the finger at
+// once, before they know which way it goes. So for a finger the slider keeps its value until the finger has clearly moved
+// sideways, and then follows it from where the thumb was. A tap changes nothing.
+const SLIDE_PX = 8, SLIDE_SLOPE = 1.5; // how far, and how much more sideways than up or down. 6 to 12 px and 1.2 to 2 are sensible
+const AFTER_TOUCH_MS = 700; // so long after a touch browsers may still send the mouse events of a click
+const touched = { slider: null, id: -1, x: 0, y: 0, from: 0, shown: 0, slides: false, over: false, until: 0 };
+const drawerSlider = e => e.target.matches?.('#drawer input[type=range]') ? e.target : null;
+document.addEventListener('pointerdown', e => {
+  const slider = drawerSlider(e);
+  if (!slider || e.pointerType === 'mouse' || slider.disabled) { if (e.pointerType === 'mouse') touched.slider = null; return; }
+  if (touched.slider && !touched.over) return;
+  Object.assign(touched, { slider, id: e.pointerId, x: e.clientX, y: e.clientY, from: Number(slider.value), shown: slider.value, slides: false, over: false, until: Infinity });
+}, true);
+document.addEventListener('pointermove', e => {
+  const t = touched;
+  if (!t.slider || t.over || e.pointerId !== t.id) return;
+  const dx = e.clientX - t.x, dy = e.clientY - t.y;
+  if (!t.slides) {
+    if (Math.hypot(dx, dy) < SLIDE_PX) return;
+    if (Math.abs(dx) < SLIDE_SLOPE * Math.abs(dy)) return endTouch(e);
+    t.slides = true; t.x = e.clientX;
+    return;
+  }
+  const { min, max, step } = t.slider, lo = Number(min), hi = Number(max), by = Number(step);
+  const wanted = Math.max(lo, Math.min(hi, t.from + (e.clientX - t.x) / t.slider.clientWidth * (hi - lo)));
+  t.slider.value = by > 0 ? Math.min(hi, lo + Math.round((wanted - lo) / by) * by) : wanted;
+  if (t.slider.value === t.shown) return;
+  t.shown = t.slider.value;
+  t.slider.dispatchEvent(new Event('input', { bubbles: true }));
+}, true);
+function endTouch(e) {
+  const t = touched;
+  if (!t.slider || t.over || e.pointerId !== t.id) return;
+  Object.assign(t, { over: true, until: performance.now() + AFTER_TOUCH_MS });
+  t.slider.value = t.shown;
+  if (t.slides && Number(t.shown) !== t.from) t.slider.dispatchEvent(new Event('change', { bubbles: true }));
+}
+for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, endTouch, true);
+for (const type of ['input', 'change']) document.addEventListener(type, e => {
+  if (!e.isTrusted || e.target !== touched.slider || performance.now() > touched.until) return;
+  e.stopImmediatePropagation();
+  touched.slider.value = touched.shown;
+}, true);
+
+// Chooses a part, or none. Only classes change, so the list keeps its place. `show` brings its row into view.
+function lightPart(id, show = false) {
+  litPartId = id;
+  if (id) openParts.add(id);
+  for (const item of document.querySelectorAll('#drawer .part-item')) {
+    const open = openParts.has(item.dataset.pid), row = item.querySelector('.part-row'), on = item.dataset.pid === id;
+    item.classList.toggle('open', open);
+    row.classList.toggle('selected', on);
+    row.setAttribute('aria-pressed', String(on));
+    row.firstElementChild.textContent = open ? '▾' : '▸';
+    if (on && show) item.scrollIntoView({ block: 'nearest' });
+  }
+}
+// What is in the panel now, to tell whether the same thing is drawn again.
+let drawnPanel = '';
 function renderDrawer() {
-  const el = document.getElementById('drawer');
+  const el = document.getElementById('drawer'), panel = `${activeTab} ${activeTab === 'build' ? buildSubTab : ''}`, same = panel === drawnPanel;
+  const scrolls = () => [el, el.querySelector('.drawer-scroll')], at = same ? scrolls().map(box => box?.scrollTop || 0) : [0, 0];
+  drawnPanel = panel;
+  fillDrawer(el);
+  scrolls().forEach((box, i) => { if (box) box.scrollTop = at[i]; });
+}
+function fillDrawer(el) {
   hideDrawer(!drawerOpen);
   el.classList.toggle('over-hud', activeTab === 'try');
   el.classList.toggle('tall', ['pcb', 'circuit', 'firmware', 'sculta'].includes(activeTab));
@@ -754,7 +842,7 @@ function renderDrawer() {
       : `<div class="op-row"><span>1 Solid body</span><span>${p.mass_g} g</span></div>`;
     return `
       <div class="part-item ${isOpen?'open':''} ${p.layer && !layerOn[p.layer] ? 'off' : ''}" data-pid="${p.id}">
-        <div class="part-row ${selectedPartId===p.id?'selected':''}">
+        <div class="part-row ${litPartId===p.id?'selected':''}" role="button" tabindex="0" aria-pressed="${litPartId===p.id}">
           <span style="color:var(--c-muted);font-size:10px">${isOpen?'▾':'▸'}</span>
           <span class="swatch" style="background:${p.color}"></span>
           <span class="pname">${esc(p.label)}</span>
@@ -806,12 +894,13 @@ function renderDrawer() {
     for (const p of DATA.parts) if (p.layer === k) el.querySelector(`.part-item[data-pid="${p.id}"]`).classList.toggle('off', !layerOn[k]);
   }));
   el.querySelectorAll('.part-item').forEach(item => {
-    item.querySelector('.part-row').addEventListener('click', () => {
-      const pid = item.dataset.pid;
-      selectedPartId = pid;
-      if (openParts.has(pid)) openParts.delete(pid); else openParts.add(pid);
-      renderDrawer();
+    const row = item.querySelector('.part-row'), pid = item.dataset.pid;
+    row.addEventListener('click', () => {
+      if (litPartId !== pid) return lightPart(pid);
+      openParts.delete(pid);
+      lightPart(null);
     });
+    row.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); } });
   });
   document.getElementById('ed-joint-sl')?.addEventListener('input', e => {
     mech.auto = false; mech.vel = 0;
@@ -872,7 +961,6 @@ function renderTryDock(wrap) {
     : [['Drive', 'try-c1'], ['Driven', 'try-c2'], ['Speed', 'try-rpm'], ...(on ? [['Torque', 'try-torque'], ['Grab', 'try-f']] : [])];
   const skipped = contactSkipped();
   const free = [['Grab', 'try-f'], ['Tilt', 'try-tilt'], ...(skipped ? [] : [[on ? 'Contact' : 'Impact', 'try-imp']])];
-  const tilt = on ? Math.round(mj.state.gravityTilt || 0) : sim.tiltDeg;
   const btn = (id, label) => `<button class="dock-btn" id="${id}">${label}</button>`;
   wrap.innerHTML = `
     <div class="try-hud">
@@ -885,18 +973,12 @@ function renderTryDock(wrap) {
         ${canDrop ? btn('try-drop', ui('Drop')) : ''}
         ${on ? btn('try-pause', ui('Pause')) : ''}
         ${btn('try-restart', ui('Restart'))}
-        ${on || !isMech ? `<label class="try-tilt">${ui('Gravity')}<input id="try-gravity" type="range" min="-40" max="40" step="1" value="${tilt}"><output id="try-gravity-val">${tilt}°</output></label>` : ''}
+        ${on || !isMech ? `${tiltHtml(tiltNow())}` : ''}
         ${isMech ? `<button class="dock-btn" id="try-snd" title="Toggle click sound">${soundOn?'🔊':'🔇'}</button>` : ''}
         <button class="dock-btn cta" id="dock-change">Change</button>
       </div>
     </div>`;
   const click = (id, fn) => document.getElementById(id)?.addEventListener('click', fn);
-  const setTilt = deg => {
-    const slider = document.getElementById('try-gravity');
-    if (!slider) return;
-    slider.value = deg; document.getElementById('try-gravity-val').textContent = `${deg}°`;
-    if (mj.on) sendCmd({ cmd: 'tilt', degrees: deg }); else sim.tiltDeg = deg;
-  };
   document.getElementById('try-gravity')?.addEventListener('input', e => setTilt(Number(e.target.value)));
   click('try-auto', () => {
     tryHintDismissed = true;

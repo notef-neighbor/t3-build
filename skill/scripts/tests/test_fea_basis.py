@@ -46,6 +46,13 @@ def slanted_beam():
     return cq.Workplane("XY").polyline([(0, 0), (80, 80), (80, 85), (0, 5)]).close().extrude(4)
 
 
+def cantilever():
+    """100 × 10 × 10 mm. With 10 N at its free end the textbook gives M y / I = 1000 · 5 / 833.3 = 6.00 MPa at the clamp."""
+    import cadquery as cq
+
+    return cq.Workplane("XY").box(100, 10, 10, centered=(False, True, True))
+
+
 def solve(shape, case):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "part.step"
@@ -59,7 +66,6 @@ class Reference:
     def __init__(self, nodes, tets, case, loaded=None):
         import skfem
         from skfem.models.elasticity import lame_parameters, linear_elasticity, linear_stress
-        from skfem.quadrature import get_quadrature
 
         self.skfem = skfem
         self.mesh = skfem.MeshTet(nodes.T.copy(), tets.T.astype(np.int64).copy())
@@ -70,16 +76,21 @@ class Reference:
         self.patch = skfem.FacetBasis(self.mesh, element, facets=face if loaded is None else loaded, intorder=2)
         lame = lame_parameters(case["young"], case["poisson"])
         self.stiffness, self.law = skfem.asm(linear_elasticity(*lame), self.basis), linear_stress(*lame)
-        self.centroids = skfem.Basis(self.mesh, element, quadrature=get_quadrature(self.mesh.refdom, 1))
+        corners = np.array([[0.0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
+        self.corners = skfem.Basis(self.mesh, element, quadrature=(corners, np.full(4, 1 / 24)))
 
     def solve(self, force):
-        """(von Mises per tetrahedron, displacement per node)"""
+        """(von Mises of the averaged stress per node, displacement per node)"""
         from skfem.helpers import sym_grad
 
         area = self.patch.dx.sum()
         load = self.skfem.LinearForm(lambda v, w: sum(force[i] * v[i] for i in range(3)) / area)
         u = self.skfem.solve(*self.skfem.condense(self.stiffness, load.assemble(self.patch), D=self.held))
-        s = self.law(sym_grad(self.centroids.interpolate(u))).mean(axis=-1)
+        # [axis, axis, tetrahedron, corner], then the mean around each node, weighted by volume.
+        at_corners, nodes = np.asarray(self.law(sym_grad(self.corners.interpolate(u)))), self.mesh.p.shape[1]
+        weight = np.repeat(self.corners.dx.sum(axis=1)[:, None], 4, axis=1).ravel()
+        share = np.bincount(self.mesh.t.T.ravel(), weight, nodes)
+        s = np.array([[np.bincount(self.mesh.t.T.ravel(), weight * at_corners[i, j].ravel(), nodes) / share for j in range(3)] for i in range(3)])
         von = np.sqrt(((s[0, 0] - s[1, 1]) ** 2 + (s[1, 1] - s[2, 2]) ** 2 + (s[2, 2] - s[0, 0]) ** 2) / 2
                       + 3 * (s[0, 1] ** 2 + s[0, 2] ** 2 + s[1, 2] ** 2))  # fmt: skip
         return von, u[self.basis.nodal_dofs].T
@@ -97,7 +108,9 @@ class BasisTest(unittest.TestCase):
         cls.reference = Reference(cls.data["vertices"], cls.data["tets"], HOOK)
 
     def test_200_directions_match_separate_solves(self):
-        frame, q16, u16 = stress.unpack_basis(json.loads(json.dumps(stress.pack_basis(self.data["q"], self.data["unitDisp"]))))
+        packed = stress.pack_basis(self.data["q"], self.data["unitDisp"], unit_stress=self.data["unitStress"])
+        self.assertNotIn("q", packed["layout"], "the page makes Q from the stress")
+        frame, q16, u16 = stress.unpack_basis(json.loads(json.dumps(packed)))
         sizes = np.random.default_rng(5).uniform(0.1, 80, 200)
         exact = small = field = moved = 0.0
         for force in directions(200) * sizes[:, None]:
@@ -109,7 +122,7 @@ class BasisTest(unittest.TestCase):
             field = max(field, np.abs(packed - von).max() / peak)
             moved = max(moved, np.abs(np.einsum("nfa,f->na", self.data["unitDisp"], force) - disp).max() / reach,
                         np.abs(np.einsum("nfa,f->na", u16, turned) - disp).max() / reach)  # fmt: skip
-        print(f"\n200 directions: float64 {exact:.1e}, 16 bit peak {small:.5%}, 16 bit any element {field:.3%} of the peak, "
+        print(f"\n200 directions: float64 {exact:.1e}, 16 bit peak {small:.5%}, 16 bit any node {field:.3%} of the peak, "
               f"displacement {moved:.4%}")  # fmt: skip
         self.assertLess(exact, 1e-6)
         self.assertLess(small, 0.0005)
@@ -120,7 +133,7 @@ class BasisTest(unittest.TestCase):
     def test_a_slanted_beam_keeps_the_small_stress_along_it(self):
         case = dict(HOOK, id="beam", loaded="+x", size=3.0)
         _, data = solve(slanted_beam(), case)
-        packed = stress.pack_basis(data["q"], data["unitDisp"])
+        packed = stress.pack_basis(data["q"], data["unitDisp"], unit_stress=data["unitStress"])
         frame, q16, _ = stress.unpack_basis(packed)
         along = np.array([1, 1, 0]) / math.sqrt(2)
         _, weak_peak = stress.weakest(data["q"])
@@ -139,8 +152,25 @@ class BasisTest(unittest.TestCase):
         np.testing.assert_array_equal(faces, self.data["faces"])
         for face, tet in zip(faces, arrays["faceTet"]):
             self.assertLessEqual(set(face), set(tets[tet]))
-        shown = stress.von_mises(self.data["q"], HOOK["force"])[arrays["faceTet"]]
+        shown = stress.von_mises(self.data["q"], HOOK["force"])[faces].max(axis=1)
         np.testing.assert_allclose(shown, self.data["stress"])
+
+    def test_a_cantilever_has_the_stress_of_the_textbook(self):
+        """The stress at the surface, not that of the centroids below it, which are up to a quarter too low."""
+        for size in (6.0, 5.0, 4.0):
+            with self.subTest(size=size):
+                case = dict(HOOK, id="beam", size=size)
+                r, data = solve(cantilever(), case)
+                von, disp = Reference(data["vertices"], data["tets"], case).solve(np.array(case["force"]))
+                print(f"\ncantilever, {size:g} mm: {r['peak']:.3f} MPa of 6.00 nominal, {r['displacement']:.3f} mm of 1.667")
+                self.assertAlmostEqual(r["peak"], 6.0, delta=0.06)
+                self.assertAlmostEqual(r["peak"], von.max(), 6)
+                self.assertAlmostEqual(r["displacement"], 10 * 100**3 / (3 * 2400 * 10**4 / 12), delta=0.02)
+                # Bending is linear through the height and has no stress in the middle.
+                x, _, z = data["vertices"].T
+                middle = (x > 30) & (x < 70)
+                got = stress.von_mises(data["q"], case["force"])[middle]
+                np.testing.assert_allclose(got, (6 * (1 - x / 100) * np.abs(z) / 5)[middle], atol=0.35)
 
     def test_any_force_takes_a_fraction_of_a_millisecond(self):
         times = []
@@ -162,6 +192,7 @@ class BasisTest(unittest.TestCase):
 
     def test_a_weaker_direction_is_said_in_two_languages(self):
         r, _ = solve(hook(), dict(HOOK, force=(10.0, 0, 0)))
+        self.assertEqual(stress.WEAKER, 1.2)
         self.assertGreater(r["weakestRatio"], 3)
         self.assertLess(r["weakestYieldLoadKg"], r["yieldLoadKg"])
         self.assertIn("weaker", r["weakestNotice"])
@@ -170,6 +201,10 @@ class BasisTest(unittest.TestCase):
         self.assertEqual((warning["code"], warning["en"]), ("weaker_direction", r["weakestNotice"]))
         at_worst, _ = solve(hook(), dict(HOOK, force=tuple(10 * x for x in r["weakestDir"])))
         self.assertEqual((at_worst["weakestRatio"], at_worst["weakestNotice"], at_worst["warnings"]), (1.0, "", []))
+
+    def test_verdict_words(self):
+        self.assertEqual({k: v.ja for k, v in stress.VERDICTS.items() if k in ("pass", "marginal", "weak")},
+                         {"pass": "合格見込み", "marginal": "余裕小", "weak": "強度不足の恐れ"})
 
     def test_estimated_yield_load(self):
         r = json.loads(json.dumps(self.result, allow_nan=False))

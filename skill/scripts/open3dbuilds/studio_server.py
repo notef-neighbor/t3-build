@@ -22,12 +22,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote
 
-from . import pcb_gen, stress
+from . import __version__, pcb_gen, stress, t3_preview
 from .live import Live, read_json, remove, running, write_private
 from .pcb_gen import _PACK_INPUTS, ORDER_FILES
 from .pipeline import UNBUILT, merge, revision, saved_settings, source_files, unbuilt_source_edits, versions
 from .studio_tools import Tools, artifact
-from .t3_preview import render_html
+from .t3_preview import export_preview, render_html
 
 MAX_BODY = 64 * 1024
 MAX_DISCARD = 200 * 2**20
@@ -52,6 +52,14 @@ PAGE_SOURCES = (
     "pcb_mfg/power.json",
     *("pcb_mfg/" + name for name in _PACK_INPUTS),
 )
+SCENE_DATA = re.compile(r'(<script id="scene-data" type="application/json">)(.*?)(</script>)', re.S)
+# The style of the page in a chat and of the page that fills a browser tab, as `render_html` sets it.
+FRAME = {
+    "@@BODY_BG@@": ("transparent", "#111110"),
+    "@@STUDIO_HEIGHT@@": ("540px; min-height: 400px", "100vh"),
+    "@@STUDIO_BORDER@@": ("1px solid var(--border, rgba(255,255,255,0.12))", "0"),
+    "@@STUDIO_RADIUS@@": ("var(--radius, 12px)", "0"),
+}
 INLINE_TYPES = {".png": "image/png", ".svg": "image/svg+xml"}
 
 
@@ -82,6 +90,60 @@ _design_lock = threading.Lock()
 def _running_design(rev):
     """Before the first build, page and engine both run design.py, and neither runpy nor the CAD kernel is made for two at once."""
     return _design_lock if rev.startswith(UNBUILT) else contextlib.nullcontext()
+
+
+def _newest(paths) -> int:
+    return max((p.stat().st_mtime_ns for p in paths if p.is_file()), default=0)
+
+
+def _own_preview(project: Path):
+    """(text, scene) of a t3_preview.html that shows design.py as it is now, or None.
+
+    Only before the first build. A version is read from its files, so its page never runs design.py.
+    """
+    page = project / "t3_preview.html"
+    rev = revision(project)
+    if not rev.startswith(UNBUILT) or not page.is_file():
+        return None
+    code = (*t3_preview.PANELS.iterdir(), Path(t3_preview.__file__))
+    if page.stat().st_mtime_ns < _newest((*(project / name for name in PAGE_SOURCES), *code)):
+        return None
+    try:
+        text = page.read_text(encoding="utf-8")
+        data = json.loads(SCENE_DATA.search(text).group(2))
+        return (text, data) if (data["revision"], data["t3BuildVersion"]) == (rev, __version__) else None
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return None
+
+
+def _live_page(project: Path):
+    """What `render_html(project, full_viewport=True, live_server=True)` returns, without a run of design.py, or None."""
+    found = _own_preview(project)
+    if not found:
+        return None
+    text, data = found
+    chat = tab = (t3_preview.PANELS / "studio.css").read_text(encoding="utf-8")
+    for token, (inline, full) in FRAME.items():
+        chat, tab = chat.replace(token, inline), tab.replace(token, full)
+    if text.count(chat) != 1:
+        return None
+    data.update(liveServer=True, boardImages={},
+                params=t3_preview._sliders({p["key"]: p for p in data["params"]}, saved_settings(project)))
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
+    return SCENE_DATA.sub(lambda m: m[1] + raw + m[3], text.replace(chat, tab), count=1), data
+
+
+def _inline_page(project: Path) -> str | None:
+    """The page for the chat. One that is up to date stays as it is."""
+    page, built = project / "t3_preview.html", versions(project)
+    if built:
+        fresh = page.is_file() and page.stat().st_mtime_ns >= _newest([built[-1] / "files" / "report.json"])
+    else:
+        fresh = _own_preview(project)
+    if not fresh:
+        with contextlib.suppress(OSError):  # a folder that cannot be written still has a Studio
+            export_preview(project)
+    return str(page) if page.is_file() else None
 
 
 class Pages:
@@ -115,7 +177,7 @@ class Pages:
             if key != self.key:
                 try:
                     with _running_design(key[0]):
-                        html, data = render_html(self.project, full_viewport=True, live_server=True)
+                        html, data = _live_page(self.project) or render_html(self.project, full_viewport=True, live_server=True)
                 except (Exception, SystemExit):
                     # design.py is often half edited, and may end with SystemExit. The last good page is more useful than an error.
                     if not self.html:
@@ -633,28 +695,10 @@ def serve_studio(project: Path, port: int = 0, **engine_kwargs):
     remove(stop_flag)
     stop_event = threading.Event()
 
+    # In this order design.py runs at most once: the page of the server comes out of the page for the chat.
+    inline_html = _inline_page(project)
     pages = Pages(project)
     pages.page()
-    inline_html = None
-    try:
-        from .t3_preview import export_preview
-
-        preview_path = project / "t3_preview.html"
-        latest = pages.latest()
-        latest_report = (latest / "files" / "report.json") if latest else None
-        if (
-            preview_path.is_file()
-            and latest_report is not None
-            and latest_report.is_file()
-            and preview_path.stat().st_mtime_ns >= latest_report.stat().st_mtime_ns
-        ):
-            inline_html = str(preview_path)
-        else:
-            inline_html = export_preview(project)["html"]
-    except Exception:
-        existing = project / "t3_preview.html"
-        if existing.is_file():
-            inline_html = str(existing)
     physics = Physics(project, engine_kwargs=engine_kwargs, stop_event=stop_event)
     status = Status(live)
     tools = Tools(project, live, built=physics.refresh)

@@ -55,6 +55,7 @@ function setView(v, targetOverride = null, distOverride = null) {
   if (v === 'right') { cam.yaw = 0; cam.pitch = 0.08; }
   if (v === 'top') { cam.yaw = -Math.PI/2; cam.pitch = 1.48; }
   if (!targetOverride) fitWidth();
+  sight.shift = targetOverride && activeTab === 'try' ? wantedShift(strayed().off) : [0, 0, 0];
   framed = { cam: camKey(), area: '', width: 0 };
 }
 // Every solid part where it belongs, whatever the current step shows, so that the view stays still from step to step.
@@ -65,7 +66,7 @@ function fitWidth() {
   const cssW = canvas.clientWidth || window.innerWidth || 1000, cssH = canvas.clientHeight || window.innerHeight || 640;
   if (cssW >= cssH || (activeTab === 'build' && buildMode === 'bed')) return;
   const st = activeStudy();
-  const bodies = st ? [[studyPart(st).v, M4.ident()]] : activeTab === 'build' ? assembledBodies()
+  const bodies = st ? shownBodies() : activeTab === 'build' ? assembledBodies()
     : DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).map(p => [p.v, partMatrix(p)]);
   const span = () => {
     const vp = cameraVp(cssW, cssH);
@@ -101,10 +102,10 @@ function freeArea() {
 // Where the page itself put the camera last, to tell whether somebody moved it since.
 let framed = { cam: '', area: '', width: 0 };
 const camKey = () => [cam.dist, ...cam.target].map(x => x.toFixed(3)).join();
-// What has to stay visible: a study, the parts of the tab, and in Try it also where a drawer ends up.
+// What has to stay visible: a study with its arrow, the parts of the tab, and in Try it also where a drawer ends up.
 function shownBodies() {
   const st = activeStudy();
-  if (st) return [[studyPart(st).v, M4.ident()]];
+  if (st) return [[studyPart(st).v, M4.ident()], [arrowSpan(st), M4.ident()]];
   if (activeTab === 'build') return buildMode === 'bed' ? printParts.map(p => [p.v, bedMatrix(p)]) : assembledBodies();
   if (activeTab === 'try' && extReplay.on) return extBodies();
   const bodies = DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).map(p => [p.v, partMatrix(p)]);
@@ -666,7 +667,8 @@ const viewHandle = {
   },
   end(e, g) {
     const hit = !g.moved && activeTab === 'editor' && editorTool === 'select' && pickSurface(e);
-    if (hit) { selectedPartId = hit.part.id; openParts.add(hit.part.id); renderDrawer(); }
+    if (hit) lightPart(hit.part.id, true);
+    else if (hit === null) lightPart(null);
   },
   cancel() {},
 };
@@ -722,11 +724,12 @@ canvas.addEventListener('pointermove', e => {
     mech.hover = pickSurface(e, true);
     mech.hoverId = mech.hover ? mech.hover.part.id : null;
     canvas.classList.toggle('hover-part', Boolean(mech.hover));
-  } else { endHover(); hoverArrow(e); }
+  } else { endHover(); if (e.pointerType !== 'touch') hoverArrow(e); }
 });
 function endHover() {
   mech.hoverId = null; mech.hover = null;
   canvas.classList.remove('hover-part');
+  hoverArrow(null);
 }
 canvas.addEventListener('pointerleave', endHover);
 function endPointer(e) {

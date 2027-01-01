@@ -1,4 +1,4 @@
-"""Wiring of cli.py, engine.py and mcp_server.py. Nothing here runs CAD or physics.
+"""Wiring of cli.py, engine.py and mcp_server.py, and how the Studio starts. Most of it runs no CAD.
 
 Run with the engine Python:  python tests/test_integration.py
 """
@@ -13,6 +13,7 @@ import tempfile
 import time
 import types
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -260,7 +261,7 @@ class Tools(unittest.TestCase):
         self.assertEqual(answers[4]["result"], answers[3]["result"])
         names = {t["name"] for t in answers[1]["result"]["tools"]}
         self.assertEqual(len(names), len(mcp_server.TOOLS))
-        self.assertEqual(len(names), 37)
+        self.assertEqual(len(names), 38)
         self.assertLessEqual({"t3build_section", "t3build_trajectory", "t3build_report"}, names)
         self.assertEqual(answers[0]["result"]["serverInfo"]["version"], mcp_server.SERVER_INFO["version"])
         for group, keys in NEW.items():
@@ -275,7 +276,7 @@ class Tools(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(mcp_server.SERVER_INFO["version"], __version__)
         self.assertEqual(m.group(1), __version__)
-        self.assertEqual(__version__, "0.6.0")
+        self.assertEqual(__version__, "0.6.1")
 
     def test_skill_quickstart_builds_and_verifies(self):
         import re
@@ -426,6 +427,168 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(found, [])
         for gone in ("assets/" + "canvas", "assets/" + "viewer", "scripts/open3dbuilds/" + "server.py"):
             self.assertFalse((root / gone).exists(), gone)
+
+
+SLOW = """import pathlib, time
+import cadquery as cq
+
+def build(d):
+    with open({log!r}, "a") as log:
+        log.write("run\\n")
+    time.sleep({seconds})
+    d.title = "Slow"
+    d.part("block", cq.Workplane().box(20, 20, 20), color="#ff8800")
+    d.param("size", 10, 5, 20)
+"""
+
+
+class StudioStart(unittest.TestCase):
+    """A real server in its own process, for a design that takes seconds to run."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="o3d_test_")
+        self.addCleanup(folder.cleanup)
+        self.project = Path(folder.name).resolve() / "project"
+        self.project.mkdir()
+        self.log = Path(folder.name) / "runs"
+        self.live = live.Live(self.project)
+        self.args = types.SimpleNamespace(assembled=True, free_base=False, mode="auto")
+        self.children = []
+        real = subprocess.Popen
+
+        def spawn(*args, **more):
+            self.children.append(real(*args, **more))
+            return self.children[-1]
+
+        patch = mock.patch.object(cli.subprocess, "Popen", side_effect=spawn)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(lambda: [cli.end(child) for child in self.children if child.poll() is None])
+
+    def design(self, seconds):
+        (self.project / "design.py").write_text(SLOW.format(log=str(self.log), seconds=seconds))
+
+    def runs(self):
+        return len(self.log.read_text().splitlines()) if self.log.exists() else 0
+
+    def start(self):
+        began = time.monotonic()
+        info = cli.start_studio(self.args, self.live, 0)
+        return info, time.monotonic() - began
+
+    def test_a_fresh_preview_is_reused(self):
+        from open3dbuilds.t3_preview import export_preview
+
+        self.design(3.5)
+        page = Path(export_preview(self.project)["html"])
+        self.assertEqual(self.runs(), 1)
+        stamp = page.stat().st_mtime_ns
+        info, seconds = self.start()
+        print(f"studio with a fresh preview: {seconds:.2f} s")
+        self.assertLess(seconds, 2)
+        self.assertEqual((info["inlineHtml"], info["title"], page.stat().st_mtime_ns), (str(page), "Slow", stamp))
+        with urllib.request.urlopen(info["url"], timeout=5) as reply:
+            shown = reply.read().decode("utf-8")
+        self.assertIn('"liveServer":true', shown)
+        self.assertEqual(self.runs(), 1)
+        (self.live.root / "studio_stop").touch()
+        self.assertEqual(self.children[0].wait(10), 0)
+
+    def test_the_design_runs_once_for_an_outdated_preview(self):
+        from open3dbuilds.t3_preview import export_preview
+
+        self.design(0)
+        export_preview(self.project)
+        self.log.unlink()
+        self.design(1)
+        info, _ = self.start()
+        with urllib.request.urlopen(info["url"], timeout=5) as reply:
+            reply.read()
+        self.assertEqual(self.runs(), 1)
+        self.assertGreater(Path(info["inlineHtml"]).stat().st_mtime_ns, (self.project / "design.py").stat().st_mtime_ns)
+
+    def test_the_page_from_a_preview_is_the_page_of_the_server(self):
+        from open3dbuilds import studio_server
+        from open3dbuilds.t3_preview import export_preview, render_html
+
+        self.design(0)
+        (self.project / "settings.json").write_text(json.dumps({"params": {"size": 12}}))
+        self.assertIsNone(studio_server._live_page(self.project))
+        export_preview(self.project)
+        shown, data = studio_server._live_page(self.project)
+        page, asked = render_html(self.project, full_viewport=True, live_server=True)
+        self.assertEqual((data["title"], data["params"]), (asked["title"], asked["params"]))
+        self.assertTrue(shown == page)
+        (self.project / "try_physics.json").write_text("{}")  # what the page shows besides the design changed
+        os.utime(self.project / "try_physics.json", (time.time() + 5,) * 2)
+        self.assertIsNone(studio_server._live_page(self.project))
+
+    def test_too_late_leaves_no_server(self):
+        self.design(60)
+        with mock.patch.object(cli, "STUDIO_START_S", 2.5), self.assertRaisesRegex(ValueError, "did not answer within 2.5 s and was stopped"):
+            self.start()
+        child, = self.children
+        self.assertIsNotNone(child.returncode)
+        self.assertFalse(live.running(child.pid))
+        if os.name != "nt":
+            self.assertEqual(subprocess.run(["pgrep", "-f", str(self.project)], capture_output=True, text=True).stdout, "")
+        self.assertIsNone(cli.studio_server(self.live))
+
+    def test_a_broken_design_says_why(self):
+        (self.project / "design.py").write_text("def build(d):\n    raise ValueError('no such wheel')\n")
+        with self.assertRaisesRegex(ValueError, "could not start: ValueError: no such wheel"):
+            self.start()
+
+
+class Answers(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="o3d_test_")
+        self.addCleanup(folder.cleanup)
+        self.project = Path(folder.name).resolve() / "project"
+        self.project.mkdir()
+
+    def cli(self, *argv):
+        return subprocess.run([sys.executable, "-B", str(SCRIPTS / "cli.py"), *map(str, argv)], capture_output=True, text=True, timeout=300)
+
+    def test_compact_json_loses_nothing(self):
+        data = {"ids": [f"part_{i}" for i in range(200)], "empty": [], "none": None, "text": "あ" * 200,
+                "rows": [{"id": i, "at": [1.5, 2, 3]} for i in range(30)], "deep": {"a": {"b": list(range(100))}}}
+        text = cli.compact(data)
+        self.assertEqual(json.loads(text), data)
+        self.assertEqual(list(json.loads(text)), list(data))
+        self.assertLess(len(text.splitlines()), 75)
+        self.assertLess(max(len(line) for line in text.splitlines() if "あ" not in line), cli.LINE + 3)
+
+    def test_an_error_keeps_all_of_its_lines(self):
+        noise = "Traceback (most recent call last):\n  File x\nKeyError: 1\n\nValueError: a floats. Add d.fix(\"a\", \"b\").\nc floats.\n"
+        self.assertEqual(cli.reason(noise), 'ValueError: a floats. Add d.fix("a", "b").\nc floats.')
+        self.assertEqual(cli.reason("one\ntwo\n"), "two")
+        self.assertEqual(cli.reason(""), "")
+
+    def test_changes_take_a_note_or_a_file(self):
+        (self.project / "design.py").write_text('import cadquery as cq\ndef build(d):\n    d.title = "Lid"\n    d.part("lid", cq.Workplane().box(20, 20, d.param("h", 4, 2, 9)))\n')
+        note = "Wider lid, 2 mm clearance"
+        done = self.cli("build", self.project, "--changes", note)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual({k: json.loads(done.stdout)[k] for k in ("version", "changeNote")}, dict(version="v001", changeNote=note))
+        self.assertTrue(json.loads(self.cli("verify", self.project).stdout)["verified"])
+        first, = json.loads(self.cli("history", self.project).stdout)
+        self.assertEqual(first["note"], note)
+        request = self.project.parent / "changes.json"
+        request.write_text(json.dumps(dict(base=first["revision"], changes=dict(params=dict(h=6)))))
+        self.assertEqual(self.cli("plan", self.project, "--title", "Lid").returncode, 0)  # with a session, builds are tracked
+        done = self.cli("build", self.project, "--changes", request)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        told = json.loads(done.stdout)
+        self.assertEqual((told["version"], told["pinned"]), ("v002", dict(h=6)))
+        self.assertNotIn("changeNote", told)
+        self.assertEqual(self.cli("build", self.project, "--changes=Round corners").returncode, 0)
+        self.assertEqual([v.get("note") for v in json.loads(self.cli("history", self.project).stdout)], [note, None, "Round corners"])
+        self.assertIn("Round corners", [e.get("text") for e in live.Live(self.project).events("say")])
+        for wrong, said in (("chnages.json", "no such file"), ("{\"base\": 1}", "looks like JSON"), ("a/b", "no such file"), ("", "no such file")):
+            done = self.cli("build", self.project, f"--changes={wrong}")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn(said, done.stderr)
 
 
 class Look(unittest.TestCase):

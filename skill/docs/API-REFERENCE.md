@@ -60,10 +60,13 @@ t3build look builds/gears --view front
 
 | Command | Options | MCP |
 | --- | --- | --- |
-| `build` | `--printer ID` `--set KEY=NUMBER` and more, see `build --help` | yes, `printer`, `set` |
+| `build` | `--printer ID` `--set KEY=NUMBER` `--changes FILE\|TEXT` and more, see `build --help` | yes, `printer`, `set` |
 | `verify` | `--version` | yes, `version` defaults to the latest |
 | `preview-html` | `-o FILE` | yes, `output` |
 | `history`, `restore`, `inspect`, `printers`, `check-printers`, `import-printers`, `slice-check`, `selftest` | `COMMAND --help` | no |
+
+- `build --changes` takes a `changes.json` from the viewer, which is applied, or a sentence, which is only kept: as `changeNote` in the answer, as `note` in `history`, and in `versions/vNNN/note.txt`. A file name that does not exist is an error, not a sentence.
+- `interference.poses` of a robot has `checked` (number of poses), `names`, and `overlaps` as `{"pose","a","b","volumeMm3"}` for parts that share more than 1 mm³ in a pose of `d.pose`. Each is a sentence in `printWarnings` too and does not stop the build. Links that a joint, a coupling or a closed loop connects are left out, the same as in the simulation. `checked: 0` with a warning means that the poses could not be computed, for example without MuJoCo.
 
 ### Physics
 
@@ -72,11 +75,14 @@ t3build look builds/gears --view front
 | `physics` | `--mode drop\|stability\|push\|mechanism\|contact-trial` `--height MM` `--tilt DEG` `--force FX FY FZ` `--part ID` `--duration S` `--friction` `--assembled`; for `mechanism`: one of `--flick` `--torque` `--rpm`, and `--free-base`; for `contact-trial`: [below](#contact-trial); `--collision auto\|sdf\|hull` | yes, `free_base`, `collision` |
 | `section` | `--plane XY\|YZ\|XZ` `--offset MM` `--normal NX NY NZ` `--origin X Y Z` `--part ID` (repeatable) `--include-reference` `-o FILE.json` `--svg FILE.svg` | `t3build_section`, see [below](#cross-section) |
 | `trajectory` | `--file FILE.json` (required) `--source LABEL` `--notes TEXT` | `t3build_trajectory`, see [below](#external-trajectory) |
+| `video` | `--source auto\|physics\|trajectory\|robot` `--out FILE.mp4` `--seconds S` `--fps N` `--width PX` `--height PX` `--view iso\|front\|side\|top\|orbit` | `t3build_video`, see [below](#video) |
 | `studio` | `--tab TAB` `--mode auto\|mechanism\|free` `--free-base` `--assembled` `--port` `--no-browser` `--stop` | yes, `tab`, `no_browser` defaults to true |
 | `live-physics` | the same | yes, `free_base`, `no_browser` defaults to true |
 
 - `--duration` defaults to 1.5 s, or 3 s for `mechanism`. `--torque` is N·m, or N if the driver slides. `--rpm` needs a rotating driver.
 - `physics` writes `try_physics.json` (§1.3) and renews `t3_preview.html`.
+- `totalFloorForceN` is the sum over all contacts with the floor, as the mean over the last 200 ms of the run. A robot at rest shows its weight. `max_contact_force_N` is the largest force at a single contact point during the whole run. With a fixed base `totalFloorForceN` is in `notEvaluated`.
+- `studio` returns once the server answers. Before the first build it takes the page from `t3_preview.html` if that shows the present `design.py`, `inputs/` and settings, and otherwise runs `design.py` once. A server that does not answer within 60 s is stopped, and the command fails.
 - `live-physics` is `studio --tab try`, except that loose parts move one by one unless `--assembled` is given. Both use the same server, so `--stop` of either closes the Studio.
 - With `--tab try` the answer also has `engine` and `mode`. If the Studio runs in another mode than the one asked for, it is started again at the same address. Without live physics, for example without MuJoCo, the command fails and says why. The Studio stays open.
 
@@ -86,7 +92,7 @@ t3build physics builds/gears --mode mechanism --rpm 60 --duration 2
 
 #### Robots
 
-A design with `d.base` and `d.joint` is a robot. `t3build_robot_export` is one of 37 MCP tools.
+A design with `d.base` and `d.joint` is a robot. `t3build_robot_export` is one of 38 MCP tools.
 
 | Word in `design.py` | Meaning |
 | --- | --- |
@@ -102,9 +108,9 @@ A design with `d.base` and `d.joint` is a robot. `t3build_robot_export` is one o
 | --- | --- | --- |
 | `robot export` | `--out FOLDER` (default `PROJECT/robot`) `--target warp\|mjx-jax` | `t3build_robot_export` |
 
-It writes `robot.xml` (MJCF, the model that T3 Build runs), `robot.urdf`, `meshes/*.stl` and `contract.json` with motor and sensor ports, poses and hashes. Both models are compared in MuJoCo before anything is written (`parity`). `losses` names what a format or target cannot hold, `unbuiltEdits` is true if the design changed since the exported version.
+It writes `robot.xml` (MJCF, the model that T3 Build runs), `robot.urdf`, `meshes/*.stl` and `contract.json` with motor and sensor ports, poses and hashes. Both models are compared in MuJoCo before anything is written (`parity`). Each part has its color as `rgba` in the MJCF and as a `<material>` in the URDF. The MJCF has two lights, and its sensor sites are in group 5, which viewers hide at first. If a robot has no URDF, for example because of a ball joint, a `robot.urdf` of an earlier export is removed; the answer then has `removedStaleUrdf: true` and a warning. `losses` names what a format or target cannot hold, `unbuiltEdits` is true if the design changed since the exported version.
 
-`/physics/info` of a robot has `mode: "robot"`, `robotTree`, `controllers` and `freeBase`. Each state has `controller`, `pose` and `joints` as `{"q","qd","target","effort"}` in degrees or mm; `effort` is the share of what the motor can give, from -1 to 1.
+`/physics/info` of a robot has `mode: "robot"`, `robotTree`, `controllers` and `freeBase`, and `totalFloorForceN` at this moment if the base is free. Each state has the same force, `controller`, `pose` and `joints` as `{"q","qd","target","effort"}` in degrees or mm; `effort` is the share of what the motor can give, from -1 to 1.
 
 | `POST /physics/cmd` | Effect |
 | --- | --- |
@@ -115,6 +121,29 @@ It writes `robot.xml` (MJCF, the model that T3 Build runs), `robot.urdf`, `meshe
 ```sh
 t3build robot export builds/walker
 # {"ok":true,"output":"…/builds/walker/robot","files":["contract.json",…,"robot.urdf","robot.xml"],"parity":{"ok":true,…},"losses":[…],…}
+```
+
+#### Video
+
+`video PROJECT` films the design in motion and writes H.264 (`yuv420p`, `faststart`) for browsers, phones and chats. It needs `ffmpeg` and no browser, display or Studio.
+
+| CLI | MCP | Default |
+| --- | --- | --- |
+| `--source auto\|physics\|trajectory\|robot` | `source` | `auto` |
+| `--out FILE.mp4` | `out` | `PROJECT/simulation.mp4` |
+| `--seconds S` | `seconds` | all of a recording, at most 120. `6` for a simulation |
+| `--fps N` | `fps` | `30`, 1 to 120 |
+| `--width PX`, `--height PX` | `width`, `height` | `960`, `640`. Odd numbers lose one pixel |
+| `--view iso\|front\|side\|top\|orbit` | `view` | `iso`. The camera frames the whole motion. `orbit` turns once around the model |
+
+- `trajectory` replays `external_trajectory.json` with its markers. `physics` replays `try_physics.json` if it belongs to the current revision, with the probes of a contact trial as spheres. Without such a run it simulates: a robot stands, takes a push and goes through its poses, a mechanism is driven, loose parts drop. `robot` always simulates the robot. `auto` takes the trajectory if there is one, otherwise `physics`.
+- A simulation for a video writes no `try_physics.json` and is no test result.
+- Answer: `ok`, `output`, `bytes`, `durationS`, `frames`, `fps`, `size`, `view`, `source`, `warnings`, `show` as markdown for the reply. For a replay also `mode` and `replayed`, or `solver`. For a simulation also `mode` and `maxTiltDeg`.
+- Without `ffmpeg` the answer is `{"ok": false, "error": "…"}` with the command to install it.
+
+```sh
+t3build video builds/walker --source robot --view orbit --seconds 8
+# {"ok":true,"output":"…/builds/walker/simulation.mp4","bytes":700242,"durationS":8.0,"frames":240,…}
 ```
 
 #### Scope
@@ -369,6 +398,15 @@ curl -X POST -d '{"heights":{"U1":3.2},"rebuild":true}' http://127.0.0.1:PORT/ea
 `versions/vNNN/files/scene.npz` holds the mesh of every part, references included, as `<id>.vertices` (`float32`, mm, assembly coordinates, Z up) and `<id>.faces` (`uint32`). `report.json` next to it has the metadata. Physics, sections, pictures and the Studio read these two and do not run `design.py`. Versions of older releases are read from their GLB, page and STL files. If a part is in none of them, physics asks for a new build.
 
 Each entry of `studies` has `verdict` (`pass`, `review`, `marginal`, `weak`, `notEvaluated`), `verdictText`, `reason`, `yieldMpa`, `safetyFactor`, `filteredSafetyFactor`, `peakPctStrength` and `targetSf`, and `ja` in `report.json` and the page data. **For a material without a known yield strength `verdict` is `notEvaluated`, and `yieldMpa` and the factors are `null`.** Stress and deflection are still computed.
+
+## Changes in 0.6.1 (2027-01-01)
+
+- New: `video` and `t3build_video`, see [above](#video).
+- New: `build` checks the poses of a robot for overlaps, `interference.poses`. `totalFloorForceN` in physics answers, `/physics/info` and the live states of a robot. `build --changes "text"`. `removedStaleUrdf` of `robot export`.
+- New: colors, lights and hidden sensor sites in `robot.xml`, colors in `robot.urdf`. `bodyHash` therefore changes with a color.
+- Fixed: `studio` before the first build ran `design.py` twice before the server answered, and left the server running after a timeout of 15 s. It now runs it at most once, waits 60 s and stops a server that is too late.
+- Fixed: an error of a build with a session shows all of its lines, for example every floating part of a robot with its `d.fix(...)`.
+- Changed: the command line prints short objects and lists on one line. The JSON has the same fields.
 
 ## Changes in 0.6.0 (2027-01-01)
 

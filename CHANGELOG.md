@@ -5,6 +5,35 @@ Versioning follows `MAJOR.MINOR.PATCH` and stays in lockstep across `VERSION`, `
 
 ---
 
+## [0.6.1] - 2027-01-01
+
+Hands-on UX & accuracy polish from blind desktop/mobile GUI playtesting, 3 zero-hint real-world robot builds, and external engineering review — fixing all 7 critical Studio UX bugs, adding universal headless **MP4 simulation video export (`t3build video` / 38th MCP tool `t3build_video`)**, raising FEA cantilever accuracy to `<1.2%` of theory, and eliminating Studio startup timeouts.
+
+### Added
+- **Universal Simulation Video Export (`scripts/open3dbuilds/video.py`, `t3build video`, 38th MCP tool `t3build_video`)**:
+  - Renders headless MuJoCo 4.2 simulation videos (`.mp4` via `ffmpeg`) for mechanisms, articulated robots, free-body tests, or replayed `external_trajectory.json` runs (verified at 960×640 30 fps across gears, humanoids, and external trajectories, with clear `ffmpeg` guidance when absent).
+- **1-Click Live Studio Rebuild (`POST /tool/build`, `assets/studio/joints.js`, `studio_tools.py`)**:
+  - Added a sticky **Rebuild / 再ビルド** button directly on the `Design edited — run build first` banner in live Studio with live elapsed timer, inline 422 failure diagnostics, automatic reload to the new version, and scroll/camera preservation.
+- **Pose Interference Checking & Total Floor Force (`pipeline.py`, `physics.py`)**:
+  - `t3build build` now checks part interference across every declared `d.pose(...)` keyframe (non-blocking warning with exact overlap volume) and `t3build physics` reports `totalFloorForceN` alongside compact single-line JSON metrics.
+
+### Fixed
+- **Studio Startup 15 s Timeout & Orphan Server (#7)**: Eliminated double `design.py` execution on `t3build studio` startup; reuses a fresh `t3_preview.html` to launch in **0.4–0.5 s** (0 `design.py` runs, byte-identical page), raises cold startup timeout to 60 s, and guarantees zero orphan child servers on timeout.
+- **Mobile Touch Scroll-Slider Guard (#1)**: Vertical finger scrolls in the mobile (`390×844`) parameter drawer no longer mutate sliders or fire `/param` POSTs (verified: 0/24 unintended mutations); added per-parameter `↺` reset buttons when values differ from defaults.
+- **Honest Fixed-Scale 3D FEA Colormap & Surface Stress Accuracy (#2 & #52 P2-2)**: Fixed the FEA color ramp to `0 → yield strength` (proportional deformation, truthful `Relative scale (material strength not evaluated)` legend for unknown materials), smoothed cross-section cutaway shading, unified weakest-direction threshold to `1.20` in `stress.py`, and improved cantilever beam FEA accuracy (100×10×10 mm, 10 N, theory `6.00 MPa`: `4.53 → 6.02 MPa` at 6 mm, `5.07 → 5.93 MPa` at 3.4 mm; WASM vs Python delta `0.0022%`).
+- **3D Force Arrow Clamping & Hit Targets (#3)**: Clamped the FEA force arrow length to `0.28–0.62R` so extreme loads (`0.05×`–`10×`) never fly off-screen, with generous `40 px` mouse / `46 px` touch hit targets.
+- **Parts List Scroll & Selection Highlight (#5)**: Clicking any part preserves drawer scroll position and highlights the selected part in 3D while dimming non-selected parts.
+- **Gravity Tilt Guard (#6)**: Clamped gravity tilt to `±25°` with camera tracking and auto-leveling before parts leave the desk.
+- **Robotics & CLI Ergonomics**: Embedded part RGBA colors, lighting, and `<site group="5"/>` in exported `robot.xml`; added `removedStaleUrdf` warning; fixed `cli.py` stderr truncation so all floating parts are reported in one pass; allowed inline strings in `t3build build --changes "..."`; unified Japanese labels and `"Local physics / ローカル計算"` wording.
+- **Cross-Platform Revision Cache & Test Portability (External Review #1, #2, #5)**: Fixed `pipeline.revision()` coarse-mtime same-size rewrite race by hashing small CAD sources (`≤ 256 KB`) directly while caching larger inputs by `(mtime_ns, size, ino)`; relaxed cross-platform OCCT mesh tessellation tolerance on `gears` inertia to `1e-4`; updated stale MuJoCo note in `skill/docs/STRUCTURE.md`.
+
+### Verification
+- Full Python test suite: **702 tests** (700 PASS, 2 skip, 0 fail; +41 new tests across `test_video`, `test_robot_studio`, `test_fea_interactive`, `test_studio`, `test_integration`)
+- Rust `t3_kernel` (`build.sh --test`): **30/30 PASS**; Rust `t3-pcb` (`cargo test`): **26/26 PASS**
+- `node --check` (16/16 JS), Python 3.9.6 & 3.12 `py_compile -W error::SyntaxWarning`, `t3build doctor` (`0.6.1`), **38 MCP tools**, 0 leaks, 0 B skill diff
+
+---
+
 ## [0.6.0] - 2027-01-01
 
 True $E=mc^2$ subtractive architecture overhaul — **Universal Robotics & Articulated Mechanisms ("Body")**, **Direct-Manipulation 0.13 ms Interactive 3D FEA**, **Pure-Rust 3D Compute Kernel (`t3_kernel.wasm` + Native)**, **Upgraded Realistic 4-Grip 3D Hand**, **Single Command & Scene Truth**, and **Dead Legacy Canvas Removal (−8,332 LOC)**.
@@ -51,7 +80,7 @@ Semi-automatic, privacy-first GitHub Issue reporting for AI agents and users (`t
 
 ### Added
 - **Semi-Automatic GitHub Issue Reporting (`scripts/open3dbuilds/report.py`, `t3build report`, MCP `t3build_report` — 36 MCP tools)**:
-  - Drafts structured GitHub Issue markdown (`--kind bug|feature`, `--title`, `--summary`, `--repro`, `--expected`, `--actual`, `--project`, `--log-tail`, `--json`) automatically populated with sanitized environment details (`t3build` version, OS, Python, installed optional engines).
+  - Drafts structured GitHub Issue markdown (`--kind bug|feature|feedback`, `--title`, `--summary`, `--repro`, `--project`, `--include-design`, `--include-board`, `--label`, `--repo`, `--output`, `--submit`) automatically populated with sanitized environment details (`t3build` version, OS, Python, installed optional engines).
   - **Strict Privacy Redaction**: Automatically strips local home directories, usernames, project absolute paths, API keys/tokens, email addresses, and private URLs before creating drafts or pre-filled GitHub Issue URLs.
   - **Human-in-the-Loop Safety Gate**: Defaults to draft-only mode (returns redacted markdown, saved draft file path, and pre-filled `https://github.com/notef-neighbor/t3-build/issues/new?...` URL). Only submits via `gh issue create` when `--submit` (or MCP `submit: true`, strictly boolean-validated) is explicitly requested after user approval.
   - **Zero-Network Drafts (`doctor(offline=True)`)**: Added `offline=True` mode to `scripts/open3dbuilds/doctor.py` so issue draft generation makes zero network requests and never triggers background installs.

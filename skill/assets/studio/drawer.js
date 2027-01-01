@@ -972,7 +972,8 @@ function renderTryDock(wrap) {
   if (extReplay.on) return renderReplayDock(wrap);
   if (robotTree) return renderRobotDock(wrap);
   const isMech = tryIsMech(), on = mj.on;
-  const canDrop = !isMech || (on && mj.info.freeBase);
+  const canDrop = on ? (!isMech || Boolean(mj.info.freeBase)) : (!isMech && !customGravity);
+  const canLocalFree = on || isMech || !customGravity;
   const kind = shownDrive(), follows = DATA.parts.some(p => p.motion?.degrees);
   const stats = !isMech ? null
     : kind === 'tilt' ? [['Angle', 'try-c1'], ...(on ? [['Grab', 'try-f']] : [])]
@@ -988,11 +989,11 @@ function renderTryDock(wrap) {
         ? `<button type="button" class="calc-pill" id="try-contact-scope" title="${T('計算範囲を開く', 'Open the calculation scope')}">${T('接触: 未評価', 'Contact: Not evaluated')}</button>` : ''}</div>
       <div class="try-actions">
         ${isMech ? btn('try-auto', ui('Auto')) : ''}
-        ${btn('try-flick', ui('Flick'))}
+        ${canLocalFree ? btn('try-flick', ui('Flick')) : ''}
         ${canDrop ? btn('try-drop', ui('Drop')) : ''}
         ${on ? btn('try-pause', ui('Pause')) : ''}
-        ${btn('try-restart', ui('Restart'))}
-        ${on || !isMech ? `${tiltHtml(tiltNow())}` : ''}
+        ${canLocalFree ? btn('try-restart', ui('Restart')) : ''}
+        ${on || (!isMech && !customGravity) ? `${tiltHtml(tiltNow())}` : ''}
         ${isMech ? `<button class="dock-btn" id="try-snd" title="Toggle click sound">${soundOn?'🔊':'🔇'}</button>` : ''}
         <button class="dock-btn cta" id="dock-change">Change</button>
       </div>

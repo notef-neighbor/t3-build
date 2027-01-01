@@ -695,7 +695,7 @@ class Compiler(unittest.TestCase):
         self.assertEqual(model.nv, 1)
         g.bases.append(("bench", None))
         self.assertEqual(load(g.compile())[0].nv, 7)
-        g.fix("arm", robot.WORLD)
+        g.fix("arm", robot.GROUND)
         with self.assertRaisesRegex(ValueError, "bench cannot be a free base"):
             g.compile()
 

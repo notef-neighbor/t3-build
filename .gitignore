@@ -8,3 +8,4 @@ exports/
 *.bak-*
 .pytest_cache/
 skill/scripts/t3_pcb/target/
+skill/scripts/t3_kernel/target/

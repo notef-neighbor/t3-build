@@ -28,14 +28,15 @@ from pathlib import Path
 
 import numpy as np
 
+from . import materials
 from .answer import Say
-from .scene import GROUND, Body, robot_relations
+from .scene import GRAVITY, GROUND, Body
 
-WORLD = "@world"  # "@" cannot start a part id, so a part may be called "world"
 AXES = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1), "-x": (-1, 0, 0), "-y": (0, -1, 0), "-z": (0, 0, -1)}
 COLLISION_SHAPES = ("hull", "sdf", "box", "capsule", "none")
 JOINT_KINDS = ("hinge", "slide", "ball", "fixed")
 MOTOR_KEYS = {"hinge": ("stall_nm", "rpm"), "slide": ("stall_n", "mm_s")}  # force and speed at the output
+ELECTRIC = ("kt", "r", "gear", "eff", "rotor", "i_peak", "i_cont")  # the other way to describe a motor, from its data sheet
 # Kind -> MJCF tag, name and size of each signal. The unit of an encoder is that of its joint.
 SENSORS = {
     "imu": (("gyro", "gyro", "rad/s", 3), ("accelerometer", "accelerometer", "m/s²", 3), ("framequat", "quat", "quaternion wxyz", 4)),
@@ -126,7 +127,9 @@ def motor_preset(name, key) -> dict:
     if key not in MOTOR_PRESETS:
         raise ValueError(f"{name}: unknown motor {key!r}. Presets: {', '.join(MOTOR_PRESETS)}")
     m = MOTOR_PRESETS[key]
-    return dict(volts=m["ratedV"], stall_nm=m["ktNmPerA"] * m.get("gearEfficiency", 1.) * m["stallA"], rpm=m["noLoadRpm"])
+    per_amp = m["ktNmPerA"] * m.get("gearEfficiency", 1.)
+    return dict(volts=m["ratedV"], stall_nm=per_amp * m["stallA"], rpm=m["noLoadRpm"],
+                coil=dict(forcePerA=per_amp, ohm=m["raOhm"], eff=m["eff"], iPeak=m["stallA"], iCont=None))
 
 
 def motor_spec(name, kind, motor):
@@ -140,20 +143,26 @@ def motor_spec(name, kind, motor):
         return motor.strip()
     if not isinstance(motor, dict):
         raise ValueError(f"{name}: motor must be a dict of numbers or the name of a preset")
-    values, (force, speed) = dict(motor), MOTOR_KEYS[kind]
-    unknown = sorted(str(key) for key in values if key not in ("volts", force, speed, "kp", "kd"))
-    if unknown or not {force, speed} <= set(values):
-        raise ValueError(f"{name}: a {kind} motor needs {force} and {speed}, and may set volts, kp and kd"
-                         + (f". Unknown: {', '.join(unknown)}" if unknown else ""))
+    (force, speed), by_coil = MOTOR_KEYS[kind], "kt" in motor or "r" in motor
+    needed, more = ({"volts", "kt", "r"}, ELECTRIC) if by_coil else ({force, speed}, (force, speed))
+    # None is how a data sheet without a number is written down.
+    values = {key: value for key, value in motor.items() if value is not None}
+    unknown = sorted(str(key) for key in motor if key not in ("volts", *more, "kp", "kd"))
+    if unknown or not needed <= set(values):
+        wanted = "volts, kt and r, and may set gear, eff, rotor, i_peak, i_cont, kp and kd" if by_coil else (
+            f"{force} and {speed}, and may set volts, kp and kd")
+        raise ValueError(f"{name}: a {kind} motor needs {wanted}" + (f". Unknown: {', '.join(unknown)}" if unknown else ""))
     for key, value in values.items():
         values[key] = _number(value, f"{name}: motor {key}", low=0)
-        if not value and key not in ("kp", "kd"):
+        if not value and key not in ("kp", "kd", "rotor"):
             raise ValueError(f"{name}: motor {key} must be positive")
+    if values.get("eff", 0) > 1:
+        raise ValueError(f"{name}: motor eff must not exceed 1")
     return values
 
 
 def joint_spec(name, kind="hinge", axis="z", at=(0, 0, 0), limits=None, motor=None, damping=0., frictionloss=0.,
-               armature=None) -> dict:
+               armature=None, stiffness=0., springref=0.) -> dict:
     """A joint as JSON data, checked, in mm and degrees, with a unit axis. See Design.joint."""
     one_of(kind, JOINT_KINDS, f"{name}: kind")
     if kind in ("ball", "fixed"):
@@ -173,14 +182,21 @@ def joint_spec(name, kind="hinge", axis="z", at=(0, 0, 0), limits=None, motor=No
             raise ValueError(f"{name}: limits ({low:g}, {high:g}) must rise and include 0, the assembled pose")
     if armature is not None:
         armature = _number(armature, f"{name}: armature", low=0)
+        if isinstance(motor, dict) and motor.get("rotor") is not None:
+            raise ValueError(f"{name}: motor rotor= and armature= both state the rotor. Keep one of them")
     elif motor is None:
         armature = 0.  # only a motor has a rotor
+    stiffness, springref = _number(stiffness, f"{name}: stiffness", low=0), _number(springref, f"{name}: springref")
+    if stiffness and kind not in MOTOR_KEYS:
+        raise ValueError(f"{name}: a spring needs a hinge or a slide, not a {kind} joint")
+    if springref and not stiffness:
+        raise ValueError(f"{name}: springref needs a stiffness")
     return dict(
         name=name, kind=kind, axis=(direction / np.linalg.norm(direction)).tolist(), at=_vector(at, f"{name}: at").tolist(),
         limits=limits, motor=None if motor is None else motor_spec(name, kind, motor),
         damping=_number(damping, f"{name}: damping", low=0), frictionloss=_number(frictionloss, f"{name}: frictionloss", low=0),
         # None: nobody knows the rotor of this motor, so the graph estimates it. 0 states that the parts already contain it.
-        armature=armature)
+        armature=armature, **(dict(stiffness=stiffness, springref=springref) if stiffness else {}))
 
 
 # --- the graph ----------------------------------------------------------------------------------------
@@ -192,7 +208,7 @@ class Part:
 
     id: str
     mesh: object = None
-    density: float = 1.24
+    density: float = materials.density()
     mass_g: float | None = None
     collide: str = "hull"
     weighed: bool = True
@@ -221,6 +237,8 @@ class Joint:
     damping: float = 0.
     frictionloss: float = 0.
     armature: float = 0.
+    stiffness: float = 0.
+    springref: float = 0.
 
     @property
     def si(self):
@@ -358,7 +376,7 @@ class AssemblyGraph:
 
     # --- what users write -------------------------------------------------------------------------
 
-    def part(self, key, mesh, *, density=1.24, mass=None, collide="hull", weighed=True, geom=None, exact=None):
+    def part(self, key, mesh, *, density=materials.density(), mass=None, collide="hull", weighed=True, geom=None, exact=None):
         """`mass` in grams wins over the density. `weighed=False` marks a bought part of unknown weight."""
         one_of(collide, COLLISION_SHAPES, f"{key}: collide")
         if mass is not None and _number(mass, f"{key}: mass", low=0) == 0:
@@ -384,7 +402,7 @@ class AssemblyGraph:
         if free:
             self.bases.append((part, None if at is None else _vector(at, "at")))
         else:
-            self.fix(part, WORLD)
+            self.fix(part, GROUND)
 
     def joint(self, name, parent, child, kind="hinge", **more):
         """Let `child`, one part or a list that moves as one, move against `parent`. See `joint_spec` for the rest."""
@@ -399,9 +417,11 @@ class AssemblyGraph:
             joint.limits = tuple(v * joint.si for v in spec["limits"])
         if spec["motor"]:
             joint.motor = self._motor(joint, spec["motor"])
-            joint.motor["estimated"] = spec["armature"] is None
-            if spec["armature"] is None:
-                joint.armature = ROTOR_TIME_S * joint.motor["force"] / joint.motor["speed"]
+            rotor = joint.motor.pop("armature") if spec["armature"] is None else joint.armature
+            joint.motor["estimated"] = rotor is None
+            joint.armature = ROTOR_TIME_S * joint.motor["force"] / joint.motor["speed"] if rotor is None else rotor
+        if "stiffness" in spec:
+            joint.stiffness, joint.springref = spec["stiffness"], spec["springref"] * joint.si
         self.compound(parent, children, spec["at"], [joint])
         return joint
 
@@ -463,7 +483,7 @@ class AssemblyGraph:
         return part
 
     def _known(self, key):
-        if key in self.parts or key == WORLD:
+        if key in self.parts or key == GROUND:
             return key
         import difflib
 
@@ -471,16 +491,31 @@ class AssemblyGraph:
         raise ValueError(f"Unknown part {key!r}" + (f". Did you mean {close[0]!r}?" if close else ""))
 
     def _motor(self, joint, motor):
-        """Its values in SI units, with the gains of its position controller."""
+        """Its values in SI units, with the gains of its position controller.
+
+        Both descriptions end in one line from the force at standstill to the free speed. `force` is what the motor can
+        really give: a limit of the current cuts the line off. `coil` leads from a force back to the current and its heat.
+        """
         values = motor_preset(joint.name, motor) if isinstance(motor, str) else motor
         (force, speed), si = MOTOR_KEYS[joint.kind], .001 if joint.kind == "slide" else math.tau / 60
-        kp = values.get("kp", values[force] / FULL_FORCE_AT[joint.kind])
+        volts, rotor = values.get("volts", DEFAULT_VOLTS), None
+        if "kt" in values:
+            gear, eff = values.get("gear", 1.), values.get("eff", 1.)
+            per_amp, peak = eff * gear * values["kt"], volts / values["r"]
+            most, fastest = per_amp * peak, volts / (gear * values["kt"])
+            coil = dict(forcePerA=per_amp, ohm=values["r"], eff=eff, iPeak=min(peak, values.get("i_peak", peak)), iCont=values.get("i_cont"))
+            if "rotor" in values:
+                rotor = gear**2 * values["rotor"]
+        else:
+            most, fastest, coil = values[force], values[speed] * si, values.get("coil")
+        limit = coil["forcePerA"] * values["i_peak"] if "i_peak" in values else None
+        strongest = most if limit is None else min(most, limit)
+        kp = values.get("kp", strongest / FULL_FORCE_AT[joint.kind])
         if self.target == "mjx-jax":
             self.lose(joint.name, "MJX-JAX has no dcmotor. A position actuator with the same gains and a limit at the stall force "
                                   "replaces it, so the force no longer drops with speed and there is no current.")
-        return dict(volts=values.get("volts", DEFAULT_VOLTS), force=values[force], speed=values[speed] * si, kp=kp,
-                    kd=values.get("kd", kp * DAMPING_TIME_S), preset=motor if isinstance(motor, str) else None,
-                    voltsAssumed="volts" not in values)
+        return dict(volts=volts, stall=most, force=strongest, speed=fastest, limit=limit, kp=kp, kd=values.get("kd", kp * DAMPING_TIME_S),
+                    preset=motor if isinstance(motor, str) else None, voltsAssumed="volts" not in values, coil=coil, armature=rotor)
 
     # --- the compiler -----------------------------------------------------------------------------
 
@@ -494,10 +529,10 @@ class AssemblyGraph:
     def resolve(self) -> Layout:
         """Contract rigid parts to links, choose a tree, and direct it away from the bases."""
         fixed = list(self.fixed)
-        if self.strict and not self.bases and not any(WORLD in (*pair,) for pair in fixed) and not any(
-                WORLD in (e.parent, e.child) for e in self.edges) and self.parts:
-            fixed.append((next(iter(self.parts)), WORLD))  # without a base, the first part stands still
-        sets, order = _Sets([WORLD, *self.parts]), {key: i for i, key in enumerate([WORLD, *self.parts])}
+        if self.strict and not self.bases and not any(GROUND in (*pair,) for pair in fixed) and not any(
+                GROUND in (e.parent, e.child) for e in self.edges) and self.parts:
+            fixed.append((next(iter(self.parts)), GROUND))  # without a base, the first part stands still
+        sets, order = _Sets([GROUND, *self.parts]), {key: i for i, key in enumerate([GROUND, *self.parts])}
         for a, b in fixed:
             sets.join(*sorted((sets.find(a), sets.find(b)), key=order.get))
         members = {}
@@ -515,15 +550,15 @@ class AssemblyGraph:
             keys = members.get(key, [])
             name = next((self.bodies[k] for k in keys if k in self.bodies), None)
             # A robot stands on a body of its own, because MuJoCo cannot exclude contacts of the world alone.
-            solid = keys if key != WORLD or self.strict else []
+            solid = keys if key != GROUND or self.strict else []
             made = Link(name or ("b_" + solid[0] if solid else "world"), keys, origin, graph=self, **more)
             links.append(made)
             found[key] = made
             return made
 
         links, found = [], {}
-        link(WORLD, -self.shift)
-        self._grow(WORLD, near, found, link)
+        link(GROUND, -self.shift)
+        self._grow(GROUND, near, found, link)
         for part, at in self.bases:
             key = sets.find(part)
             if key in found:
@@ -536,7 +571,7 @@ class AssemblyGraph:
         loose = [keys for key, keys in members.items() if key not in found]
         if loose:
             raise ValueError(self._loose_message(loose, near, sets))
-        return Layout(links, {key: found[sets.find(key)] for key in (WORLD, *self.parts)}, cut)
+        return Layout(links, {key: found[sets.find(key)] for key in (GROUND, *self.parts)}, cut)
 
     @staticmethod
     def _grow(start, near, found, link):
@@ -728,7 +763,7 @@ class _Writer:
             element = add(body, "joint", name=joint.name, type=joint.kind)
             if joint.kind != "ball":
                 element.set("axis", spaced(axis))
-            for key in ("damping", "frictionloss", "armature"):
+            for key in ("damping", "frictionloss", "armature", "stiffness", "springref"):
                 if getattr(joint, key):
                     element.set(key, str(float(getattr(joint, key))))
             if joint.limits:
@@ -759,7 +794,7 @@ class _Writer:
             for i, point in enumerate(self.robot.loop_points(edge)):
                 ET.SubElement(self.robot.section("equality"), "connect", name=f"loop_{joint.name}_{i}", body1=a.name,
                               body2=b.name, anchor=spaced((point - a.origin) / 1000), **STIFF)
-            dropped = [key for key in ("limits", "damping", "frictionloss", "armature") if getattr(joint, key)]
+            dropped = [key for key in ("limits", "damping", "frictionloss", "armature", "stiffness") if getattr(joint, key)]
             if dropped:
                 names = ", ".join(dropped)
                 reason = Say(f"{joint.name} closes a loop, so the solver has no coordinate for it. Its {names} have no effect. "
@@ -781,8 +816,9 @@ class _Writer:
             ET.SubElement(self.robot.section("actuator"), "position", **common, kp=str(m["kp"]), kv=str(m["kd"]),
                           forcerange=spaced((-m["force"], m["force"])))
         else:
-            ET.SubElement(self.robot.section("actuator"), "dcmotor", **common, nominal=spaced((m["volts"], m["force"], m["speed"])),
-                          input="pos vel ff", controller=spaced((m["kp"], 0, m["kd"], 0, 0, m["volts"])))
+            ET.SubElement(self.robot.section("actuator"), "dcmotor", **common, nominal=spaced((m["volts"], m["stall"], m["speed"])),
+                          input="pos vel ff", controller=spaced((m["kp"], 0, m["kd"], 0, 0, m["volts"])),
+                          **({} if m["limit"] is None else dict(saturation=str(m["limit"]))))
 
     def _sensor(self, sensor):
         name, kind, link, signals = sensor["name"], sensor["kind"], self.layout.of[sensor["part"]], []
@@ -947,6 +983,11 @@ class CompiledRobot:
     @property
     def xml(self) -> str:
         return ET.tostring(self.tree, encoding="unicode")
+
+    @property
+    def footing(self) -> str:
+        """What its base rests on: "fixed" in space, on the "floor", or "floating" where no gravity pulls it down."""
+        return "fixed" if not self.graph.bases else "floating" if self.graph.floor is None else "floor"
 
     @property
     def motors(self):
@@ -1134,6 +1175,8 @@ def urdf_losses(robot) -> list:
 
     if any(link.free for link in robot.layout.links):
         lose("base", "URDF has no free base. Let the importer float the root link.")
+    if "gravity" in graph.option:
+        lose("world", "URDF does not state gravity. Set it in the simulator.")
     for edge in robot.layout.cut:
         lose(edge.joints[0].name, "URDF is a tree. This joint closes a loop and is left out.")
     for joint in robot.motors:
@@ -1141,6 +1184,8 @@ def urdf_losses(robot) -> list:
     for joint in graph.joints.values():
         if joint.armature:
             lose(joint.name, "URDF has no armature.")
+        if joint.stiffness:
+            lose(joint.name, "URDF has no springs in joints.")
     for part in graph.parts.values():
         if part.collide in ("sdf", "box", "capsule"):
             lose(part.id, f"The {part.collide} collision shape is written as the mesh.")
@@ -1229,7 +1274,8 @@ def build_contract(robot, *, control_hz=50) -> dict:
               for j in robot.motors]
     interface = dict(controlHz=control_hz, sensors=robot.sensors, motors=motors)
     details = [dict(limits=j.range, volts=j.motor["volts"], voltsAssumed=j.motor["voltsAssumed"], preset=j.motor["preset"],
-                    rotorInertia=j.armature, rotorInertiaEstimated=j.motor["estimated"]) for j in robot.motors]
+                    rotorInertia=j.armature, rotorInertiaEstimated=j.motor["estimated"], **({"coil": j.motor["coil"]} if j.motor["coil"] else {}))
+               for j in robot.motors]
     return dict(
         format=FORMAT, target=robot.graph.target, bodyHash=_sha256(robot.xml.encode(), *itertools.chain.from_iterable(
             (key.encode(), robot.assets[key]) for key in sorted(robot.assets))),
@@ -1340,18 +1386,24 @@ def surface(friction):
     return f"{friction} 0.005 0.0001"
 
 
+def world_option(scene) -> dict:
+    """The MJCF option of a world whose gravity is not that of the earth."""
+    gravity = scene.get("gravity", GRAVITY)
+    return {} if tuple(gravity) == GRAVITY else dict(gravity=spaced(gravity))
+
+
 def robot_graph(scene, *, friction, shapes=None, target="warp") -> AssemblyGraph:
     """The graph that design.py declared with d.base, d.joint and the other words, over the parts of its scene.
 
-    A free robot stands on a floor. A fixed one hangs in space like any other mechanism. Reference parts that
-    the graph names ride along without weight, the others stay where they are.
+    A free robot stands on a floor, if gravity pulls it down. A fixed one hangs in space like any other mechanism.
+    Reference parts that the graph names ride along without weight, the others stay where they are.
     """
-    spec, relations = scene["robot"], robot_relations(scene["robot"])
-    base = spec["base"] or {}
-    named = {site.body for r in relations for site in (r.a, r.b) if site != GROUND} | {base.get("part")}
+    spec = scene["robot"]
+    named = {site.body for r in spec["relations"] for site in (r.a, r.b) if site != GROUND}
     solid = [p for p in scene["parts"] if p["process"] != "reference"]
+    stands = scene.get("gravity", GRAVITY)[2] < 0 and any(r.value["kind"] == "free" for r in spec["relations"])
     graph = AssemblyGraph(target=target, shift=(0, 0, -min(float(p["mesh"].bounds[0, 2]) for p in solid)),
-                          floor=dict(friction=surface(friction)) if base.get("free") else None)
+                          floor=dict(friction=surface(friction)) if stands else None, option=world_option(scene))
     for p in scene["parts"]:
         if p["process"] != "reference":
             graph.part(p["id"], p["mesh"], density=p["density"], mass=p.get("mass_g"), weighed=p.get("weighed", True),
@@ -1360,20 +1412,23 @@ def robot_graph(scene, *, friction, shapes=None, target="warp") -> AssemblyGraph
         elif p["id"] in named:
             graph._add(Part(p["id"], p["mesh"], collide="none", exact=False, geom=rgba(p.get("color")),
                             _inertial=(0., np.zeros(3), np.zeros((3, 3)))))
-    if base:
-        graph.base(**base)
-    for r in relations:
-        parent = WORLD if r.b == GROUND else r.b.body
-        if r.kind == "fix":
+    followers = []
+    for r in spec["relations"]:
+        value, parent = dict(r.value), GROUND if r.b == GROUND else r.b.body
+        if value["kind"] == "free":
+            graph.base(r.a.body, free=True)
+        elif value["kind"] == "fixed":
             graph.fix(r.a.body, parent)
         else:
-            graph.joint(**{**r.value, "parent": parent, "child": r.a.body})
-    for couple in spec["couples"]:
-        graph.couple(**couple)
+            if leader := value.pop("follows", None):
+                followers.append((value["name"], leader))
+            graph.joint(parent=parent, child=r.a.body, at=r.a.at, axis=r.a.normal, **value)
+    for _, child, leader in sorted(((leader.get("order", i), child, leader) for i, (child, leader) in enumerate(followers)), key=lambda item: item[0]):
+        graph.couple(child, leader["joint"], ratio=leader["ratio"])
     for sensor in spec["sensors"]:
         graph.sensor(**sensor)
-    for name, values in spec["poses"].items():
-        graph.pose(name, **values)
+    for state in spec["states"]:
+        graph.pose(state.name, **state.q)
     return graph
 
 
@@ -1413,7 +1468,9 @@ def robot_tree_summary(scene) -> dict | None:
                              speed=round(m["speed"] / (.001 if joint.kind == "slide" else math.tau / 60), 9),
                              speedUnit="mm/s" if joint.kind == "slide" else "rpm")))
     symmetry = [dict(name=stem, **pair) for stem, pair in pairs.items() if len(pair) == 2]
-    return dict(base=scene["robot"]["base"], tree=[node(link) for link in layout.links if link.parent is None and (
+    base = next((dict(part=r.a.body, free=r.value["kind"] == "free") for r in scene["robot"]["relations"]
+                 if r.b == GROUND and "name" not in r.value), None)
+    return dict(base=base, tree=[node(link) for link in layout.links if link.parent is None and (
         link.parts or any(other.parent is link for other in layout.links))],
         joints=joints, symmetry=symmetry, poses={name: dict(values) for name, values in graph.poses.items()},
         sensors=[dict(name=s["name"], kind=s["kind"], part=s["part"], atMm=s["at"].tolist()) for s in graph.sensors])
@@ -1427,7 +1484,7 @@ def mechanism_graph(parts, links, joints, driver, *, loop, lift_mm=0., carrier=N
     """
     graph = AssemblyGraph(strict=False, shift=(0, 0, lift_mm), **options)
     moving = {pid for link in links for pid in link["dynamic"]}
-    base = WORLD
+    base = GROUND
     if carrier:
         # A free parent must have positive mass even without any base parts.
         bare = dict(kg=1e-6, inertia=(1e-9,) * 3) if moving.issuperset(p["id"] for p in parts) else {}
@@ -1435,7 +1492,7 @@ def mechanism_graph(parts, links, joints, driver, *, loop, lift_mm=0., carrier=N
         if carrier == "free":
             graph.base(base, free=True, at=(0, 0, 0))
         else:
-            graph.compound(WORLD, [base], (0, 0, 0), [carrier])
+            graph.compound(GROUND, [base], (0, 0, 0), [carrier])
     for p in parts:
         graph.part(p["id"], p["mesh"], density=p["density"], mass=p.get("mass_g"), collide=(shapes or {}).get(p["id"], "hull"),
                    geom={**(geom or {}), **rgba(p.get("color"))}, exact=True)
@@ -1465,7 +1522,7 @@ def loose_graph(parts, groups, *, lift_mm=0., shapes=None, geom=None, static=(),
         graph.part(p["id"], p["mesh"], density=p["density"], mass=p.get("mass_g"), collide=(shapes or {}).get(p["id"], "hull"),
                    geom={**(dict(name="ref_" + p["id"], **(static_geom or {})) if still else geom or {}), **rgba(p.get("color"))})
         if still:
-            graph.fix(p["id"], WORLD)
+            graph.fix(p["id"], GROUND)
     for group in groups:
         graph.base(group[0], free=True, body="assembly" if len(group) > 1 else None)
         for key in group[1:]:

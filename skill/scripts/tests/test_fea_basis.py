@@ -16,7 +16,8 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
-from open3dbuilds import stress  # noqa: E402
+from open3dbuilds import scene, stress  # noqa: E402
+from open3dbuilds.materials import TABLE  # noqa: E402
 from test_studio import StudioCase, publish, write_json  # noqa: E402
 
 HOOK = dict(id="hook", label="Hook", young=2400.0, poisson=0.35, size=4.0, fixed="-x", loaded="+x",
@@ -71,7 +72,7 @@ class Reference:
         self.mesh = skfem.MeshTet(nodes.T.copy(), tets.T.astype(np.int64).copy())
         element = skfem.ElementVector(skfem.ElementTetP2())
         self.basis = skfem.Basis(self.mesh, element, intorder=2)
-        fixed, face = (stress.patch(self.mesh, r.a) for r in stress.study_relations(case))
+        fixed, face = (stress.patch(self.mesh, scene.face(case["id"], case[key])) for key in ("fixed", "loaded"))
         self.held = self.basis.get_dofs(facets=fixed).all()
         self.patch = skfem.FacetBasis(self.mesh, element, facets=face if loaded is None else loaded, intorder=2)
         lame = lame_parameters(case["young"], case["poisson"])
@@ -208,9 +209,9 @@ class BasisTest(unittest.TestCase):
 
     def test_estimated_yield_load(self):
         r = json.loads(json.dumps(self.result, allow_nan=False))
-        kg = 10 * stress.YIELD_MPA["PLA"] / r["peak"] / 9.80665
+        kg = 10 * TABLE["PLA"].yield_mpa / r["peak"] / 9.80665
         self.assertEqual(r["yieldLoadKg"], float(f"{kg:.2g}"))
-        self.assertAlmostEqual(r["peakPct"], 100 * r["peak"] / stress.YIELD_MPA["PLA"], 1)
+        self.assertAlmostEqual(r["peakPct"], 100 * r["peak"] / TABLE["PLA"].yield_mpa, 1)
         self.assertEqual((r["appliedLoadN"], r["appliedLoadKg"], r["loadDir"]), (10.0, 1.0197, [0, 0, -1]))
         self.assertRegex(r["yieldText"], r"^Starts to yield around ~[\d.,]+ kg \(estimate\)$")
         self.assertRegex(r["ja"][r["yieldText"]], r"^約 [\d.,]+ kg で変形し始める（目安）$")

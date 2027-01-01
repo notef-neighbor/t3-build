@@ -25,6 +25,7 @@ from commands import default
 from . import physics
 from .answer import Say, japanese
 from .robot import ASSEMBLED, robot_tree_summary
+from .scene import GRAVITY
 
 
 _MAX_COMMAND = 64 * 1024
@@ -133,7 +134,7 @@ class LivePhysicsEngine:
                 if not self.scene.get("robot"):
                     raise ValueError("This design has no robot. Declare it with d.base() and d.joint()")
                 self.sim = physics._build_robot(self.scene, friction=friction)
-                self.free_base, self._pose = self.sim.robot.graph.floor is not None, self.sim.pose or ASSEMBLED
+                self.free_base, self._pose = self.sim.robot.footing != "fixed", self.sim.pose or ASSEMBLED
                 still = self.sim.robot.layout.links[0].parts
                 self._movable = {pid: bid for pid, (bid, _) in self.sim.bodies.items() if pid not in still}
                 self._base = self.sim.bodies[self.sim.robot.base][0]
@@ -245,7 +246,7 @@ class LivePhysicsEngine:
                     tilt=tilt, gravityTilt=self._gravity, tether=tether)
 
     def _floor_force(self):
-        return dict(totalFloorForceN=physics._floor_force(self.model, self.data)) if self.free_base else {}
+        return dict(totalFloorForceN=physics._floor_force(self.model, self.data)) if self.sim.robot.footing == "floor" else {}
 
     def _expire_grab(self):
         if self._grab and time.monotonic() - self._grab["updated"] >= 2:
@@ -331,7 +332,7 @@ class LivePhysicsEngine:
             elif self.mode == "robot":
                 if not self.free_base:
                     return _error("A robot with a fixed base cannot be pushed over. Grab one of its links", "not_applicable")
-                weight = 9.81 * float(self.model.body_mass.sum())
+                weight = -GRAVITY[2] * float(self.model.body_mass.sum())
                 self._shove = dict(until=self.data.time + _SHOVE["seconds"], force=direction * scale * _SHOVE["share"] * weight)
             else:
                 for adr in self.model.jnt_dofadr:
@@ -359,7 +360,7 @@ class LivePhysicsEngine:
             if not -90 <= degrees <= 90:
                 raise ValueError("Expected degrees in [-90, 90]")
             self._gravity = degrees
-            physics._set_gravity(self.model, degrees)
+            physics._set_gravity(self.model, degrees, self.scene["gravity"])
             self._moved()
         elif cmd in ("reset", "drop"):
             height = 0.
@@ -369,9 +370,11 @@ class LivePhysicsEngine:
                     raise ValueError("Invalid drop height")
                 if self.mode != "free" and not self.free_base:
                     return _error("Drop requires a free base", "not_applicable")
+                if self.scene["gravity"][2] >= 0:
+                    return _error("Nothing falls in this world: d.world(gravity=) pulls nothing down", "not_applicable")
             else:
                 self._gravity = 0.
-                physics._set_gravity(self.model, 0.)
+                physics._set_gravity(self.model, 0., self.scene["gravity"])
             self._grab = self._rpm = self._sweep = None
             self._driving = False
             self._moved()
@@ -494,7 +497,7 @@ class LivePhysicsEngine:
             if self._controller == "limp":
                 # Motors that hold carry the weight themselves. A limp limb hangs on the hand.
                 force += mass @ reach @ self.data.qfrc_bias
-            limit = 15 * 9.81 * float(np.linalg.eigvalsh(mass)[-1])
+            limit = 15 * -GRAVITY[2] * float(np.linalg.eigvalsh(mass)[-1])
             magnitude = float(np.linalg.norm(force))
             self._grab_n = min(magnitude, limit)
             self.data.qfrc_applied[:] = jac.T @ (force * min(1., limit / max(magnitude, 1e-9)))
@@ -504,7 +507,7 @@ class LivePhysicsEngine:
         # Support the weight at the COM so an off-centre grab adds no spurious torque.
         support = np.array([0., 0., -mass * self.model.opt.gravity[2]])
         magnitude = math.hypot(*(force + support))
-        self._grab_n = min(magnitude, float(mass) * 9.81 * 15)
+        self._grab_n = min(magnitude, float(mass) * -GRAVITY[2] * 15)
         if magnitude > self._grab_n:
             force *= self._grab_n / magnitude
             support *= self._grab_n / magnitude

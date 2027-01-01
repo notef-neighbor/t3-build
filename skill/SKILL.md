@@ -4,7 +4,7 @@ description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it
 license: Apache-2.0
 compatibility: "Python 3.9+ CLI and WebGL 2 browser (isolated Python 3.12 engine via uv for CadQuery, Manifold3D, gmsh + scikit-fem, MuJoCo 4.2; optional Sculta, ngspice, Rust t3-pcb, clang/rustc, and EasyEDA Pro bridge)."
 metadata:
-  version: "0.6.2"
+  version: "0.7.0"
 ---
 
 # T3 Build — Design it · Try it · Build it
@@ -58,7 +58,7 @@ d.part("arm", arm, mass=350, color="#ff7a1a"); d.base("body", free=True)   # mas
 d.joint("elbow", "body", "arm", axis="y", at=(0, 0, 90), limits=(0, 120), motor=dict(volts=12, stall_nm=2, rpm=60))
 d.fix("battery", "body"); d.sensor("imu", "body", kind="imu", at=(0, 0, 60))   # every part needs a joint or a fix
 d.pose("stand"); d.pose("wave", elbow=90)   # starts in "stand". build checks every pose for overlaps
-d.stress("arm", fixed="-x", loaded="+x", force=(0, 0, -10), young=2400, fix_label="Shoulder", load_label="Cup")   # FEA, solved by build
+d.stress("arm", fixed="-x", loaded="+x", force=(0, 0, -10), fix_label="Shoulder", load_label="Cup")   # FEA, solved by build
 # shell: t3build physics DIR --mode stability · t3build robot export DIR · t3build video DIR --view orbit
 ```
 
@@ -160,6 +160,8 @@ d.part("shin_l", shin, mass=2400, collide="hull")   # mass= wins over the densit
 d.base("pelvis", free=True)                         # stands on the floor. False: fixed in space
 d.joint("knee_l", "thigh_l", ["shin_l", "cover_l"], axis="y", at=(0, 90, 455), limits=(0, 140),
         motor=dict(volts=24, stall_nm=60, rpm=190))  # kind="hinge"|"slide"|"ball"|"fixed". Without a motor it is passive
+d.joint("hip_l", "pelvis", "thigh_l", axis="y", at=(0, 90, 850),  # or what the data sheet of the motor says: N·m/A, Ω, A, kg·m²
+        motor=dict(volts=24, kt=0.09, r=0.10, gear=9, eff=0.9, i_peak=30, i_cont=10, rotor=6e-5))
 d.fix("battery", "pelvis")                          # one rigid piece
 d.couple("finger_b", "finger_a", ratio=1.0)         # geared to another joint
 d.pose("stand"); d.pose("crouch", knee_l=60)        # a robot starts in "stand"
@@ -168,15 +170,19 @@ d.sensor("imu", "torso", kind="imu", at=(0, 0, 1200))  # imu, force, torque, tou
 
 - End names of a pair with `_l` and `_r`: the Studio shows both on one row and moves them as mirror images. `Editor` has the joint tree with sliders and poses. `Try it` runs the motors in MuJoCo with `Hold pose`, `Limp` and `Manual`; without a server it only shows poses.
 - `physics DIR --mode stability|push|drop` tells under `robot` whether it stays up. `robot export DIR` (MCP `t3build_robot_export`) compares MJCF and URDF first; tell the person what `losses` lists.
+- Motors with `kt` and `r`, and the presets, also answer `robot.motorHeat` in `physics`: current, `I²·r` in W and, with `i_cont`, `thermalLoad` (above 1 it overheats sooner or later). `i_peak` caps the torque at `eff·gear·kt·i_peak`. Without these numbers the heat is in `notEvaluated`, which is not a pass.
+- `d.joint(..., stiffness=0.0004, springref=120)` is a spring in N·m/rad (N/m on a slide) that pulls towards 120°, also beyond the limits. `d.world(gravity=(0, 0, 0))` takes gravity and floor away, for satellites; (0, 0, -1.62) is the moon.
 - `totalFloorForceN` is what all contacts with the floor carry together, so a robot that stands shows its weight. `max_contact_force_N` is a single contact point and says nothing about the load on a foot.
 - `build` puts the robot into each `d.pose` and warns about parts that overlap there, except neighbours of one joint, whose links overlap around it by design.
 - "Design edited — run build first" in the Studio means that physics and exports still use the last version. Run `build`.
 
 **Video.** `video DIR` writes `simulation.mp4` (H.264) without a browser: the imported trajectory if there is one, else the last `physics` run of this version, else a simulation made for the film (a robot stands, takes a push and goes through its poses; a mechanism is driven; loose parts drop). `--source`, `--view iso|front|side|top|orbit`, `--seconds`, `--out FILE.mp4`. It needs `ffmpeg` and says how to install it. An external trajectory stays an external calculation in a film too, so say so.
 
-**Strength.** `d.stress("part_id", fixed="-x", loaded="+x", force=(0, 0, -10), young=2400, poisson=0.35, size=3.5, fix_label="Wall", load_label="Bag")` makes `build` compute peak and p95 von Mises stress (MPa) and deflection (mm). Its tab is interactive, also in `t3_preview.html` without a server: drag the force arrow to change size and direction, see the weakest direction and cut the part open. Dropping the arrow at another place needs the Studio. The kg value estimates where yielding **starts** at the peak element. It is not a safe working load, so do not promise it as one. `young` is in MPa and required. A material without a known yield strength gives `notEvaluated`, which is not a pass.
+**Strength.** `d.stress("part_id", fixed="-x", loaded="+x", force=(0, 0, -10), size=3.5, fix_label="Wall", load_label="Bag")` makes `build` compute peak and p95 von Mises stress (MPa) and deflection (mm). Its tab is interactive, also in `t3_preview.html` without a server: drag the force arrow to change size and direction, see the weakest direction and cut the part open. Dropping the arrow at another place needs the Studio. The kg value estimates where yielding **starts** at the peak element. It is not a safe working load, so do not promise it as one. Stiffness and strength come from the `material` of the part (`PLA`, `PETG`, `Aluminum 6061`, `Steel` …, all in `scripts/open3dbuilds/materials.py`). `material="steel"` tries another one, `young=` in MPa and `poisson=` win over both, and a material that the table does not know needs `young=`. Besides a flat side, `fixed` and `loaded` take `dict(near=((x, y, z), radius))` and `dict(touch="other_part")`. A material without a known yield strength gives `notEvaluated`, which is not a pass.
 
-**Weight.** Without `density=` (g/cm³) or `mass=` (g), every part weighs as PLA, 1.24, whatever its `material` says. `build` names the printed and cut ones in `printWarnings`, and the report leaves the weight of bought ones open: state one of the two.
+**Weight.** Without `density=` (g/cm³) or `mass=` (g), a part weighs by its `material`, from the same table as its strength. A name that the table does not know counts as PLA, 1.24: `build` names the printed and cut parts concerned in `printWarnings`. The report leaves the weight of bought parts open until you state one of the two.
+
+**Many equal parts.** `d.part("coil_07", coil, place=cq.Location((x, y, 0), (0, 0, 1), angle))` moves one shape to its place. Parts that share a shape are meshed and stored once.
 
 **What is not computed.** Every solver runs alone, and its result goes one way into the next. Plasma, neutrons, superconductor limits, magnetic fields, heat flow, fluids, cloth and fracture are not simulated. Of a fusion device, T3 Build makes the shape and checks the static strength of single parts. Say so, and bring other results in with `trajectory` under their own name.
 

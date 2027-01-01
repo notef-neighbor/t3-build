@@ -143,7 +143,8 @@ class HumanoidOfflineTest(RobotPage):
 
     def test_page_is_small_and_has_no_viewport_units(self):
         page, data = t3_preview.render_html(self.project)
-        self.assertEqual(re.findall(r"[\d.]+\s*vh\b", page), [])
+        markup = re.sub(r'<script[^>]*type="application/octet-stream"[^>]*>.*?</script>', "", page, flags=re.S)
+        self.assertEqual(re.findall(r"[\d.]+\s*vh\b", markup), [])
         self.assertEqual(re.findall(r"[\d.]+\s*vh\b", json.dumps(t3_preview._studio_scripts())), [])
         faces = sum(len(t3_preview.base64.b64decode(p["fb"])) // (3 * p["fi"]) for p in data["parts"])
         self.assertLessEqual(faces, 48_000)

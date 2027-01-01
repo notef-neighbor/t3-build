@@ -1,7 +1,7 @@
 """Film a design in motion: an external trajectory, the last physics run, or a robot, mechanism or drop simulated here.
 
 The picture comes from MuJoCo's renderer without a window, and ffmpeg packs the frames into an H.264 file that
-browsers, phones and chats play. Every source ends up as the same list of part poses, so one stage films them all.
+browsers, phones and chats play. Every source ends up as the same list of scene.State, so one stage films them all.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from .robot import LIGHTS, SENSOR_GROUP, rgba
+from .scene import State, load
 
 SIMULATED_S = 6.0  # long enough for a push and a few poses, short enough for a chat
 MAX_S = 120.0
@@ -39,53 +40,42 @@ def find_ffmpeg() -> str:
     return found
 
 
-# Sources: (scene, times in s, {part: [origin in mm, quat] per time}, markers per time, facts for the answer) --------
+# Sources: (scene, states, markers per state, facts for the answer) ---------------------------------------
 
 
 def _from_trajectory(project):
-    from .scene import load
     from .trajectory import load_trajectory
 
     data = load_trajectory(project)
     if not data:
         return None
-    scene, frames, rest = load(project, physics=False), data["frames"], ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0])
-    poses = {}
-    for pid in {pid for frame in frames for pid in frame["parts"]}:
-        last, poses[pid] = rest, []
-        for frame in frames:  # a part that a frame leaves out stays where it was
-            pose = frame["parts"].get(pid)
-            last = (pose["origin"], pose["quat"]) if pose else last
-            poses[pid].append(last)
-    markers = [[(m["pos"], m["r"], m["c"]) for m in frame["markers"]] for frame in frames]
+    markers = [[(m["pos"], m["r"], m["c"]) for m in frame["markers"]] for frame in data["frames"]]
     old = data.get("revision") and data["revision"] != _shown(project)
     warnings = ["The trajectory was imported for an older version of the design"] if old else []
-    return scene, [f["t"] for f in frames], poses, markers, dict(source="trajectory", solver=data.get("source"), warnings=warnings)
+    return (load(project, physics=False), [State.of(f) for f in data["frames"]], markers,
+            dict(source="trajectory", solver=data.get("source"), warnings=warnings))
 
 
 def _from_last_run(project):
     """What `t3build physics` recorded, if it still belongs to the design."""
-    from .scene import load
-
     try:
         run = json.loads((project / "try_physics.json").read_text(encoding="utf-8"))
-        frames = run["frames"]
-        if run["revision"] != _shown(project) or len(frames) < 2:
+        states = [State.of(frame) for frame in run["frames"]]
+        if run["revision"] != _shown(project) or len(states) < 2:
             return None
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
     scene = load(project, physics=False)
-    poses = {pid: [(f["poses"][pid]["origin"], f["poses"][pid]["quat"]) for f in frames] for pid in frames[0]["poses"]}
-    shift = ([0.0, 0.0, float(run.get("z_shift_mm") or 0)], [1.0, 0.0, 0.0, 0.0])
-    poses.update({p["id"]: [shift] * len(frames) for p in scene["parts"] if p["id"] not in poses})
-    times, markers = [f["t"] for f in frames], [[] for _ in frames]
+    still = dict(origin=[0.0, 0.0, float(run.get("z_shift_mm") or 0)], quat=[1.0, 0.0, 0.0, 0.0])
+    states = [State(s.t, {**{p["id"]: still for p in scene["parts"]}, **s.place}) for s in states]
+    markers = [[] for _ in states]
     if run.get("contactTrial"):
         radius = float(np.max(run["contactTrial"]["probeSpec"]["sizeMm"])) / 2
         for probe in run["contactTrial"]["trials"][-1]["probes"]:
             path = np.array(probe["trajectoryMm"], float)
-            for k, t in enumerate(times):
-                markers[k].append(([float(np.interp(t, path[:, 0], path[:, i])) for i in (1, 2, 3)], radius, PROBE_COLOR))
-    return scene, times, poses, markers, dict(source="physics", replayed="try_physics.json", mode=run.get("mode"), warnings=[])
+            for shown, state in zip(markers, states):
+                shown.append(([float(np.interp(state.t, path[:, 0], path[:, i])) for i in (1, 2, 3)], radius, PROBE_COLOR))
+    return scene, states, markers, dict(source="physics", replayed="try_physics.json", mode=run.get("mode"), warnings=[])
 
 
 def _script(engine, seconds):
@@ -113,7 +103,7 @@ def _simulate(project, seconds, fps):
     engine = LivePhysicsEngine(project)
     try:
         script, warnings = _script(engine, seconds), [str(w) for w in engine.sim.warnings]
-        times, poses, tilt, steps = [], {}, 0.0, 0
+        states, tilt, steps = [], 0.0, 0
         for k in range(max(2, round(seconds * fps))):
             while steps * engine.model.opt.timestep < k / fps:
                 engine._step()
@@ -122,13 +112,11 @@ def _simulate(project, seconds, fps):
                 status, answer = engine.command(script.pop(0)[1])
                 if status != 200:
                     warnings.append(answer["error"])
-            state = engine._state()
-            times.append(k / fps)
-            tilt = max(tilt, state["tilt"])
-            for pid, pose in state["poses"].items():
-                poses.setdefault(pid, []).append((pose["origin"], pose["quat"]))
+            now = engine._state()
+            states.append(State.of({**now, "t": k / fps}))
+            tilt = max(tilt, now["tilt"])
         facts = dict(source=engine.mode if engine.mode == "robot" else "physics", mode=engine.mode, maxTiltDeg=round(tilt, 1), warnings=warnings)
-        return engine.scene, times, poses, [[] for _ in times], facts
+        return engine.scene, states, [[] for _ in states], facts
     finally:
         engine.close()
 
@@ -142,11 +130,15 @@ def _shown(project):
 # The stage ------------------------------------------------------------------------------------------------------------
 
 
-def _resample(times, poses, count, fps):
-    """{part: (origins, unit quaternions)} at the times of the pictures."""
-    times, at, out = np.array(times, float) - times[0], np.arange(count) / fps, {}
-    for pid, rows in poses.items():
-        origin, quat = np.array([r[0] for r in rows], float), np.array([r[1] for r in rows], float)
+def _resample(states, keys, count, fps):
+    """{part: (origins, unit quaternions)} at the times of the pictures. A part that a state leaves out stays where it was."""
+    times, at, out = np.array([s.t - states[0].t for s in states]), np.arange(count) / fps, {}
+    for pid in keys:
+        rows, last = [], dict(origin=[0.0, 0.0, 0.0], quat=[1.0, 0.0, 0.0, 0.0])
+        for state in states:
+            last = state.place.get(pid, last)
+            rows.append(last)
+        origin, quat = (np.array([row[key] for row in rows], float) for key in ("origin", "quat"))
         for k in range(1, len(quat)):  # q and -q are the same turn, but the way between them is not
             if quat[k] @ quat[k - 1] < 0:
                 quat[k] = -quat[k]
@@ -303,23 +295,22 @@ def export_video(project: Path, *, source="auto", out: Path | None = None, secon
         raise ValueError("There is no external trajectory. Import one with `t3build trajectory` or choose --source physics")
     recorded = found = found or source in ("auto", "physics") and _from_last_run(project)
     found = found or _simulate(project, seconds or SIMULATED_S, fps)
-    scene, times, poses, markers, facts = found
+    scene, states, markers, facts = found
     if source == "robot" and facts["source"] != "robot":
         raise ValueError("This design has no robot. Declare it with d.base() and d.joint(), or choose --source physics")
     from .physics import unbuilt_warnings
 
     warnings = list(dict.fromkeys([*map(str, unbuilt_warnings(project)), *facts.pop("warnings")]))
-    whole = times[-1] - times[0] + (0 if recorded else 1 / fps)
+    times = np.array([s.t - states[0].t for s in states])
+    whole = float(times[-1]) + (0 if recorded else 1 / fps)
     length = min(seconds or MAX_S, max(whole, 1 / fps))
     if whole > length and not seconds:
         warnings.append(f"The video ends after {MAX_S:g} s of {whole:.1f} s")
     elif seconds and seconds > length + 1 / fps:
         warnings.append(f"The recording is only {whole:.2f} s long, so the video is shorter than {seconds:g} s")
     count, parts = max(1, round(length * fps)), [p for p in scene["parts"] if len(p["mesh"].faces)]
-    still = [([0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0])] * len(times)
-    moves = {pid: (_turns(quat), origin) for pid, (origin, quat) in
-             _resample(times, {p["id"]: poses.get(p["id"], still) for p in parts}, count, fps).items()}
-    nearest = np.clip(np.searchsorted(np.array(times) - times[0], np.arange(count) / fps + 1e-9, side="right") - 1, 0, None)
+    moves = {pid: (_turns(quat), origin) for pid, (origin, quat) in _resample(states, [p["id"] for p in parts], count, fps).items()}
+    nearest = np.clip(np.searchsorted(times, np.arange(count) / fps + 1e-9, side="right") - 1, 0, None)
     width, height = width // 2 * 2, height // 2 * 2  # H.264 with yuv420p needs even sides
     _encode(ffmpeg, _pictures(parts, moves, [markers[k] for k in nearest], view, width, height), out, fps, width, height)
     return {"ok": True, "output": str(out), "bytes": out.stat().st_size, "durationS": round(count / fps, 3), "frames": count, "fps": fps,

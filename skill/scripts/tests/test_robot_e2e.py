@@ -221,10 +221,13 @@ class Humanoid(Project):
         return contract
 
     def test_report_holds_the_graph(self):
-        spec = json.loads((self.project / "versions/v001/files/report.json").read_text("utf-8"))["robot"]
-        self.assertEqual(spec, self.report["robot"])
-        self.assertEqual((len(spec["joints"]), spec["base"]), (21, dict(part="pelvis", free=True)))
-        self.assertEqual(spec["partMeta"]["torso"], dict(mass_g=9000.0, collide="hull", weighed=True))
+        report = json.loads((self.project / "versions/v001/files/report.json").read_text("utf-8"))
+        for key in ("schema", "relations", "states", "sensors", "partMeta"):
+            self.assertEqual(report[key], json.loads(json.dumps(self.report[key])), key)
+        self.assertEqual((report["schema"], report["relations"][0]),
+                         (2, dict(kind="joint", a=dict(body="pelvis"), b="@world", value=dict(kind="free"))))
+        self.assertEqual(sum(r["value"]["kind"] not in ("free", "fixed") for r in report["relations"]), 21)
+        self.assertEqual(report["partMeta"]["torso"], dict(mass_g=9000.0))
         scene = physics.load_scene(self.project)
         self.assertEqual({p["id"]: p["mass_g"] for p in scene["parts"]}["head"], 2000)
         self.assertTrue(pipeline.verify(self.project)["verified"])

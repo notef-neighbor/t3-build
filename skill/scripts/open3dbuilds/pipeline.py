@@ -296,7 +296,7 @@ def render(source, work, version, settings, parent, asked=()):
         from .robot import robot_graph
 
         parts = [{**p.info, **vars(p), "mesh": p.mesh} for p in d.parts.values()]
-        robot = robot_graph({"parts": parts, "robot": d.robot_spec()}, friction=0)
+        robot = robot_graph({"parts": parts, "robot": d.assembly().robot, "gravity": d.gravity}, friction=0)
         robot.check()
     check = sweep()
     scenes = []
@@ -314,7 +314,7 @@ def render(source, work, version, settings, parent, asked=()):
         check["poses"], warnings = check_poses(robot, d.t)
         d.warnings += warnings
     manufacturing(files, d, beds)
-    published.save(files, {p.id: p.mesh for p in d.parts.values()})
+    published.save(files, [p.body for p in d.parts.values()])
     studies = []
     if d.studies:
         from .stress import solve
@@ -323,13 +323,14 @@ def render(source, work, version, settings, parent, asked=()):
             p = d.parts[case["id"]]
             if not p.info["cad"] or p.process not in ("print", "cut"):
                 raise ValueError("FEA needs a manufactured CAD part")
-            outcome, data = solve(files / "parts" / (p.id + ".step"), {**case, "material": p.material}, p.info["volume"])
+            outcome, data = solve(files / "parts" / (p.id + ".step"), {"material": p.material, **case}, p.info["volume"],
+                                  others={key: other.mesh for key, other in d.parts.items()})
             studies.append(outcome)
             np.savez_compressed(files / f"study-{i:02d}.npz", **data)
     boxes = np.array([p.mesh.bounds for p in d.parts.values() if p.process != "reference"])
     bounds = np.stack((boxes[:, 0].min(axis=0), boxes[:, 1].max(axis=0)))
     report = {
-        "schema": 1,
+        "schema": published.SCHEMA,
         "engineVersion": __version__,
         "machine": d.machine,
         "printHints": d.print_hints,

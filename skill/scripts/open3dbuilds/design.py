@@ -12,27 +12,10 @@ import cadquery as cq
 import numpy as np
 import trimesh
 
+from . import materials
 from .live import Live, resolve_language
-from .robot import COLLISION_SHAPES, MOTOR_KEYS, SENSORS, WORLD, joint_spec, one_of
-
-
-DEFAULT_DENSITY = 1.24  # g/cm³, of PLA
-# Typical values in g/cm³, only to say how wrong the default is. Nothing is computed with them.
-TYPICAL_DENSITY = {
-    "PLA": 1.24, "PETG": 1.27, "TPU": 1.21, "PC": 1.20, "ABS": 1.04, "ASA": 1.07, "NYLON": 1.14, "PA12": 1.01, "POM": 1.41,
-    "ALUMINUM": 2.70, "ALUMINIUM": 2.70, "STEEL": 7.85, "STAINLESS": 7.9, "IRON": 7.87, "BRASS": 8.5, "BRONZE": 8.8,
-    "COPPER": 8.96, "TITANIUM": 4.5, "MAGNESIUM": 1.74, "GLASS": 2.5, "CONCRETE": 2.4, "FR4": 1.85, "PLYWOOD": 0.65, "WOOD": 0.6,
-}  # fmt: skip
-NEAR_DEFAULT = .05  # a typical density this close to the default needs no word. 3 to 10 % is sensible
-
-
-def doubtful_density(material):
-    """None if the default density fits the material, else the typical one, or 0 for a material that nobody knows here."""
-    if not (material or "").strip():
-        return None
-    known = [TYPICAL_DENSITY[word] for word in re.findall(r"[A-Z0-9]+", material.upper()) if word in TYPICAL_DENSITY]
-    far = [value for value in known if abs(value / DEFAULT_DENSITY - 1) > NEAR_DEFAULT]
-    return far[0] if far else None if known else 0
+from .robot import COLLISION_SHAPES, MOTOR_KEYS, SENSORS, joint_spec, one_of
+from .scene import GRAVITY, GROUND, Scene, State, face, placement, relations_of
 
 
 def scalar(x, key="number"):
@@ -90,10 +73,17 @@ def solid(shape):
     return shape.Solids()[0]
 
 
+def placed(shape, place):
+    if isinstance(shape, trimesh.Trimesh):
+        return shape.copy().apply_transform(place)
+    x, _, z, origin = (tuple(column) for column in place[:3].T)
+    return shape.moved(cq.Location(cq.Plane(origin, x, z)))
+
+
 @dataclass
 class Part:
     id: str
-    shape: object
+    shape: object  # in assembly coordinates
     label: str
     color: str
     material: str
@@ -111,6 +101,9 @@ class Part:
     mass_g: float = None  # as weighed. It decides the density
     collide: str = "hull"
     assumed: bool = False  # neither a density nor a mass was stated
+    rest: object = None  # the shape before `place` moved it. None for a part that was made where it stands
+    place: np.ndarray = None
+    body: object = None  # its scene.Body, after geometry.prepare()
 
     def weigh(self, volume=None):
         """Everything that computes a mass reads the density, so let it lead to the stated mass."""
@@ -209,6 +202,7 @@ class Design:
         self.scenes = []
         self.spin_settings = None
         self.robot = {"base": None, "joints": {}, "fixes": [], "couples": [], "poses": {}, "sensors": {}}
+        self.gravity = GRAVITY
         self.obstacle = None  # why this could not be published yet
         self.samples = 9
         self.view = [0.86, -1.35, 1.05]
@@ -278,8 +272,13 @@ class Design:
         roughness=0.44,
         mass=None,
         collide="hull",
+        place=None,
     ):
-        """`mass` is the weight in grams and wins over the density. `collide` is the shape for contacts."""
+        """`mass` is the weight in grams and wins over the density, which wins over that of the material.
+
+        `collide` is the shape for contacts. `place` is a 4 × 4 matrix or a cq.Location that moves the shape to where it
+        stands in the assembly. Parts that share one shape and only differ in their place are meshed and stored once.
+        """
         uid(key)
         if key.lower() in (s.lower() for s in self.parts):
             raise ValueError(f"Duplicate part {key}")
@@ -301,18 +300,19 @@ class Design:
         if mass is not None and scalar(mass, f"{key}: mass") <= 0:
             raise ValueError(f"{key}: mass must be positive, in grams")
         one_of(collide, COLLISION_SHAPES, f"{key}: collide")
+        place = placement(place, f"{key}: place")
         try:
             body = solid(shape)
         except ValueError as exc:
             raise ValueError(f"{key}: {exc}") from exc
         self.parts[key] = Part(
             key,
-            body,
+            body if place is None else placed(body, place),
             label or key,
             color,
             material,
             process,
-            DEFAULT_DENSITY if density is None else density,
+            materials.density(material) if density is None else density,
             vec(explode),
             vec(print_rot),
             note,
@@ -322,6 +322,8 @@ class Design:
             mass_g=None if mass is None else float(mass),
             collide=collide,
             assumed=density is None and mass is None,
+            rest=None if place is None else body,
+            place=place,
         )
         self.parts[key].weigh()
         if key in self.sketched:
@@ -395,14 +397,34 @@ class Design:
             raise ValueError("Use positive angular impulse and damping")
         self.spin_settings = {"impulse": impulse, "damping": damping}
 
-    def stress(self, key, *, fixed, loaded, force, young, poisson=0.33, size=3, label=None, fix_label="", load_label=""):
-        """Extremal planar patches like '-x' or ['+z', [xmin,ymin,zmin],[xmax,ymax,zmax]].
+    def world(self, *, gravity):
+        """What holds everywhere. `gravity` is in m/s² along x, y and z, such as (0, 0, -1.62) on the moon or (0, 0, 0) in orbit."""
+        self.gravity = tuple(vec(gravity))
+
+    def stress(self, key, *, fixed, loaded, force, young=None, poisson=None, size=3, material=None, label=None, fix_label="",
+               load_label=""):
+        """The strength of one part under one load, solved by build.
+
+        `fixed` and `loaded` are an outermost flat face like "-x", bounded as in ["+z", [xmin,ymin,zmin], [xmax,ymax,zmax]],
+        the surface around a point as dict(near=((x, y, z), radius)), or where another part lies against this one as
+        dict(touch="part"). Stiffness and strength come from the material of the part, or from `material` to try another
+        one. `young` in MPa and `poisson` win over both.
 
         `fix_label` and `load_label` name the two patches for people, such as "Wall" and "Motor".
         """
         names = {"fix_label": fix_label, "load_label": load_label}
         if not all(isinstance(name, str) for name in names.values()):
             raise ValueError(f"{key}: fix_label and load_label must be text")
+        part = self.parts[self._robot_part(key, "stress")]
+        name = part.material if material is None else material
+        known = materials.find(name)
+        if young is None:
+            if known is None or known.young is None:
+                raise ValueError(f"{key}: no stiffness is known for the material {name!r}. Set young= in MPa, or material= to one of "
+                                 + materials.knowing("young"))
+            young, poisson = known.young, known.poisson if poisson is None else poisson
+        for selector in (fixed, loaded):
+            face(key, selector)
         self.studies.append(
             {
                 "id": key,
@@ -410,9 +432,10 @@ class Design:
                 "loaded": loaded,
                 "force": vec(force),
                 "young": scalar(young),
-                "poisson": scalar(poisson),
+                "poisson": scalar(.33 if poisson is None else poisson),
                 "size": scalar(size),
-                "label": label or self.parts[key].label,
+                "label": label or part.label,
+                **({} if material is None else {"material": material}),
                 **{k: name.strip() for k, name in names.items() if name.strip()},
             }
         )
@@ -431,23 +454,26 @@ class Design:
         self.robot["base"] = {"part": self._robot_part(part, "base"), "free": free}
 
     def joint(self, name, parent, child, *, kind="hinge", axis="z", at=(0, 0, 0), limits=None, motor=None,
-              damping=0.0, frictionloss=0.0, armature=None):
+              damping=0.0, frictionloss=0.0, armature=None, stiffness=0.0, springref=0.0):
         """Let `child`, one part or a list that moves as one, move against `parent`.
 
         `at` is a point on the axis. Limits are degrees or mm from the assembled pose. A motor is
-        dict(volts=, stall_nm=, rpm=) on a hinge, dict(volts=, stall_n=, mm_s=) on a slide, or the name
-        of a motor preset. `armature` is the rotor inertia at the output in kg·m² or kg. None lets the
-        compiler estimate it for a motor. 0 adds nothing, for a rotor that is a part itself, such as a reaction wheel.
+        dict(volts=, stall_nm=, rpm=) on a hinge, dict(volts=, stall_n=, mm_s=) on a slide, the name of a motor
+        preset, or what its data sheet says: dict(volts=, kt=, r=, gear=1, eff=1, rotor=None, i_peak=None, i_cont=None)
+        with kt in N·m/A (N/A on a slide), r in Ω, rotor in kg·m² and currents in A. `armature` is the rotor inertia
+        at the output in kg·m² or kg. None lets the compiler estimate it for a motor. 0 adds nothing, for a rotor that is
+        a part itself, such as a reaction wheel. A spring of `stiffness` in N·m/rad or N/m pulls towards `springref`,
+        in degrees or mm, which may lie beyond the limits.
         """
         uid(name)
         if name in self.robot["joints"]:
             raise ValueError(f"Duplicate joint {name}")
-        if parent != WORLD:
+        if parent != GROUND:
             self._robot_part(parent, name)
         children = [self._robot_part(key, name) for key in several(child, f"{name}: child")]
         if parent in children:
             raise ValueError(f"{name}: {parent} cannot be both parent and child")
-        spec = joint_spec(name, kind, axis, at, limits, motor, damping, frictionloss, armature)
+        spec = joint_spec(name, kind, axis, at, limits, motor, damping, frictionloss, armature, stiffness, springref)
         self.robot["joints"][name] = {**spec, "parent": parent, "child": children}
 
     def fix(self, a, b):
@@ -521,27 +547,33 @@ class Design:
         if self.has_robot_graph() and (self.driver or any(p.motion for p in self.parts.values())):
             raise ValueError("A design moves either with drive() and move(), or as a robot with base() and joint(). Use one of them")
         named = [("base", graph["base"]["part"])] if graph["base"] else []
-        named += [(name, key) for name, j in graph["joints"].items() for key in (j["parent"], *j["child"]) if key != WORLD]
+        named += [(name, key) for name, j in graph["joints"].items() for key in (j["parent"], *j["child"]) if key != GROUND]
         named += [("fix", key) for pair in graph["fixes"] for key in pair.values()]
         named += [(name, sensor["part"]) for name, sensor in graph["sensors"].items()]
+        named += [("stress", case[k]["touch"]) for case in self.studies for k in ("fixed", "loaded")
+                  if isinstance(case[k], dict) and "touch" in case[k]]
         for where, key in named:
             self._robot_part(key, where)
 
     def robot_spec(self):
         """The robot graph as JSON data that shares nothing with this design."""
         self.validate_robot_graph()
-        graph = {k: list(v.values()) if k in ("joints", "sensors") else v for k, v in self.robot.items()}
-        meta = {key: {"mass_g": p.mass_g, "collide": p.collide, "weighed": p.weighed} for key, p in self.parts.items()}
-        return copy.deepcopy({**graph, "partMeta": meta})
+        return copy.deepcopy({k: list(v.values()) if k in ("joints", "sensors") else v for k, v in self.robot.items()})
+
+    def assembly(self) -> Scene:
+        """This design in the words that every solver reads. It has its bodies after geometry.prepare()."""
+        graph = self.robot_spec()
+        return Scene([p.body for p in self.parts.values() if p.body],
+                     relations_of([{"id": key, "motion": p.motion} for key, p in self.parts.items()], self.studies, graph),
+                     [State(q=q, name=name) for name, q in graph["poses"].items()], graph["sensors"], self.gravity)
 
     def declared(self):
-        """What report.json holds beyond the older keys: the robot, or what other designs say about their parts."""
-        if self.has_robot_graph():
-            return {"robot": self.robot_spec()}
-        meta = {key: {k: v for k, v in (("mass_g", p.mass_g), ("collide", p.collide)) if v not in (None, "hull")}
-                for key, p in self.parts.items()}
+        """What report.json holds beyond the older keys. A design that says nothing of it adds nothing."""
+        usual = {"mass_g": None, "collide": "hull", "weighed": True}
+        meta = {key: {k: getattr(p, k) for k, v in usual.items() if getattr(p, k) != v} for key, p in self.parts.items()
+                if p.process != "reference"}
         meta = {key: values for key, values in meta.items() if values}
-        return {"partMeta": meta} if meta else {}
+        return {**({"partMeta": meta} if meta else {}), **self.assembly().data()}
 
     def input(self, name):
         base = (self.root / "inputs").resolve()
@@ -551,27 +583,24 @@ class Design:
         return p
 
     def density_warnings(self):
-        """A sentence for each material whose made parts silently weigh as much as PLA. Bought ones are reported without a weight."""
+        """A sentence for each unknown material whose made parts silently weigh as much as PLA. Bought ones are reported without a weight."""
         groups = {}
         for p in self.parts.values():
-            if p.assumed and p.process in ("print", "cut") and doubtful_density(p.material) is not None:
+            if p.assumed and p.process in ("print", "cut") and p.material.strip() and not materials.find(p.material):
                 groups.setdefault(p.material.strip(), []).append(p.id)
-        found = []
+        found, used = [], f"{materials.density():g} g/cm³"
         for material, keys in groups.items():
-            typical, names = doubtful_density(material), ", ".join(keys)
+            names = ", ".join(keys)
             only_cut = all(self.parts[k].process == "cut" for k in keys)
             found.append(self.t(
-                f"{names}：材料“{material}”没有给出密度，" + ("报告不列重量，物理计算" if only_cut else "重量")
-                + f"按 PLA 的 {DEFAULT_DENSITY} g/cm³ 计算"
-                + (f"（典型值约 {typical:g}）" if typical else "") + "。请在 d.part() 中设置 density= 或 mass=",
-                f"{names}: no density is stated for the material \"{material}\", so "
+                f"{names}：不认识材料“{material}”，也没有给出密度，" + ("报告不列重量，物理计算" if only_cut else "重量")
+                + f"按 PLA 的 {used} 计算。请在 d.part() 中设置 density= 或 mass=",
+                f"{names}: the material \"{material}\" is not in the table and no density is stated, so "
                 + ("the report omits weight and physics assumes " if only_cut else "the weight is computed with ")
-                + f"{DEFAULT_DENSITY} g/cm³, the density of PLA" + (f", not about {typical:g}" if typical else "")
-                + ". Set density= or mass= in d.part()",
-                f"{names}: 材料「{material}」の密度が指定されていないため、"
+                + f"{used}, the density of PLA. Set density= or mass= in d.part()",
+                f"{names}: 材料「{material}」は表に無く、密度も指定されていないため、"
                 + ("レポートでは重さを未記載とし、物理計算では " if only_cut else "重さを ")
-                + f"PLA の {DEFAULT_DENSITY} g/cm³ で計算しています"
-                + (f"（代表値は約 {typical:g}）" if typical else "") + "。d.part() に density= か mass= を指定してください",
+                + f"PLA の {used} で計算しています。d.part() に density= か mass= を指定してください",
             ))
         return found
 
@@ -712,6 +741,7 @@ class Design:
         tool = wp.extrude(depth).val()
         old = p.shape.Volume()
         p.shape = solid((p.shape.cut(tool) if e["op"] == "cut" else p.shape.fuse(tool)).clean())
+        p.rest = p.place = None  # from here on it differs from the parts that it shared its shape with
         if abs(old - p.shape.Volume()) < 1e-6:
             raise ValueError(f"{p.label}: sketch has no effect, check its plane, offset and depth")
         p.weigh()

@@ -43,9 +43,10 @@ def build(d):
 | `key` | Short ASCII ID, one per physical piece. Keep it stable, because notes and settings refer to it. |
 | `shape` | A Workplane with one solid, a CadQuery solid, or one closed `trimesh.Trimesh`, in its assembled position. |
 | `label`, `color` | Name and `#rrggbb` color in the Studio and in the documents. |
-| `material`, `density` | Any name, and the density for the weight. Printed parts are PLA (1.24) if you say nothing, other parts have no material and no weight then. |
+| `material`, `density` | Any name. The table in `scripts/open3dbuilds/materials.py` gives the density for the weight, and stiffness and strength for `d.stress`. `density` wins over it. A name that it does not know weighs as PLA (1.24). Printed parts are PLA if you say nothing, other parts have no material and no weight then. |
 | `process` | See below. The default is `print`. |
 | `print_rot` | Rotation about X, then Y, then Z that puts the part on the bed, for example `(180, 0, 0)`. |
+| `place` | A `cq.Location` or 4 × 4 matrix that turns and moves the shape to its place. Give equal parts the same shape and only another `place`: they are meshed and stored once. |
 | `explode` | Offset at full separation in the studio, for example `(0, 0, 40)`. |
 | `note` | One line for the parts list, for example how to clean it up. |
 | `mass` | Weight in grams. It wins over the density. |

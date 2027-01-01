@@ -80,6 +80,9 @@ MOTOR_PRESETS: dict[str, dict] = {
         "vdsMaxV": 55.0,
     },
 }
+for _motor in MOTOR_PRESETS.values():
+    # The share of the torque of an ideal motor, which gives as many N·m per A as V per rad/s, that arrives at the output.
+    _motor["eff"] = round(_motor["ktNmPerA"] * _motor.get("gearEfficiency", 1.) / _motor["keVPerRadS"], 3)
 
 MAX_NETLIST_CHARS = 128 * 1024
 LAST_FILE = "circuit_sim.json"  # the last run of any kind

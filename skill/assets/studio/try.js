@@ -132,9 +132,10 @@ const mech = { t: 0, vel: 0, auto: false, dir: 1, grab: null, hoverId: null, hov
 
 // 6-DOF Live Grab Physics (for non-mechanism assemblies in Try it). The kernel moves it, all parts as one rigid body.
 const sim = { tiltDeg: 0, friction: 0.6, restitution: 0.22, body: null, grab: null, fling: 0, peakImpactN: 0 };
+const customGravity = Array.isArray(DATA.world?.gravity);
 const looseParts = solidParts.length ? solidParts : DATA.parts;
 function dropBody(height) {
-  if (!KERNEL_UP || robotTree) return; // a robot is not one rigid body, only MuJoCo can let it fall
+  if (!KERNEL_UP || robotTree || customGravity) return; // a robot or non-Earth gravity world needs MuJoCo
   const grams = looseParts.map(p => Math.max(p.mass_g || 1, 0.1)), mass = grams.reduce((a, b) => a + b, 0);
   const com = looseParts.reduce((sum, p, i) => V3.add(sum, V3.scale(p.com, grams[i] / mass)), [0, 0, 0]);
   const off = looseParts.map(p => V3.sub(p.com, com));
@@ -413,6 +414,15 @@ function offlineScope() {
     return { solver: OFFLINE, bodyModel: 'rigid', mode: 'pose', input: { summary: T('姿勢とスライダー', 'Poses and sliders') },
       contacts: { evaluated: false, pairs: [], excluded: [{ pair, reason: why }] },
       notEvaluated: { contactForce: why, tilt: why, torque: why, elasticDeformation: RIGID_ONLY() } };
+  }
+  if (customGravity && !hasMech) {
+    const why = T('このページのオフライン落下計算は地球重力 (9.81 m/s²) 専用です。この世界の重力は MuJoCo Live または `t3build physics` で計算してください',
+      'Offline browser drop only models Earth gravity (9.81 m/s²). Use MuJoCo Live or `t3build physics` for this world gravity');
+    return {
+      solver: OFFLINE, bodyModel: 'rigid', mode: 'static', input: { summary: T('表示のみ（重力設定あり）', 'Display only (custom gravity)') },
+      contacts: { evaluated: false, pairs: [], excluded: [{ pair, reason: why }] },
+      notEvaluated: { gravityDrop: why, partToPartContact: why, elasticDeformation: RIGID_ONLY() },
+    };
   }
   return {
     solver: OFFLINE, bodyModel: 'rigid', mode: hasMech ? 'mechanism' : 'free', input: { summary: T('画面での操作', 'Interactive input on this page') },

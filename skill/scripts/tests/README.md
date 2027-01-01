@@ -10,6 +10,7 @@ open3dbuilds selftest
 
 | File | Covers | Also needs |
 | --- | --- | --- |
+| `test_b2_foundation.py` | Gate of 0.7: a plush toy, a skirt, a CubeSat, an arcade cabinet and a stellarator in the same four words. Byte-identical models of what 0.6.2 published (`v062/`, see its README). Motors by their data sheet, heat, springs, no gravity, one table of materials, places near a point or under a part | MuJoCo, gmsh, scikit-fem |
 | `test_commands.py` | The table of commands: MCP contract, one default everywhere, standard library only. Published geometry loads without `design.py`. No strength verdict for an unknown material | MuJoCo |
 | `test_mechanism.py` | Joints, couplings, drives, live engine and its commands | MuJoCo |
 | `test_easyeda.py` | Board readers, bridge (faked), generated enclosure, outline export | Node. Two real boards are skipped if missing |

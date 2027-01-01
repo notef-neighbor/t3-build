@@ -48,7 +48,7 @@ import numpy as np
 from . import __version__
 from .pipeline import fingerprint, revision, saved_settings, unbuilt_source_edits, versions
 from .robot import robot_tree_summary
-from .scene import Body, load as load_scene
+from .scene import GRAVITY, Body, face_text, load as load_scene
 from .stress import VERDICTS, WEAKER, pack_basis, pack_mesh, strength
 from .trajectory import load_trajectory
 
@@ -396,7 +396,8 @@ def _shown_study(index: int, study: dict, field: Path, part: dict) -> dict:
     used, inv = np.unique(npz["faces"].ravel(), return_inverse=True)
     vertices, faces = np.asarray(npz["vertices"], np.float32)[used], inv.reshape(-1, 3).astype(np.uint32)
     edges = _extract_crease_edges(vertices, faces, angle_deg=30.0)
-    judged = strength(part["material"], study["peak"], study["p95"])
+    material = study.get("material") or part["material"]
+    judged = strength(material, study["peak"], study["p95"])
     if "q" in npz and "loadOriginMm" in study:
         # A version of 0.6.0 has the stress per tetrahedron and no `unitStress`.
         basis = pack_basis(npz["q"], npz["unitDisp"], unit_stress=npz.get("unitStress"))
@@ -415,14 +416,14 @@ def _shown_study(index: int, study: dict, field: Path, part: dict) -> dict:
         "label": study.get("label", f"Stress {index}"),
         "partId": part["id"],
         "partLabel": part["label"],
-        "material": part["material"],
+        "material": material,
         **judged,
         "ja": {**(study.get("ja") or {}), **judged["ja"]},
         "peak": round(study["peak"], 2),
         "surfacePeak": round(float(stress.max()), 2),
         "p95": round(study["p95"], 2),
-        "fixedFace": study.get("fixed", ""),
-        "loadedFace": study.get("loaded", ""),
+        "fixedFace": face_text(study.get("fixed", "")),
+        "loadedFace": face_text(study.get("loaded", "")),
         "displacement": round(study.get("displacement", 0.0), 3),
         "force": _rounded(study.get("force", [0, 0, 0])),
         "young": round(study.get("young", 0)),
@@ -510,6 +511,7 @@ def _collect_scene_data(project: Path, live_server: bool = False, **source):
         "driver": loaded["driver"],
         "mechanismLinks": _mechanism_links(loaded),
         "robotTree": _robot_tree(loaded),
+        **({"world": {"gravity": list(loaded["gravity"])}} if tuple(loaded["gravity"]) != GRAVITY else {}),
         "machine": {"name": (report.get("machine") or {}).get("name", "Bambu Lab P1S"), "bed": report.get("bed") or [256.0] * 3},
         "downloads": downloads,
         "printWarnings": print_warnings,

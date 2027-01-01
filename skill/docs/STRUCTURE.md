@@ -3,10 +3,10 @@
 | Folder | Content |
 | --- | --- |
 | `scripts/` | `commands.py` (the one table of commands, options and defaults, standard library only), `cli.py` (entry, standard library only), `engine.py` (runs inside the CAD environment), `mcp_server.py` (calls `cli.py`) |
-| `scripts/open3dbuilds/` | The modules behind the commands. `robot.py` compiles joints to MJCF and URDF. `scene.py` has the published geometry and `Body`, `Site`, `Relation`, on which every solver builds. `answer.py` has the bilingual sentences of the solvers |
+| `scripts/open3dbuilds/` | The modules behind the commands. `robot.py` compiles joints to MJCF and URDF. `scene.py` has the published assembly in four words, `Body`, `Site`, `Relation` and `State`, on which every solver builds. `materials.py` is the one table of densities, stiffness and strength. `answer.py` has the bilingual sentences of the solvers |
 | `scripts/hand_sculptor/` | Makes the hand of the `Try it` tab (`assets/studio/hand_mesh.json`), see its README |
 | `scripts/t3_kernel/` | Rust source of the 3D kernel: picking, strength for any force and its sections, the free fall, the hand. `build.sh` writes `assets/studio/t3_kernel.wasm`, and `assets/studio/kernel.js` is the bridge to it. See its README |
-| `scripts/tests/` | Tests, see its README |
+| `scripts/tests/` | Tests, see its README. `v062/` holds versions that 0.6.2 published, for the proof that they still give the same models |
 | `docs/` | Interfaces for people who change the skill |
 | `references/` | Guides that the agent reads while designing |
 | `assets/` | Examples, printer list, firmware demos, icons |

@@ -1,28 +1,34 @@
-"""The assembly that every solver and the Studio read: bodies, the places on them and what ties them together.
+"""The assembly that every solver and the Studio read, in four words: Body, Site, Relation and State.
 
-A build publishes the geometry of all parts, references included, once in `files/scene.npz`. Metadata is in
+A build publishes the geometry of all parts, references included, once in `files/scene.npz`, and everything else in
 `files/report.json` next to it. Physics, strength and the page read these two and never run design.py for it.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import math
 import re
 import runpy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
 import trimesh
 
+from . import materials
 from .pipeline import saved_settings, versions
 
 GEOMETRY = "scene.npz"
-GROUND = "ground"
+SCHEMA = 2  # of report.json. Version 1 had no `relations`, see relations_of()
+GROUND = "@world"  # "@" cannot start a part id, so a part may be called "world"
+GRAVITY = (0., 0., -9.81)  # m/s²
 
 
-# Bodies, sites and relations -----------------------------------------------------------------------
+# The words -------------------------------------------------------------------------------------------
 
 
 def _closed(mesh):
@@ -30,129 +36,370 @@ def _closed(mesh):
     return bool(mesh.is_watertight and mesh.is_winding_consistent and mesh.volume)
 
 
-@dataclass(frozen=True)
-class Body:
-    """One rigid part in mm and g. A stated `mass_g` wins over the density.
+def _numbers(values, count, name):
+    try:
+        found = tuple(float(v) for v in values)
+    except (TypeError, ValueError):
+        found = ()
+    if len(found) != count or not all(map(math.isfinite, found)):
+        raise ValueError(f"{name} must be {count} finite numbers")
+    return found
 
-    A mesh that is not closed counts as half of its bounding box.
+
+def placement(place, name="place"):
+    """A checked 4 × 4 matrix that turns and moves a shape, but never scales or mirrors it. None if it leaves it where it is."""
+    if place is None:
+        return None
+    if hasattr(place, "wrapped"):
+        moved = place.wrapped.Transformation()
+        place = [*([moved.Value(i, j) for j in range(1, 5)] for i in range(1, 4)), [0, 0, 0, 1]]
+    try:
+        place = np.array(place, float)
+    except (TypeError, ValueError):
+        place = np.zeros(0)
+    if place.shape != (4, 4) or not np.allclose(place[3], (0, 0, 0, 1)) or not np.allclose(
+            place[:3, :3] @ place[:3, :3].T, np.eye(3), atol=1e-6) or np.linalg.det(place[:3, :3]) < 0:
+        raise ValueError(f"{name} must be a 4 × 4 matrix, or a cq.Location, that only turns and moves the shape")
+    return None if (place == np.eye(4)).all() else place
+
+
+def weight(mesh, density):
+    """In g. A mesh that is not closed counts as half of its bounding box."""
+    volume = abs(float(mesh.volume)) if _closed(mesh) else float(np.prod(mesh.extents)) / 2
+    # A flat sheet would weigh nothing, and no centre of mass can be averaged from that.
+    return max(volume, 1e-3) * density / 1000
+
+
+@dataclass(frozen=True, eq=False)
+class Body:
+    """One part in mm and g: its shape as it was made, and where that shape stands in the assembly.
+
+    `rest` may be an open surface, such as a cut of cloth, whose mass has to be stated.
     """
 
     id: str
-    shape: trimesh.Trimesh  # in assembly coordinates
-    mass: float
+    rest: trimesh.Trimesh
+    place: np.ndarray | None = None  # 4 × 4. None: the rest shape is already in assembly coordinates
     material: str = ""
+    mass: float | None = None  # None: by the density of the material
+
+    def __post_init__(self):
+        object.__setattr__(self, "place", placement(self.place, f"{self.id}: place"))
+        if self.mass is None:
+            object.__setattr__(self, "mass", weight(self.rest, materials.density(self.material)))
 
     @classmethod
     def of(cls, part):
-        mesh = part["mesh"]
+        """A part of load(), whose mesh is in assembly coordinates."""
         mass = part.get("mass_g")
-        if mass is None:
-            volume = abs(float(mesh.volume)) if _closed(mesh) else float(np.prod(mesh.extents)) / 2
-            # A flat sheet would weigh nothing, and no centre of mass can be averaged from that.
-            mass = max(volume, 1e-3) * part["density"] / 1000
-        return cls(part["id"], mesh, mass, part.get("material") or "")
+        return cls(part["id"], part["mesh"], material=part.get("material") or "",
+                   mass=weight(part["mesh"], part["density"]) if mass is None else mass)
+
+    @cached_property
+    def shape(self):
+        """In assembly coordinates."""
+        return self.rest if self.place is None else self.rest.copy().apply_transform(self.place)
 
     @property
     def com(self):
-        if _closed(self.shape):
-            return np.asarray(self.shape.center_mass, float)
-        try:
-            return np.asarray(self.shape.centroid, float)
-        except ValueError:
-            return self.shape.bounds.mean(axis=0)
+        if _closed(self.rest):
+            center = np.asarray(self.rest.center_mass, float)
+        else:
+            try:
+                center = np.asarray(self.rest.centroid, float)
+            except ValueError:
+                center = self.rest.bounds.mean(axis=0)
+        return center if self.place is None else self.place[:3, :3] @ center + self.place[:3, 3]
 
     @property
     def inertia(self):
-        """3 × 3 around the centre of mass in g·mm²."""
-        if _closed(self.shape):
-            props = self.shape.mass_properties
-            return np.asarray(props.inertia) / float(props.volume) * self.mass
-        squares = self.shape.extents**2
-        return np.diag(squares.sum() - squares) * self.mass / 12
+        """3 × 3 around the centre of mass in g·mm², along the assembly axes."""
+        if _closed(self.rest):
+            props = self.rest.mass_properties
+            own = np.asarray(props.inertia) / float(props.volume) * self.mass
+        else:
+            squares = self.rest.extents**2
+            own = np.diag(squares.sum() - squares) * self.mass / 12
+        return own if self.place is None else self.place[:3, :3] @ own @ self.place[:3, :3].T
 
 
 @dataclass(frozen=True)
 class Site:
-    """A place on a body: a point with a direction, or the extremal face in that direction.
+    """A place on a body, in assembly coordinates: a point, or a region of its surface.
 
-    `patch` bounds the face with its lower and upper corner. None is the whole face.
+    Without `near` and `touch`, a region is the outermost flat face in the direction of `normal`, and `patch` bounds it
+    with its lower and upper corner. `near` is (point, radius), and `touch` names the other body that lies against it.
+    `normal` and `x_axis` say how something sits there, such as a screen, and `net` which net of the board ends there.
     """
 
     body: str
     at: tuple | None = None
     normal: tuple | None = None
+    x_axis: tuple | None = None
     patch: tuple | None = None
+    near: tuple | None = None
+    touch: str | None = None
+    net: str | None = None
+
+    def __post_init__(self):
+        for key in ("at", "normal", "x_axis"):
+            if getattr(self, key) is not None:
+                object.__setattr__(self, key, _numbers(getattr(self, key), 3, f"{self.body}: {key}"))
+        if sum(getattr(self, key) is not None for key in ("patch", "near", "touch")) > 1:
+            raise ValueError(f"{self.body}: a place is bounded by corners, near= or touch=, not by several of them")
+        if self.patch is not None:
+            object.__setattr__(self, "patch", tuple(_numbers(corner, 3, f"{self.body}: a corner") for corner in self.patch))
+        if self.near is not None:
+            point, radius = self.near if len(self.near) == 2 else (None, None)
+            radius, = _numbers([radius], 1, f"{self.body}: the radius of near=(point, radius)")
+            if radius <= 0:
+                raise ValueError(f"{self.body}: the radius of near=(point, radius) must be positive")
+            object.__setattr__(self, "near", (_numbers(point, 3, f"{self.body}: the point of near=(point, radius)"), radius))
+
+    def data(self):
+        return {key: value for key, value in vars(self).items() if value is not None}
+
+
+KINDS = ("joint", "seam", "load", "contact")
 
 
 @dataclass(frozen=True)
 class Relation:
-    """What ties site `a` to `b`: "fix", "load" with the force in N, or "joint" with its motion."""
+    """What ties site `a` to site `b` or to the ground.
+
+    - joint: how `a` may move against `b`. The value has the `kind` and what else d.joint() says. "fixed" and "free" are
+      the joints that leave nothing and everything open. A joint that `follows` another one is geared to it. Without a
+      kind, the value is the motion that d.move() or d.track() prescribes along the drive of the design.
+    - seam: pairs of points of two sheets that are sewn together.
+    - load: a force in N, or a pressure in MPa as dict(pressure=...).
+    - contact: two surfaces that meet as designed. All parts can touch anyway, so only name what that does not say.
+
+    With `study`, it holds only in that strength study, counted from 1.
+    """
 
     kind: str
     a: Site
     b: Site | str = GROUND
     value: object = None
+    study: int | None = None
+
+    def __post_init__(self):
+        if self.kind not in KINDS:
+            raise ValueError(f"The kind of a relation must be one of {', '.join(KINDS)}, not {self.kind!r}")
+        if self.kind == "joint" and not isinstance(self.value, dict):
+            raise ValueError('A joint needs a value that says how it moves, such as {"kind": "fixed"}')
+
+    @property
+    def motion(self):
+        """What d.move() or d.track() said, or None."""
+        if self.kind != "joint" or "kind" in self.value:
+            return None
+        return dict(self.value, axis=list(self.a.normal), pivot=list(self.a.at))
+
+    def data(self):
+        found = dict(kind=self.kind, a=self.a.data(), b=self.b if self.b == GROUND else self.b.data(), value=self.value,
+                     study=self.study)
+        return {key: value for key, value in found.items() if value is not None}
+
+    @classmethod
+    def of(cls, data):
+        return cls(**{**data, "a": Site(**data["a"]), "b": data["b"] if data["b"] == GROUND else Site(**data["b"])})
 
 
-def _face(body, selector):
-    side, *corners = [selector] if isinstance(selector, str) else selector
+@dataclass(frozen=True)
+class State:
+    """Where things are at one time: a named pose, one moment of a prescribed motion, of a physics run or of another solver.
+
+    `place` maps a part to its pose, as in the frames of t3build-trajectory-v1: dict(origin in mm, quat as w, x, y, z), both
+    relative to the assembly. `q` maps a joint to its angle in degrees or its travel in mm. What is left out is as assembled.
+    """
+
+    t: float = 0.
+    place: dict = field(default_factory=dict)
+    q: dict = field(default_factory=dict)
+    name: str = ""
+
+    def data(self):
+        return dict(t=self.t, **{key: value for key, value in (("parts", self.place), ("q", self.q), ("name", self.name)) if value})
+
+    @classmethod
+    def of(cls, frame):
+        """Of a stored state, or of a frame of a trajectory, of try_physics.json or of the live stream."""
+        q = frame.get("q") or {name: joint["q"] for name, joint in (frame.get("joints") or {}).items() if "q" in joint}
+        return cls(frame.get("t", 0.), frame.get("parts") or frame.get("poses") or {}, q, frame.get("name", ""))
+
+
+def pose_of(matrix) -> dict:
+    """A 4 × 4 matrix as a pose of State.place."""
+    quat = trimesh.transformations.quaternion_from_matrix(matrix)
+    return dict(origin=np.asarray(matrix)[:3, 3].tolist(), quat=quat.tolist())
+
+
+def swept(parts, t) -> State:
+    """Where d.move() and d.track() put their parts at a share of the stroke, 0 to 1."""
+    from .geometry import at
+
+    return State(t, {p["id"]: pose_of(at(p["motion"], t)) for p in parts if p.get("motion")})
+
+
+# What design.py says, as relations ---------------------------------------------------------------------
+
+
+def face(body, selector) -> Site:
+    """The place that `fixed=` or `loaded=` of d.stress() names."""
+    if isinstance(selector, dict) and len({"near", "touch"} & set(selector)) == 1 and set(selector) <= {"near", "touch", "normal"}:
+        normal = selector.get("normal")
+        return Site(body, **{**selector, "normal": _face_normal(normal) if isinstance(normal, str) else normal})
+    side, *corners = [selector] if isinstance(selector, (str, dict)) else selector
+    return Site(body, normal=_face_normal(side), patch=tuple(corners) or None)
+
+
+def face_text(selector):
+    """What people read for a place that no face names, in any language: a point with its radius, or the other part."""
+    if not isinstance(selector, dict):
+        return selector
+    if "touch" in selector:
+        return f"↔ {selector['touch']}"
+    point, radius = selector["near"]
+    return f"({', '.join(f'{v:g}' for v in point)}) ± {radius:g} mm"
+
+
+def _face_normal(side):
     if side not in ("+x", "-x", "+y", "-y", "+z", "-z"):
-        raise ValueError("Fixed and loaded faces must be +/-x, +/-y or +/-z")
+        raise ValueError('Fixed and loaded faces must be +/-x, +/-y or +/-z, dict(near=(point, radius)) or dict(touch="part")')
     normal = [0, 0, 0]
     normal["xyz".index(side[1])] = 1 if side[0] == "+" else -1
-    return Site(body, normal=tuple(normal), patch=tuple(corners) or None)
+    return normal
 
 
-def study_relations(case) -> list[Relation]:
-    """A d.stress() case: one face held by the ground, one pushed."""
-    body = case.get("id", "")
-    return [Relation("fix", _face(body, case["fixed"])),
-            Relation("load", _face(body, case["loaded"]), value=tuple(case["force"]))]  # fmt: skip
+def relations_of(parts=(), studies=(), robot=None) -> list[Relation]:
+    """What d.base, d.fix, d.joint and d.couple say, then d.move and d.track, then d.stress.
 
-
-def joint_relations(parts) -> list[Relation]:
-    """The joints that d.move() makes. References are shown, but no joint carries them."""
-    return [
-        Relation("joint", Site(p["id"], at=tuple(p["motion"]["pivot"]), normal=tuple(p["motion"]["axis"])), value=p["motion"])
-        for p in parts
-        if p.get("motion") and p.get("process") != "reference"
-    ]
-
-
-def robot_relations(spec) -> list[Relation]:
-    """What d.fix() and d.joint() tie together in Design.robot_spec(). The value of a joint is its entry there.
-
-    Several children of one joint are a fix between them. A joint at the world has GROUND as its `b`.
+    `robot` is the graph of Design.robot_spec(). Reports before schema 2 stored the same three forms and no relations.
+    Several children of one joint are fixed to the first of them.
     """
-    found = [Relation("fix", Site(pair["a"]), Site(pair["b"])) for pair in spec["fixes"]]
-    for joint in spec["joints"]:
-        first, *others = joint["child"]
-        found += [Relation("fix", Site(key), Site(first)) for key in others]
-        where = dict(at=tuple(joint["at"]), normal=tuple(joint["axis"]))
-        parent = GROUND if joint["parent"] == "@world" else Site(joint["parent"], **where)
-        kind = "fix" if joint["kind"] == "fixed" else "joint"
-        found.append(Relation(kind, Site(first, **where), parent, value=joint))
+    found, fixed = [], {"kind": "fixed"}
+    if robot:
+        if robot["base"]:
+            found.append(Relation("joint", Site(robot["base"]["part"]), value={"kind": "free"} if robot["base"]["free"] else fixed))
+        found += [Relation("joint", Site(pair["a"]), Site(pair["b"]), fixed) for pair in robot["fixes"]]
+        leaders = {c["child"]: (idx, {"joint": c["parent"], "ratio": c["ratio"]}) for idx, c in enumerate(robot["couples"])}
+        joint_order = [leaders[j["name"]][0] for j in robot["joints"] if j["name"] in leaders]
+        keep_order = joint_order != sorted(joint_order)
+        for joint in robot["joints"]:
+            value = dict(joint)
+            (first, *others), parent = value.pop("child"), value.pop("parent")
+            where = dict(at=value.pop("at"), normal=value.pop("axis"))
+            if value["name"] in leaders:
+                idx, follow = leaders[value["name"]]
+                value["follows"] = {**follow, "order": idx} if keep_order else follow
+            found += [Relation("joint", Site(key), Site(first), fixed) for key in others]
+            found.append(Relation("joint", Site(first, **where), GROUND if parent == GROUND else Site(parent, **where), value))
+    for part in parts:
+        motion = dict(part.get("motion") or {})
+        if {"axis", "pivot"} <= set(motion):  # very old versions describe a motion in another way
+            where = dict(at=motion.pop("pivot"), normal=motion.pop("axis"))
+            found.append(Relation("joint", Site(part["id"], **where), value=motion))
+    for number, case in enumerate(studies, 1):
+        if "fixed" in case:
+            found += [Relation("joint", face(case["id"], case["fixed"]), value=fixed, study=number),
+                      Relation("load", face(case["id"], case["loaded"]), value=list(case["force"]), study=number)]  # fmt: skip
     return found
 
 
-# Published geometry ----------------------------------------------------------------------------------
+# The scene and its two files -----------------------------------------------------------------------------
 
 
-def save(files: Path, meshes: dict):
-    arrays = {}
-    for key, mesh in meshes.items():
-        arrays[key + ".vertices"] = np.asarray(mesh.vertices, "<f4")
-        arrays[key + ".faces"] = np.asarray(mesh.faces, "<u4")
-    np.savez_compressed(files / GEOMETRY, **arrays)
+@dataclass
+class Scene:
+    """Bodies and what ties them together. `states` are its named poses. Solvers that are not part of T3 Build can use it alone."""
+
+    bodies: list = field(default_factory=list)
+    relations: list = field(default_factory=list)
+    states: list = field(default_factory=list)
+    sensors: list = field(default_factory=list)  # dict(name, part, kind, at) of d.sensor()
+    gravity: tuple = GRAVITY
+
+    def data(self):
+        """Its keys in report.json. What says nothing is left out."""
+        found = dict(relations=[r.data() for r in self.relations], states=[s.data() for s in self.states], sensors=self.sensors,
+                     world={} if tuple(self.gravity) == GRAVITY else {"gravity": list(self.gravity)})
+        return {key: value for key, value in found.items() if value}
+
+    @property
+    def robot(self):
+        """What d.base(), d.joint() and the words around them declared, or None for a design without them."""
+        ties = [r for r in self.relations if r.kind == "joint" and r.study is None and r.motion is None]
+        return dict(relations=ties, states=self.states, sensors=self.sensors) if ties or self.states or self.sensors else None
+
+    def save(self, files: Path):
+        """Both files, for a scene that no design.py made. A build writes a longer report.json itself."""
+        save(files, self.bodies)
+        parts = [dict(id=b.id, material=b.material, mass_g=b.mass) for b in self.bodies]
+        (Path(files) / "report.json").write_text(json.dumps(dict(schema=SCHEMA, parts=parts, **self.data()), ensure_ascii=False,
+                                                            allow_nan=False, indent=2) + "\n", encoding="utf-8")  # fmt: skip
+
+    @classmethod
+    def read(cls, files: Path):
+        """A saved scene, or the `files` folder of a published version."""
+        report = json.loads((Path(files) / "report.json").read_text(encoding="utf-8"))
+        shapes, meta, bodies = _rests(Path(files)), _stated(report), []
+        for p in report["parts"]:
+            rest, place = shapes[p["id"]]
+            mass = {**p, **meta.get(p["id"], {})}.get("mass_g")
+            if mass is None and p.get("density"):
+                mass = weight(rest, p["density"])
+            bodies.append(Body(p["id"], rest, place, p.get("material") or "", mass))
+        return cls(bodies, **_understood(report))
+
+
+def _understood(report) -> dict:
+    """What a report.json of any schema says about the scene beyond its bodies."""
+    if report.get("schema", 1) >= SCHEMA:
+        relations = [Relation.of(r) for r in report.get("relations", [])]
+        states, sensors = [State.of(s) for s in report.get("states", [])], report.get("sensors", [])
+    else:
+        robot = report.get("robot")
+        relations = relations_of(report.get("parts", []), report.get("studies", []), robot)
+        states = [State(q=q, name=name) for name, q in robot["poses"].items()] if robot else []
+        sensors = robot["sensors"] if robot else []
+    return dict(relations=relations, states=states, sensors=sensors, gravity=tuple(report.get("world", {}).get("gravity", GRAVITY)))
+
+
+def _stated(report):
+    """Part id -> mass_g, collide and weighed. Parts of a design that says nothing about them are missing."""
+    return (report.get("robot") or report).get("partMeta", {})
+
+
+def save(files: Path, bodies):
+    """The shapes of all bodies. A rest shape that several of them share is written once, next to the place of each."""
+    arrays, known = {}, {}
+    for body in bodies:
+        points, faces = np.asarray(body.rest.vertices, "<f4"), np.asarray(body.rest.faces, "<u4")
+        first = known.setdefault(hashlib.sha256(points.tobytes() + faces.tobytes()).digest(), body.id)
+        if first == body.id:
+            arrays[body.id + ".vertices"], arrays[body.id + ".faces"] = points, faces
+        else:
+            arrays[body.id + ".rest"] = np.array(first)
+        if body.place is not None:
+            arrays[body.id + ".place"] = body.place
+    np.savez_compressed(Path(files) / GEOMETRY, **arrays)
+
+
+def _rests(files):
+    """Part id -> (rest shape, place or None)."""
+    with np.load(files / GEOMETRY) as data:
+        names, own = set(data.files), {}
+        for key in data.files:
+            if key.endswith(".faces"):
+                own[key[: -len(".faces")]] = trimesh.Trimesh(data[key[: -len("faces")] + "vertices"], data[key], process=False)
+        shared = {key[: -len(".rest")]: str(data[key]) for key in data.files if key.endswith(".rest")}
+        return {key: (own[shared.get(key, key)], data[key + ".place"] if key + ".place" in names else None) for key in (*own, *shared)}
 
 
 def read(files: Path) -> dict:
-    with np.load(files / GEOMETRY) as data:
-        return {
-            key[: -len(".faces")]: trimesh.Trimesh(data[key[: -len("faces")] + "vertices"], data[key], process=False)
-            for key in data.files
-            if key.endswith(".faces")
-        }
+    """Part id -> its mesh in assembly coordinates."""
+    return {key: Body(key, rest, place, mass=1.).shape for key, (rest, place) in _rests(files).items()}
 
 
 def _before_scene_files(version: Path, parts):
@@ -198,7 +445,7 @@ def _from_source(root, settings, *, physics):
         d.driver["spin"] = spin_model(d)
     boxes = np.array([p.mesh.bounds for p in d.parts.values() if p.process != "reference"])
     report = dict(
-        title=d.title, summary=d.summary, lang=d.language, driver=d.driver, params=d.params,
+        schema=SCHEMA, title=d.title, summary=d.summary, lang=d.language, driver=d.driver, params=d.params,
         steps=d.steps, supplies=d.supplies, notes=d.notes, checks=d.checks,
         printWarnings=getattr(d, "warnings", []), printHints=getattr(d, "print_hints", []),
         size=(boxes[:, 1].max(axis=0) - boxes[:, 0].min(axis=0)).tolist(),
@@ -209,7 +456,8 @@ def _from_source(root, settings, *, physics):
 
 def _part(info, mesh):
     return dict(info, label=info.get("label", info["id"]), color=info.get("color", "#247572"),
-                process=info.get("process", "print"), material=info.get("material", ""), density=float(info.get("density") or 1.24),
+                process=info.get("process", "print"), material=info.get("material", ""),
+                density=float(info.get("density") or materials.density(info.get("material"))),
                 explode=info.get("explode", [0, 0, 0]), motion=info.get("motion") or {}, mesh=mesh)
 
 
@@ -233,11 +481,12 @@ def load(project, *, version_dir=None, version_name=None, force_source=False, ph
         missing = [p["id"] for p in parts if p["id"] not in meshes]
         if physics and (missing or not parts):
             raise ValueError(f"{ver.name} has no geometry for {', '.join(missing) or 'any part'}. Run build again")
-    robot = report.get("robot")
-    # mass_g, collide and weighed. Parts of a design that says nothing about them do not have the keys.
-    meta = (robot or report).get("partMeta", {})
+    scene, meta = Scene(**_understood(report)), _stated(report)
+    motions = {r.a.body: {"motion": r.motion} for r in scene.relations if r.motion}
     return dict(
         title=report.get("title", project.name), driver=report.get("driver") or None, steps=report.get("steps", []),
-        version=(version_name or ver.name) if ver else None, version_dir=ver, report=report, robot=robot,
-        parts=[_part({**p, **meta.get(p["id"], {})}, meshes[p["id"]]) for p in report.get("parts", []) if p["id"] in meshes],
+        version=(version_name or ver.name) if ver else None, version_dir=ver, report=report, robot=scene.robot,
+        gravity=scene.gravity, relations=scene.relations,
+        parts=[_part({**p, **motions.get(p["id"], {}), **meta.get(p["id"], {})}, meshes[p["id"]])
+               for p in report.get("parts", []) if p["id"] in meshes],
     )

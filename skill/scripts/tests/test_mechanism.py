@@ -130,7 +130,7 @@ class TemporaryProject(unittest.TestCase):
 
     def assert_physics_parity(self, loaded):
         result = physics.load_scene(self.project)
-        self.assertEqual(set(result), {"title", "parts", "driver", "steps", "version"})
+        self.assertEqual(set(result), {"title", "parts", "driver", "steps", "version", "gravity"})
         for key in ("title", "driver", "steps", "version"):
             self.assertEqual(result[key], loaded[key])
         self.assertEqual(len(result["parts"]), len(loaded["parts"]))

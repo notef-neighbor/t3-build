@@ -230,9 +230,10 @@ def build(d):
 
 class Strength(unittest.TestCase):
     def test_verdicts(self):
-        from open3dbuilds.stress import YIELD_MPA, strength
+        from open3dbuilds.materials import TABLE
+        from open3dbuilds.stress import strength
 
-        limit = YIELD_MPA["PLA"]
+        limit = TABLE["PLA"].yield_mpa
         for peak, p95, verdict in ((limit / 3, 1, "pass"), (limit / 1.9, 1, "review"), (limit / 1.2, limit / 1.2, "marginal"),
                                    (limit * 2, limit * 2, "weak")):
             result = strength("pla", peak, p95)
@@ -318,11 +319,11 @@ class Weight(unittest.TestCase):
                    'd.part("screw", box(8), material="steel", process="buy")')
         report = pipeline.build(self.project)
         found = [w for w in report["printWarnings"] if "density" in w]
-        self.assertEqual(len(found), 2, found)
-        self.assertRegex(found[0], r'^rail, foot: .*"Aluminum 6061".*1\.24 g/cm³.*about 2\.7\.')
-        self.assertRegex(found[1], r'^odd: .*"Unobtainium"')
+        self.assertEqual(len(found), 1, found)
+        self.assertRegex(found[0], r'^odd: .*"Unobtainium".*1\.24 g/cm³')
         grams = {p["id"]: p["solidGrams"] for p in report["parts"]}
-        self.assertAlmostEqual(grams["rail"], 1.24)  # only named, not changed
+        for key, weight in dict(rail=2.7, odd=1.24, plain=1.24, petg=1.27, dense=7.85, weighed=8).items():
+            self.assertAlmostEqual(grams[key], weight, msg=key)
         self.assertIsNone(grams["screw"])
 
 
@@ -381,17 +382,18 @@ class Core(unittest.TestCase):
         self.assertAlmostEqual(opened.mass, 4.5)
 
     def test_studies_and_joints_speak_the_same_words(self):
-        from open3dbuilds.scene import GROUND, joint_relations, study_relations
+        from open3dbuilds.scene import GROUND, relations_of
 
-        fix, load = study_relations(dict(id="arm", fixed="-x", loaded=["+z", [0, 0, 0], [1, 1, 1]], force=(0, 0, -5)))
-        self.assertEqual((fix.kind, fix.a.body, fix.a.normal, fix.a.patch, fix.b), ("fix", "arm", (-1, 0, 0), None, GROUND))
-        self.assertEqual((load.kind, load.value, load.a.patch), ("load", (0, 0, -5), ([0, 0, 0], [1, 1, 1])))
-        turn = dict(type="rotate", axis=[0, 0, 1], pivot=[5, 0, 0])
-        joints = joint_relations([dict(id="wheel", motion=turn), dict(id="base", motion={}),
-                                  dict(id="pcb", motion=turn, process="reference")])
-        self.assertEqual([(j.kind, j.a.body, j.a.at, j.value) for j in joints], [("joint", "wheel", (5, 0, 0), turn)])
+        study = dict(id="arm", fixed="-x", loaded=["+z", [0, 0, 0], [1, 1, 1]], force=(0, 0, -5))
+        fix, load = relations_of(studies=[study])
+        self.assertEqual((fix.kind, fix.value, fix.a.body, fix.a.normal, fix.a.patch, fix.b, fix.study),
+                         ("joint", {"kind": "fixed"}, "arm", (-1, 0, 0), None, GROUND, 1))
+        self.assertEqual((load.kind, load.value, load.a.patch), ("load", [0, 0, -5], ((0, 0, 0), (1, 1, 1))))
+        turn = dict(slide=[0, 0, 0], axis=[0, 0, 1], pivot=[5, 0, 0], degrees=90)
+        joint, = relations_of([dict(id="wheel", motion=turn), dict(id="base", motion={})])
+        self.assertEqual((joint.kind, joint.a.body, joint.a.at, joint.motion), ("joint", "wheel", (5, 0, 0), turn))
         with self.assertRaisesRegex(ValueError, "faces must be"):
-            study_relations(dict(fixed="left", loaded="+x", force=(0, 0, 1)))
+            relations_of(studies=[dict(study, fixed="left")])
 
 
 if __name__ == "__main__":

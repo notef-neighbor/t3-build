@@ -82,7 +82,7 @@ t3build look builds/gears --view front
 
 - `--duration` defaults to 1.5 s, or 3 s for `mechanism`. `--torque` is N·m, or N if the driver slides. `--rpm` needs a rotating driver.
 - `physics` writes `try_physics.json` (§1.3) and renews `t3_preview.html`.
-- `totalFloorForceN` is the sum over all contacts with the floor, as the mean over the last 200 ms of the run. A robot at rest shows its weight. `max_contact_force_N` is the largest force at a single contact point during the whole run. With a fixed base `totalFloorForceN` is in `notEvaluated`.
+- `totalFloorForceN` is the sum over all contacts with the floor, as the mean over the last 200 ms of the run. A robot at rest shows its weight. `max_contact_force_N` is the largest force at a single contact point during the whole run. With a fixed base, or without gravity, `totalFloorForceN` is in `notEvaluated`. `gravity_m_s2` is the size of the gravity of `d.world`.
 - `studio` returns once the server answers. Before the first build it takes the page from `t3_preview.html` if that shows the present `design.py`, `inputs/` and settings, and otherwise runs `design.py` once. A server that does not answer within 60 s is stopped, and the command fails.
 - `live-physics` is `studio --tab try`, except that loose parts move one by one unless `--assembled` is given. Both use the same server, so `--stop` of either closes the Studio.
 - With `--tab try` the answer also has `engine` and `mode`. If the Studio runs in another mode than the one asked for, it is started again at the same address. Without live physics, for example without MuJoCo, the command fails and says why. The Studio stays open.
@@ -98,12 +98,14 @@ A design with `d.base` and `d.joint` is a robot. `t3build_robot_export` is one o
 | Word in `design.py` | Meaning |
 | --- | --- |
 | `d.base(part, free=False)` | The part that carries the rest, fixed in space or free on the floor |
-| `d.joint(name, parent, child, kind="hinge", axis="z", at=(0,0,0), limits=None, motor=None, damping=0, frictionloss=0, armature=None)` | `kind`: `hinge`, `slide`, `ball`, `fixed`. `child` is one part or a list. `at` is a point on the axis, `limits` count from the assembled pose. `motor`: a preset, `dict(volts, stall_nm, rpm)`, or for a slide `dict(volts, stall_n, mm_s)`. `armature` is the rotor inertia at the output in kg·m² or kg: `None` estimates it for a motor, `0` adds none, for a rotor that is a part itself, such as a reaction wheel. Joints may close a loop |
+| `d.joint(name, parent, child, kind="hinge", axis="z", at=(0,0,0), limits=None, motor=None, damping=0, frictionloss=0, armature=None, stiffness=0, springref=0)` | `kind`: `hinge`, `slide`, `ball`, `fixed`. `child` is one part or a list. `at` is a point on the axis, `limits` count from the assembled pose. `motor`: a preset, `dict(volts, stall_nm, rpm)`, or for a slide `dict(volts, stall_n, mm_s)`, or the data sheet, see below. `stiffness` in N·m/rad or N/m is a spring that pulls towards `springref` in degrees or mm, which may lie beyond the limits. `armature` is the rotor inertia at the output in kg·m² or kg: `None` estimates it for a motor, `0` adds none, for a rotor that is a part itself, such as a reaction wheel. Joints may close a loop |
+| `motor=dict(volts, kt, r, gear=1, eff=1, rotor=None, i_peak=None, i_cont=None)` | Torque at the output `eff·gear·kt·I` with a current of at most `i_peak`, and `volts = I·r + gear·kt·ω`. `kt` in N·m/A (N/A on a slide), `r` in Ω, currents in A. `rotor` in kg·m² adds `gear²·rotor` to the joint: `0` adds none, `None` estimates it. Say either `rotor` or `armature` |
+| `d.world(gravity=(0, 0, -9.81))` | In m/s². Where nothing pulls down, a free robot floats and there is no floor |
 | `d.fix(a, b)` | One rigid piece |
 | `d.couple(child_joint, parent_joint, ratio=1)` | Gears one joint to another |
 | `d.pose(name, **joints)` | Named joint values. A robot starts in `stand`. `assembled` always exists |
 | `d.sensor(name, part, kind="imu", at=(0,0,0))` | `imu`, `force`, `torque`, `touch`, `encoder` |
-| `d.part(…, density=None, mass=GRAMS, collide="hull")` | `mass` wins over the density. Without both, the part weighs as PLA (1.24 g/cm³), and for a printed or cut part `printWarnings` says so if its `material` is another one. `collide`: `hull`, `sdf`, `box`, `capsule`, `none` |
+| `d.part(…, density=None, mass=GRAMS, collide="hull")` | `mass` wins over `density`, which wins over that of the `material` in the table. A material that is not in the table weighs as PLA (1.24 g/cm³), and for a printed or cut part `printWarnings` says so. `collide`: `hull`, `sdf`, `box`, `capsule`, `none` |
 
 | Command | Options | MCP |
 | --- | --- | --- |
@@ -112,6 +114,8 @@ A design with `d.base` and `d.joint` is a robot. `t3build_robot_export` is one o
 It writes `robot.xml` (MJCF, the model that T3 Build runs), `robot.urdf`, `meshes/*.stl` and `contract.json` with motor and sensor ports, poses and hashes. Both models are compared in MuJoCo before anything is written (`parity`). Each part has its color as `rgba` in the MJCF and as a `<material>` in the URDF. The MJCF has two lights, and its sensor sites are in group 5, which viewers hide at first. If a robot has no URDF, for example because of a ball joint, a `robot.urdf` of an earlier export is removed; the answer then has `removedStaleUrdf: true` and a warning. `losses` names what a format or target cannot hold, `unbuiltEdits` is true if the design changed since the exported version.
 
 `/physics/info` of a robot has `mode: "robot"`, `robotTree`, `controllers` and `freeBase`, and `totalFloorForceN` at this moment if the base is free. Each state has the same force, `controller`, `pose` and `joints` as `{"q","qd","target","effort"}` in degrees or mm; `effort` is the share of what the motor can give, from -1 to 1.
+
+`robot.motorHeat` of a `physics` run has for each joint whose motor is a preset or has `kt` and `r`: `peakA`, `rmsA`, `copperLossW` (the mean of I²·r), `peakCopperLossW`, and `thermalLoad` = (`rmsA` / `i_cont`)², or `null` without `i_cont`. The current is the one after the limit of `i_peak`. What is missing is named in `notEvaluated` as `motorHeat` or `thermalLoad`. `contract.json` has the same motor under `ports.motors[].coil`.
 
 | `POST /physics/cmd` | Effect |
 | --- | --- |
@@ -398,9 +402,29 @@ curl -X POST -d '{"heights":{"U1":3.2},"rebuild":true}' http://127.0.0.1:PORT/ea
 
 ## Published geometry and strength
 
-`versions/vNNN/files/scene.npz` holds the mesh of every part, references included, as `<id>.vertices` (`float32`, mm, assembly coordinates, Z up) and `<id>.faces` (`uint32`). `report.json` next to it has the metadata. Physics, sections, pictures and the Studio read these two and do not run `design.py`. Versions of older releases are read from their GLB, page and STL files. If a part is in none of them, physics asks for a new build.
+`versions/vNNN/files/scene.npz` holds the mesh of every part, references included, as `<id>.vertices` (`float32`, mm, assembly coordinates, Z up) and `<id>.faces` (`uint32`). Parts that share a shape store it once: the others have `<id>.rest`, the id of the part with the arrays, and a part with `d.part(place=)` has its 4 × 4 matrix in `<id>.place`. `scene.read(files)` gives all of them in assembly coordinates. `report.json` next to it has the metadata. Physics, sections, pictures and the Studio read these two and do not run `design.py`. Versions of older releases are read from their GLB, page and STL files. If a part is in none of them, physics asks for a new build.
+
+Since `"schema": 2`, `report.json` says what holds the parts together in one list. What a design does not use is left out.
+
+| Key | Content |
+| --- | --- |
+| `relations` | `{"kind","a","b","value","study"}`. `kind` is `joint`, `seam`, `load` or `contact`. `a` and `b` are places, `{"body","at","normal","x_axis","patch","near","touch","net"}`, and `b` is `"@world"` for the ground |
+| | `joint`: the `value` of `d.base` and `d.fix` is `{"kind":"free"}` or `{"kind":"fixed"}`, that of `d.joint` has its `name`, `kind`, limits and motor, and `follows` if it is coupled. Without a `kind` it is the motion of `d.move` or `d.track` |
+| | `load`: a force in N, or `{"pressure": MPa}`. `seam`: pairs of points. `study` is the number of the strength study in which the relation holds |
+| `states` | `{"t","parts","q","name"}`. The poses of `d.pose` have `q`, in degrees and mm. `parts` has the form of the frames of [`t3build-trajectory-v1`](#external-trajectory) |
+| `sensors`, `world`, `partMeta` | `d.sensor`, `{"gravity"}` if it is not that of the earth, and `mass_g`, `collide` and `weighed` of the parts that differ from the usual |
+
+Python programs read and write the same with `open3dbuilds.scene.Scene(bodies, relations, states, sensors, gravity)`, `Scene.read(files)` and `scene.save(files)`. Reports of schema 1 (`robot`, `parts[].motion`) are read as before, and give the same models byte for byte.
 
 Each entry of `studies` has `verdict` (`pass`, `review`, `marginal`, `weak`, `notEvaluated`), `verdictText`, `reason`, `yieldMpa`, `safetyFactor`, `filteredSafetyFactor`, `peakPctStrength` and `targetSf`, and `ja` in `report.json` and the page data. **For a material without a known yield strength `verdict` is `notEvaluated`, and `yieldMpa` and the factors are `null`.** Stress and deflection are still computed.
+
+## Changes in 0.7.0 (2027-01-01)
+
+- New: one table of materials for weight and strength. `d.stress` needs no `young` for a material of the table and takes `material=` to try another one. `fixed` and `loaded` also take `dict(near=(point, radius))` and `dict(touch="part")`.
+- New: `place` of `d.part`, `d.world(gravity=)`, `stiffness` and `springref` of `d.joint`, motors by `volts`, `kt` and `r`, and `robot.motorHeat`.
+- Changed: `report.json` has `"schema": 2`. `robot` and `parts[].motion` became `relations`, `states`, `sensors` and `partMeta`, see [above](#published-geometry-and-strength). Older versions are still read.
+- Changed: a part without `density` and `mass` weighs by its `material`. Before, it weighed as PLA with a warning, so a part of `Aluminum 6061` was 2.2 times too light.
+- Changed: `ports.motors[]` of `contract.json` has `coil` for presets and for motors with `kt`. `interfaceHash` stays the same.
 
 ## Changes in 0.6.1 (2027-01-01)
 

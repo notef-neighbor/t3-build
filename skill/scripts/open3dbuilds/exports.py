@@ -16,6 +16,7 @@ import trimesh
 
 from .geometry import matrix
 from .plate_config import content_types, metadata
+from .scene import face_text
 
 METHODS = {
     "print": ("打印", "print"),
@@ -372,8 +373,8 @@ def documentation(folder, d, report):
         lines.append(
             f"- {study['label']} · "
             + t(
-                f"固定 {study['fixed']} · 受力面 {study['loaded']}",
-                f"fixed {study['fixed']} · loaded {study['loaded']}",
+                f"固定 {face_text(study['fixed'])} · 受力面 {face_text(study['loaded'])}",
+                f"fixed {face_text(study['fixed'])} · loaded {face_text(study['loaded'])}",
             )
             + f" · {study['force']} N · E = {study['young']:g} MPa · ν = {study['poisson']:g} · "
             + t(

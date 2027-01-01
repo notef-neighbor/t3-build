@@ -5,6 +5,36 @@ Versioning follows `MAJOR.MINOR.PATCH` and stays in lockstep across `VERSION`, `
 
 ---
 
+## [0.7.0] - 2027-01-01
+
+Foundational architecture swap ("zero new physics, clean unified core") — replacing scattered material tables, duplicated geometry, and parallel relation dicts with a single first-principles scene model (`Material`, `Body(rest, place)`, `Site`, `Relation`, `State`, `world`), electromechanical actuator modeling, zero-gravity & spring joint support, and Benchmark B2 verification — while maintaining byte-for-byte MJCF backward compatibility with `v0.6.2`.
+
+### Added
+- **Unified Single-Table Material System (`scripts/open3dbuilds/materials.py`)**: Single source of truth for material density, yield strength, and stiffness (replacing `TYPICAL_DENSITY`, `YIELD_MPA`, and hardcoded `1.24` assumptions); unknown grades honestly drop yield strength to `notEvaluated`.
+- **Unified Scene & Schema 2 (`scripts/open3dbuilds/scene.py`)**:
+  - `Body(rest, place)` shared-mesh storage in `scene.npz` (e.g., 18 identical coils stored once instead of 18 copies), transformed cleanly into assembly coordinates at load time.
+  - `Site(near=..., touch=..., net=...)` surface/point/mating-face/net selectors with coarse-mesh area inflation guards (rejecting meshes that pick `> 1.5×` the requested `near=` or mating `touch=` area instead of emitting inflated safety factors).
+  - Single-list `Relation` (`report.json` schema 2) covering `joint`, `couple`, `fix`, `load`, `contact`, and `motion`, with explicit `notEvaluated` reporting for any scene relations not consumed by a given solver.
+  - `State` unified trajectory/pose representation across mechanisms, articulated robots, and free-body simulations.
+  - `d.world(gravity=...)` for zero-gravity, lunar, and custom-gravity worlds (with honest refusal of non-robot gravity-dependent `drop`/`stability`/`contact-trial` modes when downward gravity is absent, and browser preview guard for non-Earth gravity).
+- **Electromechanical Actuators & Spring Joints (`scripts/open3dbuilds/robot.py`, `physics.py`, `design.py`)**:
+  - Physical coil actuator spec (`volts`, `kt`, `r`, `gear`, `eff`, `rotor`, `i_peak`, `i_cont`) with post-clamp copper loss ($I^2 r$), continuous thermal load ratio + overheating warnings when `thermalLoad > 1.0`, explicit `rotor=0` vs `None`, and honest `notEvaluated` when `i_cont` is unspecified.
+  - Joint `stiffness` and `springref` for spring-loaded hinges/slides (e.g., CubeSat solar panel deployment).
+- **Benchmark B2 Foundational Gate (`scripts/tests/test_b2_foundation.py`, `scripts/tests/v062/`)**: 34 tests verifying single-table materials, shared `Body(rest, place)`, `Site` selection & coarse-mesh refusal, electromechanical actuators & thermal warnings, zero-gravity CubeSat momentum conservation (`≤ 1.1e-6 N·m·s`) and spring deployment (`90.0°`), schema 2 FEA relation single-truth, out-of-order `d.couple` preservation, and byte-identical MJCF backward compatibility against `v0.6.2` snapshots.
+
+### Fixed
+- **Audit Hardening (P0 & P1)**:
+  - Refused false-PASS `stability` / `contact-trial` / free-base mechanism modes under zero/non-downward gravity.
+  - Refused over-inflated `near=` / `touch=` FEA load areas on coarse meshes instead of silently overestimating safety factor.
+  - Made FEA read load/constraint parameters directly from schema 2 `relations` (eliminating `studies[]` dual truth), emitted overheating motor warnings (`thermalLoad > 1`), preserved declared `d.couple` order, surfaced unhandled `Scene` relations in `notEvaluated`, and guarded browser local physics under non-Earth gravity.
+
+### Verification
+- **Benchmark B1 Honesty Gate (`test_b1_honesty.py`)**: **15/15 PASS**
+- **Benchmark B2 Foundational Gate (`test_b2_foundation.py`)**: **34/34 PASS**
+- Full Python regression suite, Rust `t3_kernel` & `t3-pcb`, `node --check`, and leak/sync checks verified with 0 failures.
+
+---
+
 ## [0.6.2] - 2027-01-01
 
 Honesty & GUI stabilization patch ahead of the `v0.7.0` foundational refactor — closing false-PASS loopholes (Benchmark B1), fixing all Playtester #2 GUI findings, pinning physics dependencies, and hardening volume/density/inertia checks without adding any architectural bloat.

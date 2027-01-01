@@ -52,7 +52,7 @@ class HookCase(BrowserCase):
         publish(self.project, "v001", {"case": (mesh, part("case", material=self.material))}, title="Hook")
         files = self.project / "versions/v001/files"
         report = json.loads((files / "report.json").read_text("utf-8"))
-        report.update(studies=[dict(result, id="case"), report["studies"][1]], lang=self.lang)
+        report.update(studies=[dict(result, id="case", material=self.material), report["studies"][1]], lang=self.lang)
         write_json(files, "report.json", report)
         np.savez_compressed(files / "study-01.npz", **data)
 

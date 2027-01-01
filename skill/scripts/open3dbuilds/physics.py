@@ -20,9 +20,9 @@ import numpy as np
 from commands import BY_WORDS
 
 from .answer import Say, japanese, join
-from .robot import ASSEMBLED, CompiledRobot, Joint, loose_graph, mechanism_graph, part_pose, robot_graph, spaced, surface
+from .robot import ASSEMBLED, CompiledRobot, Joint, loose_graph, mechanism_graph, part_pose, robot_graph, spaced, surface, world_option
 from .robot import load_model as _compile_model
-from .scene import Body, joint_relations, load
+from .scene import GRAVITY, Body, load, swept
 
 
 # MuJoCo's log configuration is process-wide. Overlapping live and batch
@@ -97,8 +97,10 @@ def load_scene(project: Path) -> dict:
     fields = ("id", "label", "color", "process", "density", "explode", "motion", "mesh")
     parts = [{key: part[key] for key in (*fields, "mass_g", "collide", "weighed") if key in part} for part in loaded["parts"]]
     robot = dict(robot=loaded["robot"]) if loaded["robot"] else {}
+    unhandled = sorted({r.kind for r in loaded["relations"] if r.study is None and r.kind in ("load", "seam", "contact")})
+    extra = dict(unhandled_relations=unhandled) if unhandled else {}
     return dict(title=loaded["title"], parts=parts, driver=loaded["driver"],
-                steps=loaded["steps"], version=loaded["version"], **robot)
+                steps=loaded["steps"], version=loaded["version"], gravity=loaded["gravity"], **robot, **extra)
 
 
 def _load_parts(project):
@@ -132,13 +134,15 @@ class MechanismModel:
 def _links(scene):
     """Bodies of the mechanism. Parts with the same motion are rigidly coupled into one."""
     links = []
-    for joint in joint_relations(scene["parts"]):
-        site, motion = joint.a, joint.value
+    for p in scene["parts"]:
+        motion = p.get("motion")
+        if not motion or p["process"] == "reference":
+            continue
         link = next((l for l in links if l["motion"] == motion), None)
         if link is None:
-            link = dict(id=site.body, motion=motion, axis=site.normal, pivot=site.at, dynamic=[], joints=[])
+            link = dict(id=p["id"], motion=motion, axis=motion["axis"], pivot=motion["pivot"], dynamic=[], joints=[])
             links.append(link)
-        link["dynamic"].append(site.body)
+        link["dynamic"].append(p["id"])
     for link in links:
         # Include visual markers in the link description, never in its inertia.
         link["reference"] = [p["id"] for p in scene["parts"]
@@ -563,18 +567,39 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
                 "関節のまわりで重なる設計なので、可動範囲は d.joint(limits=) だけで決まります。")
         excluded += robot.excluded
         metrics = motion + ["max_contact_force_N", "maxJointError", "peakEffort"]
-        if robot.graph.floor is None:
-            exclude("parts <-> floor", "The base is fixed in space and there is no floor.", "ベースは空間に固定され、床はありません。")
-            skipped.update(dict.fromkeys(tilt, Say("The base is fixed in space and cannot tip.", "ベースは空間に固定され、倒れません。")))
+        if robot.footing != "floor":
+            fixed_base = robot.footing == "fixed"
+            exclude("parts <-> floor", *(
+                ("The base is fixed in space and there is no floor.", "ベースは空間に固定され、床はありません。") if fixed_base else
+                ("No gravity pulls the design down, so it floats and there is no floor.", "下向きの重力が無いため、宙に浮き、床はありません。")))
+            skipped.update(dict.fromkeys(tilt, Say("The base is fixed in space and cannot tip.", "ベースは空間に固定され、倒れません。")
+                                         if fixed_base else Say("Nothing tips over where no gravity pulls it down.",
+                                                                "下向きの重力が無い所では、倒れることはありません。")))
             skipped["totalFloorForceN"] = excluded[-1]["reason"]
         else:
             pairs.append("parts <-> floor")
             metrics += tilt
             on_floor = True
         limits.append(Say("Each motor holds its joint with a PD controller inside a straight line from stall force to free speed. "
-                          "No heat, battery sag, gear backlash, bearing play or sensor noise.",
+                          "No battery sag, gear backlash, bearing play or sensor noise, and no motor that gets weaker as it warms up.",
                           "各モーターは、停動の力から無負荷の速さまでの直線の範囲で、PD 制御により関節を保ちます。"
-                          "発熱、電池の電圧低下、歯車のガタ、軸受の遊び、センサーのノイズは含みません。"))
+                          "電池の電圧低下、歯車のガタ、軸受の遊び、センサーのノイズ、熱くなったモーターが弱くなることは含みません。"))
+        if source["kind"] == "interactive":
+            skipped["motorHeat"] = Say("Only a run of `t3build physics` adds up the current of the motors.",
+                                       "モーターの電流と発熱は、`t3build physics` の実行でだけ集計します。")
+        else:
+            wound = [j for j in robot.motors if j.motor["coil"]]
+            metrics += ["motorHeat"] * bool(wound)
+            for key, names, text, ja in (
+                ("motorHeat", [j.name for j in robot.motors if not j.motor["coil"]],
+                 "stall force and free speed do not tell the current. Describe the motor by volts, kt and r",
+                 "停動の力と無負荷の速さだけでは電流が分かりません。モーターを volts・kt・r で指定してください"),
+                ("thermalLoad", [j.name for j in wound if not j.motor["coil"]["iCont"]],
+                 "the current that the motor bears for ever is not known. Set i_cont",
+                 "モーターが流し続けられる電流が分かりません。i_cont を指定してください"),
+            ):
+                if names:
+                    skipped[key] = Say(f"{', '.join(names)}: {text}.", f"{', '.join(names)}: {ja}。")
         guessed = [j.name for j in robot.motors if j.motor["estimated"]]
         if guessed:
             limits.append(Say(f"The rotor inertia is an estimate for: {', '.join(guessed)}. Set d.joint(armature=) to state it.",
@@ -613,6 +638,19 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
         live = dict(contactN="max_contact_force_N", tilt="max_tilt_deg")
         metrics += [key for key, name in live.items() if name in metrics]
         skipped.update({key: skipped[name] for key, name in live.items() if name in skipped})
+    unhandled = set(scene.get("unhandled_relations", ())) | {
+        r.kind for r in scene.get("relations", ()) if r.study is None and r.kind in ("load", "seam", "contact")
+    }
+    for kind, en, ja in (
+        ("load", "External load/pressure relations on the scene are not applied by the rigid-body solver yet.",
+         "シーンに設定された外力・圧力の関係は、剛体ソルバーではまだ適用していません。"),
+        ("seam", "Cloth/sheet seam relations are not solved by the rigid-body solver yet.",
+         "布やシートの縫い目の関係は、剛体ソルバーではまだ計算していません。"),
+        ("contact", "Custom contact relations are not applied by the rigid-body solver yet.",
+         "個別の接触関係は、剛体ソルバーではまだ適用していません。"),
+    ):
+        if kind in unhandled:
+            skipped[f"relation:{kind}"] = Say(en, ja)
     skipped["elasticDeformation"] = Say("The solver is rigid-body only. Use d.stress() for the load on a single part.",
                                         "この計算は剛体だけです。部品 1 つの荷重は d.stress() で計算してください。")
     used = dict(sdf=[], hull=[])
@@ -650,10 +688,11 @@ def simulation_scope(scene: dict, mode: str, source: dict, *, free_base=False, a
     return {**scope, "ja": japanese(scope)}
 
 
-def _run_input(mode, drive, driver, *, height_mm, tilt_deg, force, target_part, trial, probe_count, held=None):
+def _run_input(mode, drive, driver, *, height_mm, tilt_deg, force, target_part, trial, probe_count, held=None,
+               gravity=GRAVITY):
     """The input of a batch run for its scope. `drive` is flick, rpm or torque with its value.
 
-    `held` tells of a robot in which pose its motors hold it, and whether its base is free.
+    `held` tells of a robot in which pose its motors hold it, and the `footing` of its base.
     """
     kind, value = drive
     unit, notes, newtons = None, [], ", ".join(f"{v:g}" for v in force)
@@ -685,8 +724,10 @@ def _run_input(mode, drive, driver, *, height_mm, tilt_deg, force, target_part, 
     elif mode == "stability":
         kind, value, unit = "tilt", tilt_deg, "deg"
         text = Say(f"Standing on a floor tilted by {tilt_deg:g}°", f"{tilt_deg:g}° 傾いた床に置く")
-        if held and not held["free"]:
+        if held and held["footing"] == "fixed":
             text = Say("Held by its fixed base", "固定したベースで支える")
+        elif held and held["footing"] == "floating":
+            text = Say("Floating freely", "宙に浮かせる")
         elif held and not tilt_deg:
             text = Say("Standing on a level floor", "水平な床に立つ")
     elif mode == "push":
@@ -694,6 +735,9 @@ def _run_input(mode, drive, driver, *, height_mm, tilt_deg, force, target_part, 
         text = Say(f"Pushed with {newtons} N on {target_part or 'all parts'}", f"{target_part or 'すべての部品'} を {newtons} N で押す")
     if held:
         notes.append(Say(f"motors hold the pose {held['pose']}", f"モーターが姿勢 {held['pose']} を保つ"))
+    if tuple(gravity) != GRAVITY:
+        pull = ", ".join(f"{v:g}" for v in gravity)
+        notes.append(Say(f"gravity ({pull}) m/s²", f"重力 ({pull}) m/s²"))
     if tilt_deg and mode != "stability":
         notes.append(Say(f"gravity tilted by {tilt_deg:g}°", f"重力を {tilt_deg:g}° 傾ける"))
     if any(force) and mode != "push":
@@ -749,7 +793,7 @@ def build_mechanism(scene: dict, tmp_dir: Path | None = None, *, friction=0.6, f
         # The base follows its speed whatever it hits: 100 times the mass of the assembly.
         carrier = Joint("j_travel", "slide", trial.direction, armature=100 * sum(Body.of(p).mass for p in parts) / 1000)
     # Probes of a millimetre need short steps, and contact work far below the default tolerance.
-    option = dict(timestep="0.0005", tolerance="1e-12") if trial else dict(timestep="0.002")
+    option = {**(dict(timestep="0.0005", tolerance="1e-12") if trial else dict(timestep="0.002")), **world_option(scene)}
     warnings = []
     # With a fixed base nothing collides, so the shape does not matter.
     types = _collision_types(parts, collision, warnings) if floor_affinity else {}
@@ -895,7 +939,6 @@ def _joint_state(m):
 
 def mechanism_state(m: MechanismModel, scene: dict) -> dict:
     import mujoco
-    from .geometry import at
 
     # mj_step integrates qpos after computing xpos. Refresh transforms at the new time.
     mujoco.mj_kinematics(m.model, m.data)
@@ -908,12 +951,12 @@ def mechanism_state(m: MechanismModel, scene: dict) -> dict:
     fixed = (part_pose(m.data, (m.model.body("base").id, np.zeros(3))) if m.base else
              dict(origin=[0., 0., m.z_shift_mm], quat=[1., 0., 0., 0.]))
     carried = fixed["origin"] if m.travel else [0, 0, m.z_shift_mm]
+    shown = swept([p for p in scene["parts"] if p["process"] == "reference"],
+                  phase % 1 if m.driver and not m.driver["limited"] else phase).place
     for p in scene["parts"]:
         if p["process"] == "reference":
-            mat = at(p.get("motion"), phase % 1 if m.driver and not m.driver["limited"] else phase)
-            quat = np.empty(4)
-            mujoco.mju_mat2Quat(quat, mat[:3, :3].flatten())
-            poses[p["id"]] = dict(origin=(mat[:3, 3] + carried).tolist(), quat=quat.tolist())
+            pose = shown.get(p["id"], dict(origin=[0., 0., 0.], quat=[1., 0., 0., 0.]))
+            poses[p["id"]] = dict(pose, origin=np.add(pose["origin"], carried).tolist())
         elif p["id"] not in poses:
             poses[p["id"]] = fixed.copy()
     joints = _joint_state(m)
@@ -961,7 +1004,7 @@ def _build_free(scene, tmp_dir=None, *, friction, assembled, height_mm, collisio
     groups = [dynamic] if assembled and len(dynamic) > 1 else [[p] for p in dynamic]
     robot = loose_graph(
         solid, [[p["id"] for p in group] for group in groups], lift_mm=z, shapes=types, geom=dict(rough, solref=solref),
-        static=[p["id"] for p in solid if p["process"] == "reference"], static_geom=rough,
+        static=[p["id"] for p in solid if p["process"] == "reference"], static_geom=rough, option=world_option(scene),
         floor=dict(rough, size="2 2 0.01", solref="0.01 0.8")).compile()
     model = robot.load(_compile_model)
     data = mujoco.MjData(model)
@@ -1047,6 +1090,23 @@ class _StandLog:
         self.base = sim.bodies[sim.robot.base][0]
         self.moving = sorted({bid for bid, _ in sim.bodies.values()})
         self.effort = self.error = 0.
+        self.coils = {j.name: j.motor["coil"] for j in sim.robot.motors if j.motor["coil"]}
+        self.wound = [i for i, j in enumerate(sim.robot.motors) if j.motor["coil"]]
+        self.per_amp = np.array([coil["forcePerA"] for coil in self.coils.values()])
+        self.peak, self.squares, self.steps = np.zeros(len(self.coils)), np.zeros(len(self.coils)), 0
+
+    def step(self):
+        """Follow the current of every step: a short peak between two frames heats the coil too."""
+        if self.coils:
+            amps = np.abs(self.sim.data.actuator_force[self.wound]) / self.per_amp
+            self.peak, self.squares, self.steps = np.maximum(self.peak, amps), self.squares + amps**2, self.steps + 1
+
+    def heat(self) -> dict:
+        """Per joint the current and what the coil turns into heat. At a thermalLoad of 1 the motor is as hot as it may get."""
+        return {name: dict(
+            peakA=_significant(peak), rmsA=_significant(math.sqrt(mean)), copperLossW=_significant(mean * coil["ohm"]),
+            peakCopperLossW=_significant(peak**2 * coil["ohm"]), thermalLoad=_significant(mean / coil["iCont"]**2) if coil["iCont"] else None)
+            for (name, coil), peak, mean in zip(self.coils.items(), self.peak.tolist(), (self.squares / max(self.steps, 1)).tolist())}
 
     def record(self, t, tilt, joints):
         data = self.sim.data
@@ -1060,9 +1120,9 @@ class _StandLog:
     def report(self):
         robot, rows = self.sim.robot, np.array(self.rows)
         t, tilt, speed, height = rows.T
-        free = robot.graph.floor is not None
+        stands = robot.footing == "floor"
         # Kneeling down keeps the base upright, so its height counts too.
-        fell = bool(free and (tilt.max() > FALLEN_DEG or height[-1] < .6 * height[0]))
+        fell = bool(stands and (tilt.max() > FALLEN_DEG or height[-1] < .6 * height[0]))
         end = self.window[1] if any(self.force) else 0.
         calm = (abs(tilt - tilt[-1]) < CALM["tilt"]) & (speed < CALM["speed"])
         restless = np.flatnonzero(~calm & (t >= end))
@@ -1070,12 +1130,12 @@ class _StandLog:
         recovered = bool(calm[-1] and not fell)
         push = dict(forceN=list(self.force), startS=round(self.window[0], 3), endS=round(self.window[1], 3), recovered=recovered,
                     recoveryS=round(rest - end, 3) if recovered else None) if any(self.force) else None
-        return dict(pose=self.sim.pose, controller="hold", base=robot.base, freeBase=free, dof=int(self.sim.model.nv),
+        return dict(pose=self.sim.pose, controller="hold", base=robot.base, freeBase=robot.footing != "fixed", dof=int(self.sim.model.nv),
                     motors=len(robot.motors), massKg=round(sum(link.inertial[0] for link in robot.layout.links), 6),
                     maxTiltDeg=round(float(tilt.max()), 3), finalTiltDeg=round(float(tilt[-1]), 3), fell=fell,
-                    standing=bool(free and recovered), push=push, maxJointError=round(self.error, 4),
+                    standing=bool(stands and recovered), push=push, maxJointError=round(self.error, 4),
                     finalJointError=round(max(self.last_errors.values(), default=0.), 4),
-                    peakEffort=round(self.effort, 4), joints=robot_joints(self.sim))
+                    peakEffort=round(self.effort, 4), joints=robot_joints(self.sim), **({"motorHeat": self.heat()} if self.coils else {}))
 
 
 def _free_poses(free, scene):
@@ -1115,9 +1175,10 @@ def _floor_force(model, data):
     return total
 
 
-def _set_gravity(model, degrees):
-    angle = math.radians(degrees)
-    model.opt.gravity[:] = [9.81 * math.sin(angle), 0., -9.81 * math.cos(angle)]
+def _set_gravity(model, degrees, gravity=GRAVITY):
+    """Tilt the floor around Y, which turns the gravity of the world."""
+    (x, y, z), sine, cosine = gravity, math.sin(math.radians(degrees)), math.cos(math.radians(degrees))
+    model.opt.gravity[:] = [x * cosine - z * sine, y, x * sine + z * cosine]
 
 
 def _step_mechanism(m, force):
@@ -1462,6 +1523,16 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
             fx = 2.
         if mode == "stability" and not tilt_deg and not articulated:
             tilt_deg = 15.
+    if scene["gravity"][2] >= 0:
+        if mode == "drop":
+            raise ValueError("Nothing falls in this world: d.world(gravity=) pulls nothing down. Use mode push or stability")
+        if not articulated:
+            if trial:
+                raise ValueError("contact-trial requires downward gravity so probes settle onto the parts. Set d.world(gravity=) with a negative Z")
+            if mode == "stability":
+                raise ValueError("Non-robot stability tilts the floor under downward gravity; without downward gravity nothing can tip. Use mode push, or define a robot with d.base()/d.joint()")
+            if mechanism and free_base:
+                raise ValueError("mechanism --free-base tests whether a mechanism stands on the floor under downward gravity; omit --free-base without downward gravity")
     if mechanism:
         fx = fy = fz = 0.
     with _no_log_file():
@@ -1481,14 +1552,14 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         else:
             if articulated:
                 sim = _build_robot(scene, friction=friction, collision=collision, height_mm=height_mm if mode == "drop" else 0.)
-                if sim.robot.graph.floor is None:
+                if sim.robot.footing == "fixed":
                     if mode == "drop":
                         raise ValueError(f'The base of this robot is fixed in space. Only d.base("{sim.robot.base}", free=True) can fall')
                 elif target_part is None:
                     target_part = sim.robot.base
                 if mode == "push" and not any((fx, fy, fz)):
                     # A nudge that a robot with a sound pose and motors should survive.
-                    fx = round(.05 * 9.81 * sum(link.inertial[0] for link in sim.robot.layout.links), 4)
+                    fx = round(.05 * -GRAVITY[2] * sum(link.inertial[0] for link in sim.robot.layout.links), 4)
                 force_start, force_end = .2 * duration_s, .2 * duration_s + .2
             else:
                 sim = _build_free(scene, friction=friction, assembled=assembled,
@@ -1503,11 +1574,11 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         probe_count = len(trial.positions) if trial else 0
         source = _run_input(mode, drive, driver, height_mm=height_mm, tilt_deg=tilt_deg, force=(fx, fy, fz),
                             target_part=target_part, trial=trial, probe_count=probe_count,
-                            held=articulated and dict(pose=sim.pose or ASSEMBLED, free=sim.robot.graph.floor is not None))
+                            held=articulated and dict(pose=sim.pose or ASSEMBLED, footing=sim.robot.footing), gravity=scene["gravity"])
         scope = simulation_scope(scene, mode, source, free_base=free_base, assembled=assembled, trial=trial,
                                  probe_count=probe_count, shapes=sim.shapes, robot=sim.robot if articulated else None)
         model, data, z_shift_mm = sim.model, sim.data, sim.z_shift_mm
-        _set_gravity(model, tilt_deg)
+        _set_gravity(model, tilt_deg, scene["gravity"])
         mujoco.mj_forward(model, data)
         dt = model.opt.timestep
         steps = max(1 if mechanism else 10, round(duration_s / dt))
@@ -1564,6 +1635,8 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
                         for bid in targets:
                             data.xfrc_applied[bid, :3] = np.array([fx, fy, fz]) / len(targets)
                     mujoco.mj_step(model, data)
+                    if stand:
+                        stand.step()
 
                 np.maximum(warning_counts, data.warning.number, out=warning_counts)
                 arrays = (data.qpos, data.qvel, data.qacc, data.xpos, data.xquat, data.xmat, data.cvel)
@@ -1665,7 +1738,8 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         com_total = (weighted_com / max(total_mass_g, 1e-6)).tolist()
         # The limbs of a robot may point anywhere, so its base decides.
         final_tilt = frames[-1]["tilt"] if mechanism or stand else max(pr["final_tilt_deg"] for pr in part_results)
-        tipped = bool(final_tilt > 35.0 or max_tilt > 45.0)
+        floating = stand and sim.robot.footing == "floating"
+        tipped = bool(not floating and (final_tilt > 35.0 or max_tilt > 45.0))
         final_speed = max(
             float(np.linalg.norm(data.cvel[body_ids[pm["id"]], 3:6]) * 1000.0) for pm in dyn_meta
         )
@@ -1681,6 +1755,16 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         stable = not instability if trial else bool(settled and (mechanism or not tipped))
 
         standing = stand and stand.report()
+        if standing and standing.get("motorHeat"):
+            for name, heat in standing["motorHeat"].items():
+                load = heat.get("thermalLoad")
+                if load is not None and load > 1.0:
+                    warn = Say(
+                        f"{name}: motor thermal load {load:.2g}× continuous rating (exceeds 1.0; coil overheats in continuous duty).",
+                        f"{name}: モーターの熱負荷が連続定格の {load:.2g} 倍です（1.0 超のため連続運転で過熱します）。",
+                    )
+                    warnings.append(warn)
+                    scope["ja"][str(warn)] = warn.ja
         payload = {
             "ok": True,
             "engine": f"MuJoCo {mujoco.__version__}",
@@ -1691,7 +1775,7 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
             "scope": scope,
             "assembled": assembled,
             "duration_s": round(replay_s, 2),
-            "gravity_m_s2": 9.81,
+            "gravity_m_s2": round(float(np.linalg.norm(scene["gravity"])), 4),
             "tilt_deg": round(float(tilt_deg), 1),
             "drop_height_mm": round(float(height_mm), 1) if mode == "drop" else 0.0,
             "applied_force_N": [round(fx, 2), round(fy, 2), round(fz, 2)],

@@ -276,7 +276,7 @@ class Tools(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(mcp_server.SERVER_INFO["version"], __version__)
         self.assertEqual(m.group(1), __version__)
-        self.assertEqual(__version__, "0.6.2")
+        self.assertEqual(__version__, "0.7.0")
 
     def test_skill_quickstart_builds_and_verifies(self):
         import re

@@ -2,12 +2,14 @@
 
 import itertools
 import math
+from dataclasses import replace
 
 import manifold3d as md
 import numpy as np
 import trimesh
 
 from . import mesher
+from .scene import Body
 
 BRIDGE = 10  # mm between two supports that a printer spans without trouble
 LEDGE = 1.2  # mm that may stick out over nothing, three lines of a common nozzle
@@ -102,11 +104,19 @@ def measure(p, tolerance, angle, mesh=None):
 
 
 def prepare(d):
+    measured = {}  # a shape that several parts share is checked and meshed once
     for p in d.parts.values():
         cad = not isinstance(p.shape, trimesh.Trimesh)
-        mesh, volume, center, delta = measure(p, d.tolerance, d.angle)
+        if p.place is None:
+            mesh, volume, center, delta = measure(p, d.tolerance, d.angle)
+        else:
+            if p.rest not in measured:
+                measured[p.rest] = measure(replace(p, shape=p.rest), d.tolerance, d.angle)
+            mesh, volume, center, delta = measured[p.rest]
+            center = (p.place[:3, :3] @ center + p.place[:3, 3]).tolist()
         p.weigh(volume)
-        p.mesh = mesh
+        p.body = Body(p.id, mesh, p.place, p.material, volume * p.density / 1000)
+        p.mesh = mesh = p.body.shape
         p.info = {
             "id": p.id,
             "label": p.label,
@@ -118,7 +128,6 @@ def prepare(d):
             "explode": p.explode,
             "printRot": p.print_rot,
             "note": p.note,
-            "motion": p.motion,
             "volume": volume,
             "solidGrams": volume * p.density / 1000 if p.weighed else None,
             "density": p.density,

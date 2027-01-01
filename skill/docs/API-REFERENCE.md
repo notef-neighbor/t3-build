@@ -62,9 +62,11 @@ t3build look builds/gears --view front
 | Command | Options | MCP |
 | --- | --- | --- |
 | `build` | `--printer ID` `--set KEY=NUMBER` `--changes FILE\|TEXT` and more, see `build --help` | yes, `printer`, `set` |
-| `verify` | `--version` | yes, `version` defaults to the latest |
+| `verify` | `--version` `--process PROFILE` (`jlc3dp_8001_clear`, `jlc3dp_tpu95a`, `jlc3dp_pa12_sls`, `cnc_al6061`, or JSON path) | yes, `version` defaults to the latest |
+| `render` | `--shot iso\|front\|rear\|closeup\|exploded\|lineup` `--backend auto\|blender\|sculta` `--fast` `--material PART=MAT[:#RRGGBB]` `--focus ID` `--width` `--height` `--samples` `--background studio\|dark\|white` `--transparent` `-o FILE` | `t3build_render` (Cycles GPU + automatic Sculta fallback) |
+| `promote` | `--from sculta\|vNNN\|FILE.stl` `--part ID` `--force` | `t3build_promote` (archive prototype STL + scaffold parameterized CadQuery `design.py`) |
 | `preview-html` | `-o FILE` | yes, `output` |
-| `history`, `restore`, `inspect`, `printers`, `check-printers`, `import-printers`, `slice-check`, `selftest` | `COMMAND --help` | no |
+| `history`, `restore`, `inspect`, `printers`, `check-printers`, `import-printers`, `slice-check`, `selftest`, `--version` / `-V` | `COMMAND --help` | no |
 
 - `build --changes` takes a `changes.json` from the viewer, which is applied, or a sentence, which is only kept: as `changeNote` in the answer, as `note` in `history`, and in `versions/vNNN/note.txt`. A file name that does not exist is an error, not a sentence.
 - `interference.poses` of a robot has `checked` (number of poses), `names`, and `overlaps` as `{"pose","a","b","volumeMm3"}` for parts that share more than 1 mm³ in a pose of `d.pose`. Each is a sentence in `printWarnings` too and does not stop the build. Links that a joint, a coupling or a closed loop connects are left out, the same as in the simulation. `checked: 0` with a warning means that the poses could not be computed, for example without MuJoCo.
@@ -74,7 +76,7 @@ t3build look builds/gears --view front
 | Command | Options | MCP |
 | --- | --- | --- |
 | `physics` | `--mode drop\|stability\|push\|mechanism\|contact-trial` `--height MM` `--tilt DEG` `--force FX FY FZ` `--part ID` `--duration S` `--friction` `--assembled`; for `mechanism`: one of `--flick` `--torque` `--rpm`, and `--free-base`; for `contact-trial`: [below](#contact-trial); `--collision auto\|sdf\|hull` | yes, `free_base`, `collision` |
-| `section` | `--plane XY\|YZ\|XZ` `--offset MM` `--normal NX NY NZ` `--origin X Y Z` `--part ID` (repeatable) `--include-reference` `-o FILE.json` `--svg FILE.svg` | `t3build_section`, see [below](#cross-section) |
+| `section` | `--plane XY\|YZ\|XZ` `--offset MM` `--normal NX NY NZ` `--origin X Y Z` `--part ID` (repeatable) `--include-reference` `--include-keepouts` / `--no-include-keepouts` `-o FILE.json` `--svg FILE.svg` | `t3build_section`, see [below](#cross-section) |
 | `trajectory` | `--file FILE.json` (required) `--source LABEL` `--notes TEXT` | `t3build_trajectory`, see [below](#external-trajectory) |
 | `video` | `--source auto\|physics\|trajectory\|robot` `--out FILE.mp4` `--seconds S` `--fps N` `--width PX` `--height PX` `--view iso\|front\|side\|top\|orbit` | `t3build_video`, see [below](#video) |
 | `studio` | `--tab TAB` `--mode auto\|mechanism\|free` `--free-base` `--assembled` `--port` `--no-browser` `--stop` | yes, `tab`, `no_browser` defaults to true |
@@ -93,12 +95,12 @@ t3build physics builds/gears --mode mechanism --rpm 60 --duration 2
 
 #### Robots
 
-A design with `d.base` and `d.joint` is a robot. `t3build_robot_export` is one of 38 MCP tools.
+A design with `d.base` and `d.joint` is a robot. `t3build_robot_export` is one of 40 MCP tools.
 
 | Word in `design.py` | Meaning |
 | --- | --- |
 | `d.base(part, free=False)` | The part that carries the rest, fixed in space or free on the floor |
-| `d.joint(name, parent, child, kind="hinge", axis="z", at=(0,0,0), limits=None, motor=None, damping=0, frictionloss=0, armature=None, stiffness=0, springref=0)` | `kind`: `hinge`, `slide`, `ball`, `fixed`. `child` is one part or a list. `at` is a point on the axis, `limits` count from the assembled pose. `motor`: a preset, `dict(volts, stall_nm, rpm)`, or for a slide `dict(volts, stall_n, mm_s)`, or the data sheet, see below. `stiffness` in N·m/rad or N/m is a spring that pulls towards `springref` in degrees or mm, which may lie beyond the limits. `armature` is the rotor inertia at the output in kg·m² or kg: `None` estimates it for a motor, `0` adds none, for a rotor that is a part itself, such as a reaction wheel. Joints may close a loop |
+| `d.joint(name, parent, child, kind="hinge", axis="z", at=(0,0,0), limits=None, motor=None, damping=0, frictionloss=0, armature=None, stiffness=0, springref=0)` | `kind`: `hinge`, `slide`, `ball`, `fixed`. `child` is one part or a list. `at` is a point on the axis, `limits` count from the assembled pose. `motor`: a preset, `dict(volts, stall_nm, rpm)`, or for a slide `dict(volts, stall_n, mm_s)`, or the data sheet, see below. `stiffness` in N·m/rad or N/m is a spring that pulls towards `springref` in degrees or mm, which may lie beyond the limits; for a passive spring (`stiffness > 0` without a motor), also set `damping > 0` (e.g. `c_crit ≈ 2·sqrt(stiffness·I)`) so it settles instead of oscillating indefinitely. `armature` is the rotor inertia at the output in kg·m² or kg: `None` estimates it for a motor, `0` adds none, for a rotor that is a part itself, such as a reaction wheel. Joints may close a loop |
 | `motor=dict(volts, kt, r, gear=1, eff=1, rotor=None, i_peak=None, i_cont=None)` | Torque at the output `eff·gear·kt·I` with a current of at most `i_peak`, and `volts = I·r + gear·kt·ω`. `kt` in N·m/A (N/A on a slide), `r` in Ω, currents in A. `rotor` in kg·m² adds `gear²·rotor` to the joint: `0` adds none, `None` estimates it. Say either `rotor` or `armature` |
 | `d.world(gravity=(0, 0, -9.81))` | In m/s². Where nothing pulls down, a free robot floats and there is no floor |
 | `d.fix(a, b)` | One rigid piece |

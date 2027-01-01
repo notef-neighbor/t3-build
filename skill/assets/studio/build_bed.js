@@ -31,9 +31,13 @@ function partStyle(p) {
   if (activeTab === 'pcb') return boardStyle(p);
   if (p.layer && !layerOn[p.layer]) return null;
   const xray = shadeMode === 'xray' && activeTab !== 'try';
-  const style = { alpha: p.layer ? (p.layer === 'cut' ? 0.4 : p.layer === 'other' ? 0.25 : 0.55) : xray ? 0.38 : 1, boost: 0, ghost: Boolean(p.layer), terra: p.layer === 'cut' };
+  const style = p.layer === 'ref'
+    ? { alpha: xray ? 0.28 : 0.72, boost: -0.04, ghost: xray, terra: false }
+    : p.layer === 'keepout'
+    ? { alpha: 0.22, boost: 0.06, ghost: true, terra: Boolean(p.keepout?.violated) }
+    : { alpha: p.layer ? (p.layer === 'cut' ? 0.4 : p.layer === 'other' ? 0.25 : 0.55) : xray ? 0.38 : 1, boost: 0, ghost: Boolean(p.layer), terra: p.layer === 'cut' };
   if (activeTab === 'build' && buildMode === 'bed') {
-    if (p.process !== 'print') return null;
+    if (p.process !== 'print' && p.process !== 'fdm') return null;
     const step = buildSteps()[activeBuildStep], hot = printParts.filter(q => inStep(step, q));
     if (hot.length && hot.length < printParts.length) {
       style.terra = hot.includes(p);

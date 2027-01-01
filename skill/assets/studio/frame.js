@@ -377,7 +377,7 @@ function drawFrame(now) {
       gl.depthMask(true); gl.disable(gl.CULL_FACE);
       for (const item of partMeshes) {
         const p = item.part;
-        if (p.process !== 'print' || assemblyRole(p) !== null) continue;
+        if ((p.process !== 'print' && p.process !== 'fdm') || assemblyRole(p) !== null) continue;
         const km = knollSlotMap.get(p.id);
         if (!km) continue;
         gl.uniformMatrix4fv(U.model, false, km);

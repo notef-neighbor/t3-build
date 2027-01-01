@@ -7,12 +7,13 @@ import cadquery as cq
 import numpy as np
 
 from . import mesher
-from .geometry import as_manifold
+from .geometry import OVERLAP_THRESHOLD, as_manifold
 from .live import read_json, write_private
+from .scene import is_physical
 from .trace import Stage, condense, history
 
 STAGES = 24  # operations listed per part
-TOUCH = 1e-4  # mm³ of overlap that still counts as contact, as in the final build
+TOUCH = OVERLAP_THRESHOLD  # mm³ of overlap that still counts as contact, as in the final build
 
 
 def signature(stage):
@@ -71,6 +72,7 @@ class Recorder:
         self.before = state.get("parts", {})
         self.sent = state.get("sent", {})
         self.now = {}
+        self.parts = {}
         self.shapes = {}
         self.news = {"new": [], "changed": [], "same": [], "removed": []}
 
@@ -80,6 +82,7 @@ class Recorder:
     # Called by Design.part -------------------------------------------------------------------
 
     def part(self, part, source):
+        self.parts[part.id] = part
         stages = history(source)
         keys = [signature(s) for s in stages]
         # The registered solid is the authority. Only the way there comes from the chain.
@@ -128,8 +131,25 @@ class Recorder:
 
     # After the design ran --------------------------------------------------------------------
 
+    def _sync_part_flags(self):
+        """Sync locked/check_interference/keepout flags set on Part after Design.part() returns."""
+        for pid, part in self.parts.items():
+            if pid not in self.now:
+                continue
+            look = self.now[pid].setdefault("look", {})
+            for attr, key in (("locked", "locked"), ("check_interference", "checkInterference")):
+                if getattr(part, attr, False):
+                    look[key] = True
+                else:
+                    look.pop(key, None)
+            if getattr(part, "keepout", None) is not None:
+                look["keepout"] = True
+            else:
+                look.pop("keepout", None)
+
     def finish(self, complete=True):
         """Remember this run. After an error, parts that were never reached stay as they were."""
+        self._sync_part_flags()
         if complete:
             self.news["removed"] = [key for key in self.before if key not in self.now]
         else:
@@ -147,17 +167,33 @@ class Recorder:
         return self.shapes[key]
 
     def clashes(self):
-        """Overlapping volume between parts at rest."""
+        """Overlapping volume at rest: physical×physical, physical×checked_ref, and physical×keepout."""
         found = []
-        keys = [k for k, p in self.now.items() if p["look"]["process"] != "reference"]
-        for a, b in itertools.combinations(keys, 2):
+        physical = [k for k, p in self.now.items() if is_physical(p["look"])]
+        checked_refs = [
+            k
+            for k, p in self.now.items()
+            if not is_physical(p["look"])
+            and p["look"].get("checkInterference")
+            and not p["look"].get("keepout")
+        ]
+        keepouts = [k for k, p in self.now.items() if p["look"].get("keepout")]
+        pairs = [
+            *((a, b, False) for a, b in itertools.combinations(physical, 2)),
+            *((a, b, False) for a, b in itertools.product(physical, checked_refs)),
+            *((a, b, True) for a, b in itertools.product(physical, keepouts)),
+        ]
+        for a, b, is_ko in pairs:
             low = np.maximum(self.now[a]["bounds"][0], self.now[b]["bounds"][0])
             high = np.minimum(self.now[a]["bounds"][1], self.now[b]["bounds"][1])
             if (high - low < 1e-6).any() or not self.solid(a) or not self.solid(b):
                 continue
             common = self.solid(a) ^ self.solid(b)
             if common.volume() > TOUCH:
-                found.append(self.locate(a, b, common.volume(), common))
+                entry = self.locate(a, b, common.volume(), common)
+                if is_ko:
+                    entry["keepout"] = True
+                found.append(entry)
         return sorted(found, key=lambda c: -c["mm3"])
 
     def locate(self, a, b, volume, common):
@@ -182,6 +218,7 @@ class Trial(Recorder):
         self.cache = cache
 
     def part(self, part, source):
+        self.parts[part.id] = part
         last = Stage("trial", part.shape)
         key = signature(last)
         if key not in self.cache:
@@ -202,6 +239,7 @@ class Trial(Recorder):
         return self.cache[name][0]
 
     def finish(self, complete=True):
+        self._sync_part_flags()
         if complete:
             self.news["removed"] = [key for key in self.before if key not in self.now]
 

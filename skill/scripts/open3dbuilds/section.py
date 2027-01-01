@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from . import physics, scene as scene_loader
+from .scene import is_keepout, is_locked_ref, is_physical
 
 # Normal and the directions of u and v on the page.
 PLANES = {
@@ -93,7 +94,7 @@ def _motion(motion):
 
 def _part(p, origin, n, u, v):
     contours = _contours(p["mesh"], origin, n, u, v)
-    return dict(
+    out = dict(
         id=p["id"], label=p["label"], color=p["color"], process=p["process"], densityGCm3=p["density"],
         boundsMm=p["mesh"].bounds.tolist(),
         transform4x4=np.eye(4).tolist(),  # meshes are already in assembly coordinates
@@ -103,6 +104,11 @@ def _part(p, origin, n, u, v):
                              areaMm2=c.get("area"), hole=c.get("hole", False)) for c in contours],
         contours_3d_mm=[dict(points=c["space"].tolist(), closed=c["closed"]) for c in contours],
     )
+    if is_locked_ref(p):
+        out["locked"] = True
+    if is_keepout(p):
+        out["keepout"] = p["keepout"]
+    return out
 
 
 def _warnings(parts, meshes, origin, n):
@@ -130,9 +136,16 @@ def _svg(data):
     cut = data["plane"]
     title = f"{data['title']}: section {cut['name']} at [{', '.join(f'{v:g}' for v in cut['originMm'])}] mm"
     x, y = lo - 3 * em
+    def _legend_label(p):
+        if p.get("keepout"):
+            return f"{p['label']} (keepout)"
+        if p.get("locked"):
+            return f"{p['label']} (locked)"
+        return p["label"]
+
     # Letters are about 0.6 em wide, Chinese and Japanese ones a whole em.
     longest = max(sum(1 if ord(c) > 0x2E80 else .6 for c in label)
-                  for label in (title, *(p["label"] for p in named)))
+                  for label in (title, *(_legend_label(p) for p in named)))
     width = max(float(hi[0] - lo[0]) + 6 * em, (longest + 7) * em)
     height = float(hi[1] - lo[1]) + (9 + 1.5 * len(named)) * em
     scale = 900 / max(width, height)
@@ -158,8 +171,19 @@ def _svg(data):
         path = " ".join("M" + " L".join(f"{a:.4f},{-b:.4f}" for a, b in c["points"]) + (" Z" if c["closed"] else "")
                         for c in p["contours_2d_mm"])
         color = html.escape(p["color"])
-        out.append(f'<path id="{html.escape(p["id"])}" d="{path}" fill="{color}" fill-opacity="0.25" '
-                   f'fill-rule="evenodd" stroke="{color}" stroke-width="1.5" vector-effect="non-scaling-stroke"/>')
+        if p.get("keepout"):
+            out.append(
+                f'<path id="{html.escape(p["id"])}" data-role="keepout" d="{path}" fill="{color}" fill-opacity="0.12" '
+                f'fill-rule="evenodd" stroke="{color}" stroke-width="1.3" stroke-dasharray="5 3" vector-effect="non-scaling-stroke"/>'
+            )
+        elif p.get("locked"):
+            out.append(
+                f'<path id="{html.escape(p["id"])}" data-role="locked-ref" d="{path}" fill="{color}" fill-opacity="0.14" '
+                f'fill-rule="evenodd" stroke="{color}" stroke-width="1.2" vector-effect="non-scaling-stroke"/>'
+            )
+        else:
+            out.append(f'<path id="{html.escape(p["id"])}" d="{path}" fill="{color}" fill-opacity="0.25" '
+                       f'fill-rule="evenodd" stroke="{color}" stroke-width="1.5" vector-effect="non-scaling-stroke"/>')
     arm = 2 * em
     out += [line(-arm, 0, arm, 0, "#c33"), line(0, -arm, 0, arm, "#393"),
             text(arm * 1.1, em * .35, "u"), text(em * .3, -arm * 1.1, "v")]
@@ -172,7 +196,7 @@ def _svg(data):
         ty = row + (3.5 + 1.5 * i) * em
         out.append(f'<rect x="{left:.4f}" y="{ty - em * .8:.4f}" width="{em:.4f}" height="{em:.4f}" '
                    f'fill="{html.escape(p["color"])}"/>')
-        out.append(text(left + 1.5 * em, ty, p["label"]))
+        out.append(text(left + 1.5 * em, ty, _legend_label(p)))
     return "\n".join([*out, "</svg>"]) + "\n"
 
 
@@ -185,6 +209,7 @@ def export_section(
     offset_mm: float = 0.0,
     part_ids: list[str] | None = None,
     include_reference: bool = False,
+    include_keepouts: bool = True,
     output: Path | None = None,
     svg_output: Path | None = None,
 ) -> dict:
@@ -192,8 +217,8 @@ def export_section(
 
     The plane goes through origin_mm plus offset_mm along its normal. That point is (0, 0) of the
     2D contours. A closed contour does not repeat its first point. `areaMm2` of a contour is what it
-    encloses, `areaMm2` of a part is its material, without holes. Reference parts are left out
-    unless they are included or named.
+    encloses, `areaMm2` of a part is its material, without holes. Locked references and keepout
+    volumes are included by default; plain reference parts are left out unless included or named.
     """
     project = Path(project).resolve()
     name, n, u, v = _frame(plane, normal)
@@ -210,7 +235,14 @@ def export_section(
             raise ValueError(f"Unknown part: {', '.join(unknown)}. This project has: {', '.join(known)}")
         selected = [known[pid] for pid in dict.fromkeys(part_ids)]
     else:
-        selected = [p for p in scene["parts"] if include_reference or p["process"] != "reference"]
+        selected = [
+            p
+            for p in scene["parts"]
+            if is_physical(p)
+            or is_locked_ref(p)
+            or (include_keepouts and is_keepout(p))
+            or include_reference
+        ]
 
     parts = [_part(p, origin, n, u, v) for p in selected]
     data = dict(

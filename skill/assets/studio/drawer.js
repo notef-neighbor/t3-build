@@ -854,6 +854,22 @@ function fillDrawer(el) {
 
   // Editor -> Parts tree + Weight / Size + Joints
   const totalMass = DATA.parts.reduce((s, p) => s + (p.process === 'reference' ? 0 : p.mass_g), 0);
+  const keepoutById = new Map((DATA.keepoutChecks || []).map(k => [k.id, k]));
+  const partBadge = p => {
+    if (p.locked) {
+      const tip = [p.sourcePath, p.sourceSha256 ? p.sourceSha256.slice(0, 12) : ''].filter(Boolean).join(' · ');
+      return `<span class="pmat" title="${esc(tip || 'Locked external reference')}">🔒 ref</span>`;
+    }
+    if (p.keepout) {
+      const ko = keepoutById.get(p.id);
+      if (!ko) return `<span class="pmat">keepout</span>`;
+      const col = ko.ok ? '#4ade80' : '#f87171';
+      const txt = ko.kind === 'cone' && ko.vignettingPct != null ? `${ko.vignettingPct}%` : (ko.ok ? 'PASS' : 'FAIL');
+      const tip = `overlap ${ko.overlapMm3} mm³` + (ko.minClearanceMm != null ? ` · min ${ko.minClearanceMm} mm` : '');
+      return `<span class="pmat" style="color:${col}" title="${esc(tip)}">${esc(txt)}</span>`;
+    }
+    return `<span class="pmat">${esc(p.material)}</span>`;
+  };
   const partsHtml = DATA.parts.map(p => {
     const isOpen = openParts.has(p.id);
     const ops = (p.ops && p.ops.length)
@@ -865,7 +881,7 @@ function fillDrawer(el) {
           <span style="color:var(--c-muted);font-size:10px">${isOpen?'▾':'▸'}</span>
           <span class="swatch" style="background:${p.color}"></span>
           <span class="pname">${esc(p.label)}</span>
-          <span class="pmat">${esc(p.material)}</span>
+          ${partBadge(p)}
         </div>
         <div class="ops-list">${ops}</div>
       </div>`;

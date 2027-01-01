@@ -2,8 +2,8 @@
 let minB = [Infinity, Infinity, Infinity], maxB = [-Infinity, -Infinity, -Infinity];
 const NOTHING = { vao: null, count: 0 };
 const partMeshes = DATA.parts.map(p => {
-  // Cutouts are hidden at first and must not move the camera.
-  if (p.layer !== 'cut') { minB = minB.map((x, k) => Math.min(x, p.bounds[0][k])); maxB = maxB.map((x, k) => Math.max(x, p.bounds[1][k])); }
+  // Cutouts and keepout overlays must not move the default camera bounds.
+  if (!isOverlay(p)) { minB = minB.map((x, k) => Math.min(x, p.bounds[0][k])); maxB = maxB.map((x, k) => Math.max(x, p.bounds[1][k])); }
   return {
     part: p, gpu: NOTHING,
     edgesDark: p.ec ? buildEdgeVao(p.e, [0.10, 0.10, 0.09]) : null,

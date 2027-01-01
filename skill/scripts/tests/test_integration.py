@@ -158,7 +158,7 @@ class Tools(unittest.TestCase):
             self.assertEqual(engine.main(argv), {"ok": True, "parts": []})
             module.export_section.assert_called_once_with(
                 Path("/nowhere/demo").resolve(), plane="XZ", origin_mm=[-1e-05, 2, 3], normal=[-1e-05, 2, 3], offset_mm=-1e-05,
-                part_ids=["-x y", "lid"], include_reference=True, output=Path("-x y"), svg_output=Path("-x y"),
+                part_ids=["-x y", "lid"], include_reference=True, include_keepouts=True, output=Path("-x y"), svg_output=Path("-x y"),
             )
             module.export_section.return_value = {"ok": True, "output": "s.json", "parts": [
                 {"id": "lid", "areaMm2": 4.0, "contours_2d_mm": [{"points": [[0, 0]] * 500}], "contours_3d_mm": []}]}  # fmt: skip
@@ -166,7 +166,7 @@ class Tools(unittest.TestCase):
                              {"ok": True, "output": "s.json", "parts": [{"id": "lid", "areaMm2": 4.0, "contours": 1}]})  # fmt: skip
             module.export_section.assert_called_with(
                 Path("/nowhere/demo").resolve(), plane="XY", origin_mm=None, normal=None, offset_mm=0.0, part_ids=None,
-                include_reference=False, output=None, svg_output=None,
+                include_reference=False, include_keepouts=True, output=None, svg_output=None,
             )
 
     def test_trajectory_reaches_its_function(self):
@@ -261,7 +261,7 @@ class Tools(unittest.TestCase):
         self.assertEqual(answers[4]["result"], answers[3]["result"])
         names = {t["name"] for t in answers[1]["result"]["tools"]}
         self.assertEqual(len(names), len(mcp_server.TOOLS))
-        self.assertEqual(len(names), 38)
+        self.assertEqual(len(names), 40)
         self.assertLessEqual({"t3build_section", "t3build_trajectory", "t3build_report"}, names)
         self.assertEqual(answers[0]["result"]["serverInfo"]["version"], mcp_server.SERVER_INFO["version"])
         for group, keys in NEW.items():
@@ -276,7 +276,7 @@ class Tools(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(mcp_server.SERVER_INFO["version"], __version__)
         self.assertEqual(m.group(1), __version__)
-        self.assertEqual(__version__, "0.7.0")
+        self.assertEqual(__version__, "0.8.0")
 
     def test_skill_quickstart_builds_and_verifies(self):
         import re

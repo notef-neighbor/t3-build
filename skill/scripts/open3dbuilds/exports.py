@@ -16,14 +16,17 @@ import trimesh
 
 from .geometry import matrix
 from .plate_config import content_types, metadata
-from .scene import face_text
+from .scene import (
+    PROCESSES,
+    exports_stl,
+    face_text,
+    is_manufactured,
+    is_physical,
+    is_printable,
+    process_spec,
+)
 
-METHODS = {
-    "print": ("打印", "print"),
-    "cut": ("切割", "cut"),
-    "buy": ("采购", "buy"),
-    "reference": ("参照", "reference"),
-}
+METHODS = {key: spec.labels for key, spec in PROCESSES.items()}
 FILAMENTS = {"pla", "petg", "tpu", "abs", "asa", "nylon", "resin"}
 
 
@@ -146,7 +149,7 @@ def cut_template(path, p):
 def manufacturing(folder, d, beds):
     base = folder / "parts"
     base.mkdir()
-    products = [p for p in d.parts.values() if p.process != "reference"]
+    products = [p for p in d.parts.values() if is_physical(p)]
     scene = trimesh.Scene()
     asm = cq.Assembly(name="model")
     for p in products:
@@ -158,11 +161,11 @@ def manufacturing(folder, d, beds):
         scene.add_geometry(mesh, geom_name=p.id, node_name=p.id)
         if p.info["cad"]:
             asm.add(p.shape, name=p.id, color=cq.Color(*(i / 255 for i in color(p.color))))
-            if p.process != "buy":
+            if is_manufactured(p):
                 p.shape.exportStep(str(base / (p.id + ".step")))
-        if p.process == "cut":
+        if process_spec(p).export_cut_2d:
             cut_template(base / p.id, p)
-        if p.process == "print":
+        if exports_stl(p):
             m = p.mesh.copy().apply_transform(matrix(p.print_rot))
             m.apply_translation(-m.bounds[0])
             m.export(base / (p.id + ".stl"))
@@ -280,7 +283,7 @@ def documentation(folder, d, report):
             ]
         )
         for p in d.parts.values():
-            if p.process == "reference":
+            if not is_physical(p):
                 continue
             a = p.info
             setup = a.get("setup") or {}
@@ -288,7 +291,7 @@ def documentation(folder, d, report):
                 p.id,
                 p.label,
                 1,
-                t(*METHODS[p.process]),
+                t(*process_spec(p).labels),
                 p.material,
                 dim(a.get("stock", a["size"])),
                 "" if a["solidGrams"] is None else round(a["solidGrams"], 3),
@@ -311,16 +314,16 @@ def documentation(folder, d, report):
     lines.extend(f"- {s}" for s in d.notes)
     lines.append(t("## 零件与备料", "## Parts and material"))
     for p in d.parts.values():
-        if p.process != "reference":
+        if is_physical(p):
             a = p.info
-            facts = [t(*METHODS[p.process]), p.material, f"{dim(a.get('stock', a['size']))} mm"]
+            facts = [t(*process_spec(p).labels), p.material, f"{dim(a.get('stock', a['size']))} mm"]
             lines.append(
                 f"- **{p.label}** (`{p.id}`) × 1 · {' · '.join(filter(None, facts))}{gap}{p.note}"
             )
     lines.extend(f"- {s['label']}{gap}{s['qty']}".rstrip() for s in supplies)
     if report["beds"]:
         plates(lines, d, report, t)
-    if any(p.process == "cut" for p in d.parts.values()):
+    if any(process_spec(p).export_cut_2d for p in d.parts.values()):
         lines.append(t("## 下料", "## Cutting"))
         lines.append(
             t(
@@ -330,6 +333,15 @@ def documentation(folder, d, report):
                 "templates at actual size and measure the 50 mm calibration line first. Join pages by column "
                 "and row from the lower left. Neighbouring pages overlap by 10 mm, so align the crosses. "
                 "Check the sheet thickness before cutting.",
+            )
+        )
+    if any(p.process == "cnc" for p in d.parts.values()):
+        lines.append(t("## 机加工", "## Machining"))
+        lines.append(
+            t(
+                "把每个零件的 STEP 文件（毫米）连同材料交给加工方。内角半径、倒扣、螺纹、公差和表面处理都没有检查，请另行注明。",
+                "Give the workshop the STEP file of each part, in millimeters, and its material. Inner corner radii, undercuts, "
+                "threads, tolerances and finish were not checked, so state them yourself.",
             )
         )
     lines.append(t("## 制作与装配", "## Making and assembly"))
@@ -445,7 +457,7 @@ def plates(lines, d, report, t):
         )
     )
     lines.extend("- " + w for w in d.warnings)
-    count = len([p for p in d.parts.values() if p.process == "print"])
+    count = len([p for p in d.parts.values() if is_printable(p)])
     actual = len([p for p in d.parts.values() if p.info.get("bed")])
     if count != actual:
         lines.append(

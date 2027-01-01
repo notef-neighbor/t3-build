@@ -142,15 +142,16 @@ def doctor(*, offline: bool = False) -> dict:
 
     py = _engine_python(install=not offline)
     # Let the engine interpreter start while loading the independent CLI probes.
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         packages = pool.submit(_probe_engine_packages, py)
-        from . import circuit, easyeda, pcb_gen, sculta_bridge
+        from . import circuit, easyeda, pcb_gen, render, sculta_bridge
 
         sculta = pool.submit(sculta_bridge.status)
         spice = pool.submit(circuit.status)
         pcb = pool.submit(pcb_gen.status)
+        rend = pool.submit(render.status)
         ee = easyeda.status()
-        eng, sc, sp, pg = packages.result(), sculta.result(), spice.result(), pcb.result()
+        eng, sc, sp, pg, rd = packages.result(), sculta.result(), spice.result(), pcb.result(), rend.result()
     pkgs, drift = eng.get("packages") or {}, eng.get("drift") or []
 
     t3_bin = shutil.which("t3build") or (str(Path.home() / ".local/bin/t3build") if (Path.home() / ".local/bin/t3build").is_file() else None)
@@ -175,6 +176,14 @@ def doctor(*, offline: bool = False) -> dict:
             "rust": rustc_bin,
         },
         "sculta": {"ok": bool(sc.get("available")), "version": sc.get("version"), "binary": sc.get("path") or sc.get("binary")},
+        "render": {
+            "ok": bool(rd.get("ok")),
+            "primaryBackend": rd.get("primaryBackend"),
+            "blender": rd["blender"]["binary"],
+            "blenderVersion": rd["blender"]["version"],
+            "fallback": "sculta",
+            **({"installRecommendation": rd["installRecommendation"]} if rd.get("installRecommendation") else {}),
+        },
         "easyeda": {"ok": True, "state": ee.get("state"), "bridge": ee.get("bridge"), "note": "Optional — offline KiCad/EasyEDA/STEP import always works"},
     }
 
@@ -193,6 +202,8 @@ def doctor(*, offline: bool = False) -> dict:
         hint_parts.append("For Pure-Rust PCB generation: install Rust (`https://rustup.rs`) then run `t3build update pcb`.")
     if "sculta" in optional_missing:
         hint_parts.append("For Sculta renders/blueprints: re-run `install.sh` or install from `https://github.com/wrong-nebula/sculta/releases`.")
+    if rd.get("installRecommendation"):
+        hint_parts.append(f"For photorealistic Cycles studio renders: `{rd['installRecommendation']['command']}`.")
     if drift:
         hint_parts.append("To restore the locked engine packages: `t3build update mujoco`.")
     return {

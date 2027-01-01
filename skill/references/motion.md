@@ -109,8 +109,10 @@ def build(d):
     d.stress("arm", fixed="-x", loaded="+x", force=(0, 0, -10), size=4)
 ```
 
-- `force` is the total in N, `size` is the element size in mm. Stiffness comes from the `material` of the part. `material="steel"` tries another one, and `young` in MPa and `poisson` win over both.
+- `force` is the total in N, `size` is the element size in mm. Stiffness comes from the `material` of the part. `material="steel"` tries another one, and `young` in MPa and `poisson` win over both. Optional `preset="lanyard_pull"|"button_press"|"snap_deflect"` sets ergonomic default force & labels (explicit `force=` overrides).
+- Passive spring joints (`d.joint(..., stiffness=..., springref=...)` without a motor) oscillate indefinitely unless you also set positive `damping=` (rule of thumb: `c_crit ≈ 2·sqrt(stiffness·I)`).
 - `fixed` and `loaded` name the outermost flat faces: `-x +x -y +y -z +z`. To use only a piece, give a box: `["+z", [xmin, ymin, zmin], [xmax, ymax, zmax]]`. Any other surface is `dict(near=((x, y, z), radius))`, around a point, or `dict(touch="lid")`, where another part lies against this one. `normal="+z"` in either keeps only the faces that look that way.
+- Elastomers (such as TPU 95A) report `peakStrainPct` alongside stress: if linear strain exceeds the material's `linear_strain_limit_pct` (5% for TPU), the verdict honestly becomes `notEvaluated` (`large_strain_hyperelastic`) instead of faking a linear small-strain pass.
 - The result is the largest displacement and the stress in each element. Halve `size` and compare. If the displacement changes much, the mesh is too coarse. The peak stress at a sharp corner or at the support always grows and means little.
 - The studio compares the stress with the yield strength of the part's `material`. For a material that it does not know, it says so and gives no verdict. The names it knows are in `reason`.
 - It assumes a solid, even material that springs back. Layers, infill, screws, impact, buckling and creep are not in it. Printed parts can break at a fraction of the calculated load across the layers.

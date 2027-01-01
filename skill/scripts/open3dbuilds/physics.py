@@ -22,7 +22,7 @@ from commands import BY_WORDS
 from .answer import Say, japanese, join
 from .robot import ASSEMBLED, CompiledRobot, Joint, loose_graph, mechanism_graph, part_pose, robot_graph, spaced, surface, world_option
 from .robot import load_model as _compile_model
-from .scene import GRAVITY, Body, load, swept
+from .scene import GRAVITY, Body, is_keepout, is_physical, is_reference, load, swept
 
 
 # MuJoCo's log configuration is process-wide. Overlapping live and batch
@@ -95,7 +95,7 @@ def load_scene(project: Path) -> dict:
     """Read a single revision, including motions in assembly coordinates."""
     loaded = load(project)
     fields = ("id", "label", "color", "process", "density", "explode", "motion", "mesh")
-    parts = [{key: part[key] for key in (*fields, "mass_g", "collide", "weighed") if key in part} for part in loaded["parts"]]
+    parts = [{key: part[key] for key in (*fields, "mass_g", "collide", "weighed", "locked", "keepout") if key in part} for part in loaded["parts"]]
     robot = dict(robot=loaded["robot"]) if loaded["robot"] else {}
     unhandled = sorted({r.kind for r in loaded["relations"] if r.study is None and r.kind in ("load", "seam", "contact")})
     extra = dict(unhandled_relations=unhandled) if unhandled else {}
@@ -224,8 +224,8 @@ def describe_mechanism_links(scene: dict) -> dict:
     moving = {pid for link in links for pid in link["dynamic"]}
     return dict(
         driver=scene.get("driver"),
-        fixedParts=[p["id"] for p in scene["parts"] if p["process"] != "reference" and p["id"] not in moving],
-        referenceParts=[p["id"] for p in scene["parts"] if p["process"] == "reference"],
+        fixedParts=[p["id"] for p in scene["parts"] if is_physical(p) and p["id"] not in moving],
+        referenceParts=[p["id"] for p in scene["parts"] if is_reference(p) and not is_keepout(p)],
         joints=[dict(name=j["name"], part=j["part"], type=j["type"], unit=j["unit"], driver=j["driver"],
                      ratio=j["ratio"], **_joint_layout(j)) for j in joints],
     )
@@ -990,12 +990,12 @@ def _build_free(scene, tmp_dir=None, *, friction, assembled, height_mm, collisio
     import mujoco
 
     parts = scene["parts"]
-    dynamic = [p for p in parts if p["process"] != "reference"]
+    dynamic = [p for p in parts if is_physical(p)]
     if not dynamic:
         raise ValueError("No physical parts found to simulate")
     z = height_mm - min(float(p["mesh"].bounds[0, 2]) for p in dynamic)
     warnings = []
-    payload = [p["id"] for p in parts if p["process"] == "reference" and PAYLOAD_REF_RE.match(p["id"])]
+    payload = [p["id"] for p in parts if is_reference(p) and (is_keepout(p) or PAYLOAD_REF_RE.match(p["id"]))]
     solid = [p for p in parts if p["id"] not in payload]
     types = _collision_types(solid, collision, warnings,
                              meet=len(solid) > len(dynamic) or len(dynamic) > 1 and not assembled)
@@ -1004,7 +1004,7 @@ def _build_free(scene, tmp_dir=None, *, friction, assembled, height_mm, collisio
     groups = [dynamic] if assembled and len(dynamic) > 1 else [[p] for p in dynamic]
     robot = loose_graph(
         solid, [[p["id"] for p in group] for group in groups], lift_mm=z, shapes=types, geom=dict(rough, solref=solref),
-        static=[p["id"] for p in solid if p["process"] == "reference"], static_geom=rough, option=world_option(scene),
+        static=[p["id"] for p in solid if is_reference(p) and not is_keepout(p)], static_geom=rough, option=world_option(scene),
         floor=dict(rough, size="2 2 0.01", solref="0.01 0.8")).compile()
     model = robot.load(_compile_model)
     data = mujoco.MjData(model)
@@ -1054,9 +1054,9 @@ def _build_robot(scene, *, friction, collision=None, height_mm=0.):
     frames, bodies, riders = robot.frames(model), {}, {}
     for p in scene["parts"]:
         pid = p["id"]
-        if p["process"] != "reference":
+        if is_physical(p):
             bodies[pid] = frames[pid]
-        elif pid in frames or PAYLOAD_REF_RE.match(pid):
+        elif not is_keepout(p) and (pid in frames or PAYLOAD_REF_RE.match(pid)):
             near = robot.layout.of[pid].parts if pid in frames else [robot.base]
             riders.update({pid: other for other in near[::-1] if robot.graph.parts[other].inertial[0]})
     return _FreeModel(model, data, float(robot.graph.shift[2]) + height_mm, bodies, riders, list(robot.warnings), robot.shapes,
@@ -1079,6 +1079,7 @@ def robot_joints(sim) -> dict:
 
 
 FALLEN_DEG = 45.
+SUNK = .6  # a base below this share of its height in the pose has collapsed. Motors give way by a few percent, kneeling halves it
 CALM = dict(tilt=1., speed=15.)  # degrees from the final tilt and mm/s, below which a robot has recovered
 
 
@@ -1089,6 +1090,10 @@ class _StandLog:
         self.sim, self.force, self.window, self.rows = sim, force, window, []
         self.base = sim.bodies[sim.robot.base][0]
         self.moving = sorted({bid for bid, _ in sim.bodies.values()})
+        # The pose says how high the base stands. Where the run begins, such as in the air, says nothing about that.
+        posed = type(sim.data)(sim.model)
+        sim.robot.place(sim.model, posed, sim.pose)
+        self.height = float(posed.xipos[self.base, 2])
         self.effort = self.error = 0.
         self.coils = {j.name: j.motor["coil"] for j in sim.robot.motors if j.motor["coil"]}
         self.wound = [i for i, j in enumerate(sim.robot.motors) if j.motor["coil"]]
@@ -1111,7 +1116,7 @@ class _StandLog:
     def record(self, t, tilt, joints):
         data = self.sim.data
         speed = float(np.linalg.norm(data.cvel[self.moving, 3:6], axis=1).max()) * 1000
-        self.rows.append((t, tilt, speed, float(data.xipos[self.base, 2])))
+        self.rows.append((t, tilt, speed, float(data.xipos[self.base, 2]), _carried(self.sim.model, data)))
         driven = [j for j in joints.values() if "target" in j]
         self.effort = max([self.effort, *(abs(j["effort"]) for j in driven)])
         self.last_errors = {j: abs(v["q"] - v["target"]) for j, v in joints.items() if "target" in v}
@@ -1119,12 +1124,12 @@ class _StandLog:
 
     def report(self):
         robot, rows = self.sim.robot, np.array(self.rows)
-        t, tilt, speed, height = rows.T
+        t, tilt, speed, height, carried = rows.T
         stands = robot.footing == "floor"
-        # Kneeling down keeps the base upright, so its height counts too.
-        fell = bool(stands and (tilt.max() > FALLEN_DEG or height[-1] < .6 * height[0]))
+        # Kneeling down keeps the base upright, so its height relative to the pose counts too.
+        fell = bool(stands and (tilt.max() > FALLEN_DEG or height[-1] < SUNK * self.height))
         end = self.window[1] if any(self.force) else 0.
-        calm = (abs(tilt - tilt[-1]) < CALM["tilt"]) & (speed < CALM["speed"])
+        calm = (abs(tilt - tilt[-1]) < CALM["tilt"]) & (speed < CALM["speed"]) & ((carried > 0) | (not stands))
         restless = np.flatnonzero(~calm & (t >= end))
         rest = float(t[restless[-1] + 1] if len(restless) and restless[-1] + 1 < len(t) else end)
         recovered = bool(calm[-1] and not fell)
@@ -1145,6 +1150,28 @@ def _free_poses(free, scene):
             poses[p["id"]] = poses.get(free.riders.get(p["id"]), dict(
                 origin=[0., 0., free.z_shift_mm], quat=[1., 0., 0., 0.]))
     return poses
+
+
+def _undamped(sim) -> list:
+    """A sentence for each spring that still swings because nothing in the design takes its energy away."""
+    found = []
+    for joint in sim.robot.graph.joints.values():
+        if joint.stiffness and not (joint.damping or joint.frictionloss or joint.motor):
+            dof = sim.model.joint(joint.name).dofadr[0]
+            if abs(sim.data.qvel[dof]) > (.05 if joint.kind == "hinge" else .015):
+                unit = "N·m·s/rad" if joint.kind == "hinge" else "N·s/m"
+                enough = _significant(2 * math.sqrt(joint.stiffness / sim.model.dof_invweight0[dof]))
+                found.append(Say(
+                    f"{joint.name}: this spring has no damping, so it never comes to rest. If the real joint has some, state it with "
+                    f"d.joint(damping=). {enough:g} {unit} would be critical here.",
+                    f"{joint.name}: このばねには減衰が無いため、いつまでも止まりません。実物に減衰があれば d.joint(damping=) で指定してください。"
+                    f"ここでの臨界減衰は {enough:g} {unit} です。"))
+    return found
+
+
+def _carried(model, data) -> bool:
+    """Whether anything lies on the floor or on another thing that stands still. Without that, gravity has no rest to offer."""
+    return bool((model.geom_bodyid[data.contact.geom] == 0).any())
 
 
 def _contact_force(model, data, log=None):
@@ -1743,7 +1770,8 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         final_speed = max(
             float(np.linalg.norm(data.cvel[body_ids[pm["id"]], 3:6]) * 1000.0) for pm in dyn_meta
         )
-        settled = bool(not instability and final_speed < 15.0)
+        # In weak gravity a fall is slow too, so a slow thing is only at rest where something carries it.
+        settled = bool(not instability and final_speed < 15.0 and (not weighs or _carried(model, data)))
         if trial:
             key = "zoneRelativeSpeedMmS" if trial.zone_part else "finalSpeedMmS"
             speeds = [p[key] for t in trials for p in t["probes"]]
@@ -1754,6 +1782,10 @@ def simulate(project, *, mode="drop", height_mm=40.0, tilt_deg=0.0, force_n=(0, 
         # A trial asks what happens to the probes, so there only the solver can be unstable.
         stable = not instability if trial else bool(settled and (mechanism or not tipped))
 
+        if stand and not settled:
+            for hint in _undamped(sim):
+                warnings.append(hint)
+                scope["ja"][str(hint)] = hint.ja
         standing = stand and stand.report()
         if standing and standing.get("motorHeat"):
             for name, heat in standing["motorHeat"].items():

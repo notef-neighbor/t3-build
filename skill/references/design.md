@@ -55,10 +55,13 @@ def build(d):
 
 | Process | Use it for | Files |
 | --- | --- | --- |
-| `print` | Printed parts | STL per part, 3MF per plate, STEP |
+| `print` / `fdm` | FDM 3D-printed parts (`print` is the legacy alias for `fdm`) | STL per part, 3MF per plate, STEP |
+| `sla` | SLA resin prints (skips FDM bed layout & overhang warnings; FEA-eligible) | STL per part, STEP |
+| `sls` | SLS powder prints (skips FDM bed layout & overhang warnings; FEA-eligible) | STL per part, STEP |
+| `cnc` | CNC-machined parts (skips 3D-printer bed/overhang checks; FEA-eligible) | STEP |
 | `cut` | Sheet parts with one constant outline. After `print_rot` the sheet lies flat | A4 template at 1:1, SVG, DXF, STEP |
 | `buy` | Screws, bearings, magnets, tubes | Parts list. Counts in the collision check |
-| `reference` | The desk, phone or wall it must fit | Only visible. **Not** in the collision check, so add a clearance |
+| `reference` | Context parts (`d.part(..., process="reference")`), locked external CAD (`d.ref_part(..., locked=True)` — SHA-256 tamper-proof + automatic `0.0 mm³` interference), or unified 3D keepouts (`d.keepout`, `d.keepout_cone`, `d.keepout_sweep`, `d.keepout_plug`) | Visual / verification only; never exported to 3MF/STL/BOM |
 
 ## Checks
 

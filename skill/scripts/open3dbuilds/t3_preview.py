@@ -36,6 +36,7 @@ import base64
 import gzip
 import hashlib
 import html as html_lib
+import inspect
 import json
 import math
 import re
@@ -45,10 +46,10 @@ from pathlib import Path
 
 import numpy as np
 
-from . import __version__
+from . import __version__, materials
 from .pipeline import fingerprint, revision, saved_settings, unbuilt_source_edits, versions
 from .robot import robot_tree_summary
-from .scene import GRAVITY, Body, face_text, load as load_scene
+from .scene import GRAVITY, Body, face_text, is_keepout, is_locked_ref, load as load_scene
 from .stress import VERDICTS, WEAKER, pack_basis, pack_mesh, strength
 from .trajectory import load_trajectory
 
@@ -78,20 +79,23 @@ def _count(number: int, noun: str) -> str:
     return f"{number} {noun}{'' if number == 1 else 's'}"
 
 
-CUT_FILES = (
-    ("dxf", "Cut Profile", "Outline for a laser cutter or CNC in mm, without kerf allowance"),
-    ("svg", "Cut Profile", "Outline in real size for a laser cutter or drawing program, without kerf allowance"),
-    ("pdf", "Cut Sheet", "Paper template in real size on A4. Print it at 100%"),
-)
+SHOP_FILES = {
+    "cnc": (("step", "Machining Model", "Exact solid in mm for a mill, a lathe or a CNC service"),),
+    "cut": (
+        ("dxf", "Cut Profile", "Outline for a laser cutter or CNC in mm, without kerf allowance"),
+        ("svg", "Cut Profile", "Outline in real size for a laser cutter or drawing program, without kerf allowance"),
+        ("pdf", "Cut Sheet", "Paper template in real size on A4. Print it at 100%"),
+    ),
+}
 
 
 def _cut_downloads(files_dir: Path, parts) -> list[dict]:
-    """The files of every sheet part, next to each other so that the page can show one row per part."""
-    cut = [p for p in parts if p.get("process") == "cut"]
+    """The files of every cut or machined part, next to each other so that the page can show one row per part."""
+    cut = [p for p in parts if p.get("process") in SHOP_FILES]
     found = []
     for p in cut:
         name = "" if len(cut) == 1 else f" · {p.get('label') or p['id']}"
-        for ext, label, desc in CUT_FILES:
+        for ext, label, desc in SHOP_FILES[p["process"]]:
             rel = f"parts/{p['id']}.{ext}"
             if (files_dir / rel).is_file():
                 found.append({
@@ -364,10 +368,22 @@ def _rounded(values, digits=2):
     return [round(float(x), digits) for x in values]
 
 
-def _shown_part(info: dict, ops: list, max_faces: int = PART_FACES) -> dict:
+def _shown_part(info: dict, ops: list, max_faces: int = PART_FACES, violated_keepouts: set[str] | None = None) -> dict:
     mesh, grams = info["mesh"], info.get("solidGrams")
     if grams is None:
         grams = float(info.get("volume", 0.0)) / 1000 * info["density"]
+    extra = {}
+    if is_locked_ref(info):
+        extra["locked"] = True
+        if info.get("sourcePath"):
+            extra["sourcePath"] = info["sourcePath"]
+        if info.get("sourceSha256"):
+            extra["sourceSha256"] = info["sourceSha256"]
+    if is_keepout(info):
+        ko = dict(info["keepout"])
+        if violated_keepouts and info["id"] in violated_keepouts:
+            ko["violated"] = True
+        extra["keepout"] = ko
     return {
         **{key: info[key] for key in ("id", "label", "color", "process", "material", "motion")},
         **{key: info.get(key) for key in ("bed", "placement")},
@@ -375,6 +391,7 @@ def _shown_part(info: dict, ops: list, max_faces: int = PART_FACES) -> dict:
         "explode": _rounded(info["explode"], 1),
         "note": info.get("note", ""),
         "ops": ops[-12:],
+        **extra,
         **_rigid_body_props(info),
         **_pack_mesh_b64(mesh.vertices, mesh.faces, max_faces),
     }
@@ -397,7 +414,37 @@ def _shown_study(index: int, study: dict, field: Path, part: dict) -> dict:
     vertices, faces = np.asarray(npz["vertices"], np.float32)[used], inv.reshape(-1, 3).astype(np.uint32)
     edges = _extract_crease_edges(vertices, faces, angle_deg=30.0)
     material = study.get("material") or part["material"]
-    judged = strength(material, study["peak"], study["p95"])
+    young = study.get("young")
+    if "young" in inspect.signature(strength).parameters:
+        judged = strength(material, study["peak"], study["p95"], young=young)
+    else:
+        judged = strength(material, study["peak"], study["p95"])
+    mat_info = materials.find(material)
+    lin_limit = study.get("linearStrainLimitPct")
+    if lin_limit is None and mat_info is not None:
+        lin_limit = mat_info.linear_strain_limit_pct
+    if lin_limit is None:
+        lin_limit = 5.0
+    peak_strain = study.get("peakStrainPct")
+    if peak_strain is None and young and young > 0:
+        peak_strain = round(100.0 * float(study["peak"]) / float(young), 3)
+    if judged.get("verdict") != "weak" and peak_strain is not None and peak_strain > lin_limit:
+        reason_en = (
+            study.get("reason")
+            or f"Peak linear strain ({peak_strain:.1f}%) exceeds the {lin_limit:g}% small-strain validity limit. Large-deformation / hyperelastic strength is not evaluated."
+        )
+        reason_ja = (
+            f"最大ひずみ（{peak_strain:.1f}%）が微小変形仮定の上限（{lin_limit:g}%）を超えています。大変形・超弾性域の強度は未評価です。"
+        )
+        judged = {
+            **judged,
+            "verdict": "notEvaluated",
+            "verdictText": VERDICTS["notEvaluated"],
+            "safetyFactor": None,
+            "filteredSafetyFactor": None,
+            "reason": reason_en,
+            "ja": {**(judged.get("ja") or {}), str(VERDICTS["notEvaluated"]): VERDICTS["notEvaluated"].ja, str(reason_en): reason_ja},
+        }
     if "q" in npz and "loadOriginMm" in study:
         # A version of 0.6.0 has the stress per tetrahedron and no `unitStress`.
         basis = pack_basis(npz["q"], npz["unitDisp"], unit_stress=npz.get("unitStress"))
@@ -411,6 +458,12 @@ def _shown_study(index: int, study: dict, field: Path, part: dict) -> dict:
             "fi": 2 if use_u16 else 4,
             "sb": _b64(stress.ravel(), "<f4"),
         }
+    if judged.get("verdict") == "notEvaluated":
+        lists["yieldLoadKg"] = None
+        lists["yieldText"] = ""
+    strain_regime = study.get("strainRegime") or (
+        "large_strain" if peak_strain is not None and peak_strain > lin_limit else "small_strain"
+    )
     return {
         "id": f"study-{index}",
         "label": study.get("label", f"Stress {index}"),
@@ -422,6 +475,9 @@ def _shown_study(index: int, study: dict, field: Path, part: dict) -> dict:
         "peak": round(study["peak"], 2),
         "surfacePeak": round(float(stress.max()), 2),
         "p95": round(study["p95"], 2),
+        "peakStrainPct": peak_strain,
+        "linearStrainLimitPct": lin_limit,
+        "strainRegime": strain_regime,
         "fixedFace": face_text(study.get("fixed", "")),
         "loadedFace": face_text(study.get("loaded", "")),
         "displacement": round(study.get("displacement", 0.0), 3),
@@ -482,8 +538,13 @@ def _collect_scene_data(project: Path, live_server: bool = False, **source):
     shown_design = _shown_design(project, shown_revision, source.get("force_source", False))
     last_phys = _last_physics(project / "try_physics.json")
     ext_traj = load_trajectory(project)
+    keepout_checks = list(report.get("keepoutChecks") or [])
+    violated_keepouts = {k["id"] for k in keepout_checks if not k.get("ok")}
     budgets = _display_budgets([len(info["mesh"].faces) for info in loaded["parts"]])
-    parts = {info["id"]: _shown_part(info, live_ops.get(info["id"], []), most) for info, most in zip(loaded["parts"], budgets)}
+    parts = {
+        info["id"]: _shown_part(info, live_ops.get(info["id"], []), most, violated_keepouts)
+        for info, most in zip(loaded["parts"], budgets)
+    }
     studies, downloads = [], []
     if ver is not None:
         downloads = _downloads(ver, report, plate_hint(print_hints, print_warnings))
@@ -519,6 +580,7 @@ def _collect_scene_data(project: Path, live_server: bool = False, **source):
         "shopping": shopping_list(report.get("parts") or [*parts.values()], report.get("supplies", [])),
         "liveServer": live_server,
         "parts": [*parts.values()],
+        **({"keepoutChecks": keepout_checks} if keepout_checks else {}),
         "studies": studies,
         "verdicts": {key: {"en": str(say), "ja": say.ja} for key, say in VERDICTS.items()},
         "weakerFrom": WEAKER,

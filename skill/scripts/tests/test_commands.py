@@ -25,9 +25,9 @@ PROJECT = "/tmp/a project"
 class Table(unittest.TestCase):
     def test_mcp_contract(self):
         tools = [c.mcp() for c in commands.BY_TOOL.values()]
-        self.assertEqual(len(tools), 38)
+        self.assertEqual(len(tools), 40)
         digest = hashlib.sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest()[:16]
-        self.assertEqual(digest, "7526e5ca95d7754d", "The MCP contract changed. If that is on purpose, put the new digest here")
+        self.assertEqual(digest, "dc173acd2d2d0c5f", "The MCP contract changed. If that is on purpose, put the new digest here")
 
     def test_options_are_defined_only_here(self):
         users = [f.name for f in sorted([*SCRIPTS.glob("*.py"), *SCRIPTS.glob("open3dbuilds/*.py")])
@@ -63,7 +63,7 @@ class Table(unittest.TestCase):
                         self.assertEqual(list(has) if isinstance(has, tuple) else has, wants)
 
     def test_choices_are_those_of_the_modules(self):
-        from open3dbuilds import circuit, firmware, look, pcb_gen, sculta_bridge
+        from open3dbuilds import circuit, firmware, look, pcb_gen, render, sculta_bridge
 
         def choices(words, name):
             p = commands.BY_WORDS[words].offered[name]
@@ -74,6 +74,36 @@ class Table(unittest.TestCase):
         self.assertEqual(choices("firmware step", "btn"), set(firmware.BUTTONS))
         self.assertEqual(choices("look", "view"), set(look.VIEWS))
         self.assertEqual(choices("sculta render", "view"), set(sculta_bridge.VIEWS))
+        self.assertEqual(choices("render", "shot"), set(render.SHOTS))
+        self.assertEqual(choices("render", "backend"), set(render.BACKENDS))
+        self.assertEqual(choices("render", "background"), set(render.BACKGROUNDS))
+
+    def test_version_flag_and_switch_false_mcp_forwarding(self):
+        from open3dbuilds import __version__
+
+        for flag in ("--version", "-V"):
+            done = subprocess.run([sys.executable, "-S", "-B", str(SCRIPTS / "cli.py"), flag],
+                                  capture_output=True, text=True, timeout=15)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(done.stdout.strip(), f"t3build {__version__}")
+
+        # MCP switch with default=True MUST emit --no-<flag> when False is passed.
+        sec = commands.BY_WORDS["section"]
+        argv = sec.argv({"project": PROJECT, "include_keepouts": False})
+        self.assertIn("--no-include-keepouts", argv)
+        parsed = commands.parse(argv)
+        self.assertFalse(parsed.include_keepouts)
+
+        # verify --process, render, and promote parse cleanly via both CLI and MCP argv.
+        ver = commands.BY_WORDS["verify"]
+        v_args = commands.parse(ver.argv({"project": PROJECT, "process": "jlc3dp_8001_clear"}))
+        self.assertEqual(v_args.process, "jlc3dp_8001_clear")
+        ren = commands.BY_WORDS["render"]
+        r_args = commands.parse(ren.argv({"project": PROJECT, "shot": "lineup", "fast": True}))
+        self.assertEqual((r_args.shot, r_args.fast), ("lineup", True))
+        pro = commands.BY_WORDS["promote"]
+        p_args = commands.parse(pro.argv({"project": PROJECT, "source": "v001", "force": True}))
+        self.assertEqual((p_args.from_, p_args.force) if hasattr(p_args, "from_") else (getattr(p_args, "from"), p_args.force), ("v001", True))
 
     def test_one_friction(self):
         from open3dbuilds import live_physics
@@ -140,7 +170,7 @@ class Table(unittest.TestCase):
                               timeout=30)
         first, tools, ping, unknown = map(json.loads, done.stdout.splitlines())
         self.assertIn("tools", first["result"]["capabilities"])
-        self.assertEqual(len(tools["result"]["tools"]), 38)
+        self.assertEqual(len(tools["result"]["tools"]), 40)
         self.assertEqual(ping["result"], {})
         self.assertEqual(unknown["error"]["code"], -32601)
 

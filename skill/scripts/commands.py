@@ -79,6 +79,8 @@ class P:
         if self.kind in ("bool", "switch"):
             if not isinstance(value, bool):  # The text "false" would count as true.
                 raise ValueError(f"Invalid {self.name}: expected true or false")
+            if self.kind == "switch" and not value:
+                return ["--no-" + self.flag.lstrip("-")]
             return [self.flag] * value
         if self.kind == "list":
             value = [value] if self.among and isinstance(value, str) else value
@@ -339,8 +341,39 @@ COMMANDS = [
       O("reset", "bool", "Start from design defaults"),
       O("changes", "str", "A changes.json from the viewer to apply, or one line on what changed, kept for `history`", note="note")),
     C("verify", "Reopen the published files and compare them with the design",
-      "Reopen exported STEP/STL/3MF files and verify integrity against the design.",
-      PROJECT, P("version", "str", "Optional version ID (e.g. 'v001')."), run="pipeline:verify"),
+      "Reopen exported STEP/STL/3MF files, verify locked reference SHA-256 and keepout invariants, and optionally run a declarative DFM process audit.",
+      PROJECT, P("version", "str", "Optional version ID (e.g. 'v001')."),
+      P("process", "str", "Optional DFM process profile (e.g. jlc3dp_8001_clear, jlc3dp_tpu95a, jlc3dp_pa12_sls, cnc_al6061, or path to profile JSON)."),
+      run="pipeline:verify"),
+    C("render", "Render a studio PNG of the latest build (Blender Cycles GPU with automatic Sculta fallback)",
+      "Render a photorealistic studio PNG of the newest built version using local Blender Cycles "
+      "(Metal/OptiX/CUDA/HIP/CPU auto-detect) with physical optical materials from materials.py "
+      "(clear 8001 SLA refraction & volume absorption, matte fine-grain TPU 95A, frosted TPU, SLS PA12, anodized Al 6061). "
+      "Automatically falls back to Sculta (with honest limitations + OS install recommendation) when Blender is absent or --fast is set.",
+      PROJECT,
+      P("shot", ("iso", "front", "rear", "closeup", "exploded", "lineup"),
+        "Studio shot preset (default {default}). lineup renders colorway variants side-by-side if --material has commas, else a 3-angle sheet.",
+        default="iso"),
+      P("backend", ("auto", "blender", "sculta"),
+        "Render engine: auto uses Blender Cycles if installed, else Sculta fallback (default {default}).", default="auto"),
+      P("fast", "bool", "Use fast Sculta raster preview even if Blender is installed."),
+      P("out", "path", "Optional output PNG path (default <project>/render_<shot>.png).", also=("-o",)),
+      P("width", "int", "Image width in pixels (default {default}).", fill=1280, minimum=64, maximum=4096),
+      P("height", "int", "Image height in pixels (default {default}).", fill=960, minimum=64, maximum=4096),
+      P("samples", "int", "Cycles path-tracing samples (default {default}).", fill=48, minimum=8, maximum=512),
+      P("material", "list", "Override part material: PART=MAT[:#RRGGBB] or PART=M1,M2,M3 for --shot lineup.", arg="materials"),
+      P("focus", "str", "Optional part ID to frame tightly (especially with --shot closeup)."),
+      P("background", ("studio", "dark", "white"), "Studio cyclorama backdrop (default {default}).", default="studio"),
+      P("transparent", "bool", "Transparent RGBA background (omits studio cyclorama)."),
+      run="render:render"),
+    C("promote", "Promote a Sculta/SDF mesh prototype to a parameterized CadQuery design.py in the same project",
+      "Archive the approved Sculta or mesh prototype STL into inputs/promoted/ with SHA-256 and scaffold a parameterized "
+      "CadQuery B-Rep design.py with a locked prototype ghost overlay in the same project and version timeline.",
+      PROJECT,
+      P("source", "str", "Prototype source: 'sculta', a version ID (e.g. 'v001'), or a .stl file path.", flag="--from"),
+      P("part", "str", "Optional part ID to promote."),
+      P("force", "bool", "Overwrite a hand-edited design.py (keeps a timestamped backup)."),
+      run="sculta_bridge:promote_to_cadquery"),
     C("history", "List published versions", None, PROJECT, run="pipeline:summary"),
     C("restore", "Go back to a published version, or copy it to a new folder", None,
       PROJECT, P("version", flag="version", need=True), P("to", "path", "Copy it to this new folder")),
@@ -383,7 +416,7 @@ COMMANDS = [
       FREE_BASE("mechanism: let the base move instead of fixing it."),
       T("probe_shape", ("sphere", "box", "capsule"), "contact-trial: shape of the rigid probes (default {default}).", fill="sphere"),
       T("probe_size_mm", "numbers[1-3]", "contact-trial, in mm: sphere [diameter], box [edge] or [x, y, z], capsule [diameter] or "
-        "[diameter, length]. Default [2].", flag="--probe-size", fill=[2.0]),
+        "[diameter, length]. Sphere/capsule values are diameters (not radii). Default [2].", flag="--probe-size", fill=[2.0]),
       T("probe_positions_mm", "rows[3]", "contact-trial: center [x, y, z] of each probe at the start in mm. Recommended: pass explicit "
         "positions outside CAD solids (omitting places one on the floor below the moving parts, which may intersect a base).",
         flag="--probe-pos"),
@@ -442,6 +475,7 @@ COMMANDS = [
       P("origin_mm", "numbers[3]", "Point on the plane (default [0, 0, 0]).", flag="--origin"),
       P("parts", "list", "Cut only these part IDs.", flag="--part", arg="part_ids"),
       P("include_reference", "bool", "Also cut reference parts."),
+      P("include_keepouts", "switch", "Include 3D keepout volumes in the section (default true).", default=True),
       P("output", "path", "Optional JSON file path (default <project>/section.json).", also=("-o",)),
       P("svg_output", "path", "Optional SVG file path.", flag="--svg"),
       run="section:export_section"),
@@ -637,8 +671,15 @@ class Parser(argparse.ArgumentParser):
         raise SystemExit(f"{self.format_usage()}{self.prog}: error: {message}")
 
 
+def _version_text() -> str:
+    init = Path(__file__).resolve().parent / "open3dbuilds" / "__init__.py"
+    match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', init.read_text(encoding="utf-8")) if init.is_file() else None
+    return f"t3build {match.group(1) if match else 'unknown'}"
+
+
 def parse(argv, about=None):
     parser = Parser(prog="t3build", description=about, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-V", "--version", action="version", version=_version_text())
     top, parsers = parser.add_subparsers(dest="command", required=True, metavar="COMMAND"), {}
     for command in COMMANDS:
         first, _, second = command.words.partition(" ")

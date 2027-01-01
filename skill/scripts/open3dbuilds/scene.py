@@ -28,6 +28,83 @@ GROUND = "@world"  # "@" cannot start a part id, so a part may be called "world"
 GRAVITY = (0., 0., -9.81)  # m/s²
 
 
+# Manufacturing process taxonomy & shared part-role predicates ----------------------------------------
+
+
+@dataclass(frozen=True)
+class ProcessSpec:
+    """Capability model for a generic manufacturing process (zero vendor hardcoding)."""
+
+    canonical: str            # fdm | sla | sls | cnc | cut | buy | reference
+    manufactured: bool        # STEP export + FEA eligible + density warning
+    bed_layout: bool          # 3D-printer bed packing + 3MF plates + print_setup
+    overhang_check: bool      # FDM 45° overhang & floating-island check
+    export_stl: bool          # export parts/<id>.stl + verify STL volume
+    export_cut_2d: bool       # export DXF/SVG/PDF 2D cutting template
+    default_material: str     # default if material=None in d.part()
+    labels: tuple[str, str]   # (zh, en) for BOM / make.md
+
+
+PROCESSES: dict[str, ProcessSpec] = {
+    "print": ProcessSpec("fdm", True, True, True, True, False, "PLA", ("打印", "print")),
+    "fdm": ProcessSpec("fdm", True, True, True, True, False, "PLA", ("FDM 打印", "fdm")),
+    "sla": ProcessSpec("sla", True, False, False, True, False, "", ("SLA 光固化", "sla")),
+    "sls": ProcessSpec("sls", True, False, False, True, False, "", ("SLS 烧结", "sls")),
+    "cnc": ProcessSpec("cnc", True, False, False, False, False, "", ("CNC 机加工", "cnc")),
+    "cut": ProcessSpec("cut", True, False, False, False, True, "", ("切割", "cut")),
+    "buy": ProcessSpec("buy", False, False, False, False, False, "", ("采购", "buy")),
+    "reference": ProcessSpec("reference", False, False, False, False, False, "", ("参照", "reference")),
+}
+VALID_PROCESSES: tuple[str, ...] = tuple(PROCESSES)
+
+
+def _proc_name(item) -> str:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        return item.get("process", "print")
+    return getattr(item, "process", "print")
+
+
+def process_spec(item) -> ProcessSpec:
+    name = _proc_name(item)
+    if name not in PROCESSES:
+        raise ValueError(f"Unknown process {name!r}. Valid: {', '.join(VALID_PROCESSES)}")
+    return PROCESSES[name]
+
+
+def is_reference(item) -> bool:
+    return process_spec(item).canonical == "reference"
+
+
+def is_physical(item) -> bool:
+    return not is_reference(item)
+
+
+def is_manufactured(item) -> bool:
+    return process_spec(item).manufactured
+
+
+def is_printable(item) -> bool:
+    return process_spec(item).bed_layout
+
+
+def needs_overhang_check(item) -> bool:
+    return process_spec(item).overhang_check
+
+
+def exports_stl(item) -> bool:
+    return process_spec(item).export_stl
+
+
+def is_locked_ref(item) -> bool:
+    return bool(item.get("locked") if isinstance(item, dict) else getattr(item, "locked", False))
+
+
+def is_keepout(item) -> bool:
+    return bool(item.get("keepout") if isinstance(item, dict) else getattr(item, "keepout", None))
+
+
 # The words -------------------------------------------------------------------------------------------
 
 
@@ -36,14 +113,20 @@ def _closed(mesh):
     return bool(mesh.is_watertight and mesh.is_winding_consistent and mesh.volume)
 
 
-def _numbers(values, count, name):
-    try:
-        found = tuple(float(v) for v in values)
-    except (TypeError, ValueError):
+def numbers(values, count, name):
+    if isinstance(values, (str, bytes)):
         found = ()
+    else:
+        try:
+            found = tuple(math.nan if isinstance(v, (bool, str, bytes)) else float(v) for v in values)
+        except (TypeError, ValueError):
+            found = ()
     if len(found) != count or not all(map(math.isfinite, found)):
-        raise ValueError(f"{name} must be {count} finite numbers")
+        raise ValueError(f"{name} must be {'a finite number' if count == 1 else f'{count} finite numbers'}")
     return found
+
+
+_numbers = numbers
 
 
 def placement(place, name="place"):
@@ -82,18 +165,36 @@ class Body:
     place: np.ndarray | None = None  # 4 × 4. None: the rest shape is already in assembly coordinates
     material: str = ""
     mass: float | None = None  # None: by the density of the material
+    process: str = "print"
+    locked: bool = False
+    source_path: str | None = None
+    source_sha256: str | None = None
+    keepout: dict | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "place", placement(self.place, f"{self.id}: place"))
         if self.mass is None:
+            if not _closed(self.rest):
+                raise ValueError(f"{self.id}: an open surface has no volume to weigh. State its mass in g")
             object.__setattr__(self, "mass", weight(self.rest, materials.density(self.material)))
+        mass, = numbers([self.mass], 1, f"{self.id}: mass")
+        if mass <= 0:
+            raise ValueError(f"{self.id}: mass must be positive, in grams")
+        object.__setattr__(self, "mass", mass)
 
     @classmethod
     def of(cls, part):
         """A part of load(), whose mesh is in assembly coordinates."""
         mass = part.get("mass_g")
-        return cls(part["id"], part["mesh"], material=part.get("material") or "",
-                   mass=weight(part["mesh"], part["density"]) if mass is None else mass)
+        return cls(
+            part["id"], part["mesh"], material=part.get("material") or "",
+            mass=weight(part["mesh"], part["density"]) if mass is None else mass,
+            process=part.get("process", "print"),
+            locked=bool(part.get("locked", False)),
+            source_path=part.get("sourcePath"),
+            source_sha256=part.get("sourceSha256"),
+            keepout=part.get("keepout"),
+        )
 
     @cached_property
     def shape(self):
@@ -144,17 +245,22 @@ class Site:
     def __post_init__(self):
         for key in ("at", "normal", "x_axis"):
             if getattr(self, key) is not None:
-                object.__setattr__(self, key, _numbers(getattr(self, key), 3, f"{self.body}: {key}"))
+                vec = _numbers(getattr(self, key), 3, f"{self.body}: {key}")
+                if key in ("normal", "x_axis") and float(np.linalg.norm(vec)) < 1e-9:
+                    raise ValueError(f"{self.body}: {key} must not be zero")
+                object.__setattr__(self, key, vec)
         if sum(getattr(self, key) is not None for key in ("patch", "near", "touch")) > 1:
             raise ValueError(f"{self.body}: a place is bounded by corners, near= or touch=, not by several of them")
         if self.patch is not None:
+            if not isinstance(self.patch, (tuple, list)) or len(self.patch) != 2:
+                raise ValueError(f"{self.body}: patch must be two 3D corners")
             object.__setattr__(self, "patch", tuple(_numbers(corner, 3, f"{self.body}: a corner") for corner in self.patch))
         if self.near is not None:
-            point, radius = self.near if len(self.near) == 2 else (None, None)
-            radius, = _numbers([radius], 1, f"{self.body}: the radius of near=(point, radius)")
+            point, radius = self.near if isinstance(self.near, (tuple, list)) and len(self.near) == 2 else (None, None)
+            radius, = numbers([radius], 1, f"{self.body}: the radius of near=(point, radius)")
             if radius <= 0:
                 raise ValueError(f"{self.body}: the radius of near=(point, radius) must be positive")
-            object.__setattr__(self, "near", (_numbers(point, 3, f"{self.body}: the point of near=(point, radius)"), radius))
+            object.__setattr__(self, "near", (numbers(point, 3, f"{self.body}: the point of near=(point, radius)"), radius))
 
     def data(self):
         return {key: value for key, value in vars(self).items() if value is not None}
@@ -346,10 +452,19 @@ class Scene:
         shapes, meta, bodies = _rests(Path(files)), _stated(report), []
         for p in report["parts"]:
             rest, place = shapes[p["id"]]
-            mass = {**p, **meta.get(p["id"], {})}.get("mass_g")
+            pm = meta.get(p["id"], {})
+            merged = {**p, **pm}
+            mass = merged.get("mass_g")
             if mass is None and p.get("density"):
                 mass = weight(rest, p["density"])
-            bodies.append(Body(p["id"], rest, place, p.get("material") or "", mass))
+            bodies.append(Body(
+                p["id"], rest, place, p.get("material") or "", mass,
+                process=p.get("process", "print"),
+                locked=bool(merged.get("locked", False)),
+                source_path=merged.get("sourcePath"),
+                source_sha256=merged.get("sourceSha256"),
+                keepout=merged.get("keepout"),
+            ))
         return cls(bodies, **_understood(report))
 
 
@@ -424,7 +539,7 @@ def _before_scene_files(version: Path, parts):
 
 def _from_source(root, settings, *, physics):
     from .design import Design
-    from .geometry import prepare, spin_model
+    from .geometry import evaluate_keepouts, prepare, spin_model
 
     src = root / "design.py"
     if not src.is_file():
@@ -437,19 +552,22 @@ def _from_source(root, settings, *, physics):
             )
         raise ValueError(message)
 
-    d = Design(root, settings if settings is not None else saved_settings(root))
+    d = Design(root, settings if settings is not None else saved_settings(root), source_root=root)
     runpy.run_path(str(src))["build"](d)
     d.finish()
     prepare(d)
     if physics and d.driver:
         d.driver["spin"] = spin_model(d)
-    boxes = np.array([p.mesh.bounds for p in d.parts.values() if p.process != "reference"])
+    keepout_checks = evaluate_keepouts(d.parts)
+    boxes = np.array([p.mesh.bounds for p in d.parts.values() if is_physical(p)])
     report = dict(
         schema=SCHEMA, title=d.title, summary=d.summary, lang=d.language, driver=d.driver, params=d.params,
         steps=d.steps, supplies=d.supplies, notes=d.notes, checks=d.checks,
         printWarnings=getattr(d, "warnings", []), printHints=getattr(d, "print_hints", []),
         size=(boxes[:, 1].max(axis=0) - boxes[:, 0].min(axis=0)).tolist(),
-        parts=[p.info for p in d.parts.values()], **d.declared(),
+        parts=[p.info for p in d.parts.values()],
+        **({"keepoutChecks": keepout_checks} if keepout_checks else {}),
+        **d.declared(),
     )
     return report, {p.id: p.mesh for p in d.parts.values()}
 

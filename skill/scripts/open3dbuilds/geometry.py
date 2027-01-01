@@ -9,7 +9,7 @@ import numpy as np
 import trimesh
 
 from . import mesher
-from .scene import Body
+from .scene import Body, is_manufactured, is_physical, is_printable, is_reference
 
 BRIDGE = 10  # mm between two supports that a printer spans without trouble
 LEDGE = 1.2  # mm that may stick out over nothing, three lines of a common nozzle
@@ -17,6 +17,8 @@ VOLUME_ERROR = .02  # how far the mesh volume may be from the volume integral of
 # Two finenesses that agree this well have converged. An error of VOLUME_ERROR from coarse triangles would at least
 # double in a mesh twice as coarse, so .001 to .005 tells the two cases apart.
 CONVERGED = .002
+OVERLAP_THRESHOLD = 1e-4  # mm³
+GOLDEN_ANGLE = math.pi * (3.0 - math.sqrt(5.0))
 
 
 class Interference(ValueError):
@@ -85,8 +87,10 @@ def measure(p, tolerance, angle, mesh=None):
         raise ValueError(
             f"{p.id}: mesh must be finite, watertight, consistently wound and have positive volume"
         )
-    if mesh.body_count != 1:
+    if mesh.body_count != 1 and is_physical(p):
         raise ValueError(f"{p.id}: separate disconnected shells into individual parts")
+    if mesh.body_count < 1:
+        raise ValueError(f"{p.id}: mesh has no solid body")
     if not mesh.nondegenerate_faces(height=1e-9).all():
         raise ValueError(f"{p.id}: degenerate triangles, refine geometry or tessellation")
     as_manifold(mesh.vertices, mesh.faces)
@@ -115,7 +119,11 @@ def prepare(d):
             mesh, volume, center, delta = measured[p.rest]
             center = (p.place[:3, :3] @ center + p.place[:3, 3]).tolist()
         p.weigh(volume)
-        p.body = Body(p.id, mesh, p.place, p.material, volume * p.density / 1000)
+        p.body = Body(
+            p.id, mesh, p.place, p.material, volume * p.density / 1000,
+            process=p.process, locked=p.locked, source_path=p.source_path,
+            source_sha256=p.source_sha256, keepout=p.keepout,
+        )
         p.mesh = mesh = p.body.shape
         p.info = {
             "id": p.id,
@@ -139,7 +147,7 @@ def prepare(d):
             "watertight": bool(mesh.is_watertight),
             "meshVolumeError": float(delta),
         }
-    if all(p.process == "reference" for p in d.parts.values()):
+    if all(is_reference(p) for p in d.parts.values()):
         raise ValueError("Provide at least one physical part")
 
 
@@ -180,9 +188,14 @@ def spin_model(d):
 
 
 def inspect_motion(d, scene=None):
-    """Boolean volume on the actual tessellations. Skip reference context."""
-    ids = [p.id for p in d.parts.values() if p.process != "reference"]
-    pairs = list(itertools.combinations(ids, 2))
+    """Boolean volume on the actual tessellations. Checks physical×physical and physical×checked-reference."""
+    physical = [p.id for p in d.parts.values() if is_physical(p)]
+    checked_refs = [
+        p.id for p in d.parts.values()
+        if is_reference(p) and getattr(p, "check_interference", False) and not getattr(p, "keepout", None)
+    ]
+    ids = [*physical, *checked_refs]
+    pairs = list(itertools.combinations(physical, 2)) + list(itertools.product(physical, checked_refs))
     bodies = {k: as_manifold(d.parts[k].mesh.vertices, d.parts[k].mesh.faces) for k in ids}
     motions = scene.motions if scene else {k: p.motion for k, p in d.parts.items() if p.motion}
     samples = scene.samples if scene else d.samples if d.driver else 1
@@ -209,15 +222,399 @@ def inspect_motion(d, scene=None):
                 raise ValueError(f"Boolean failed for {k} × {j}, t={t:g}")
             v = max(0.0, common.volume())
             maxvol = max(v, maxvol)
-            if v > 1e-4:
+            if v > OVERLAP_THRESHOLD:
                 raise Interference(k, j, t, v, common)
-    return {
+    result = {
         "pairs": len(pairs),
         "samples": len(times),
         "comparisons": checks,
         "maxOverlap": maxvol,
-        "threshold": 1e-4,
+        "threshold": OVERLAP_THRESHOLD,
     }
+    if checked_refs:
+        result["checkedRefs"] = len(checked_refs)
+    return result
+
+
+# Shared rtree-free geometric primitives & unified keepout evaluator ---------------------------------
+
+
+def ray_triangles_distances(
+    origins: np.ndarray,
+    directions: np.ndarray,
+    triangles: np.ndarray,
+    *,
+    t_min: float = 1e-5,
+    t_max: float = 1e6,
+    exclude_faces: np.ndarray | None = None,
+    chunk_rays: int = 64,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy vectorized Möller–Trumbore ray-triangle nearest hit (zero rtree dependency).
+
+    Returns (best_dist[N], best_face[N]) with inf / -1 where no triangle is hit in (t_min, t_max].
+    """
+    orig_arr = np.asarray(origins, dtype=np.float64)
+    dir_arr = np.asarray(directions, dtype=np.float64)
+    if orig_arr.ndim == 1:
+        orig_arr = np.broadcast_to(orig_arr[None, :], dir_arr.shape).copy()
+    n = len(dir_arr)
+    best_dist = np.full(n, np.inf, dtype=np.float64)
+    best_face = np.full(n, -1, dtype=np.int64)
+    tris = np.asarray(triangles, dtype=np.float64)
+    if n == 0 or len(tris) == 0:
+        return best_dist, best_face
+
+    v0 = tris[:, 0, :]
+    e1 = tris[:, 1, :] - v0
+    e2 = tris[:, 2, :] - v0
+    tri_lo = tris.min(axis=1) - 1e-6
+    tri_hi = tris.max(axis=1) + 1e-6
+    eps = 1e-9
+
+    for start in range(0, n, chunk_rays):
+        end = min(start + chunk_rays, n)
+        orig = orig_arr[start:end]
+        dirs = dir_arr[start:end]
+        p_end = orig + t_max * dirs
+        seg_lo = np.minimum(orig, p_end)
+        seg_hi = np.maximum(orig, p_end)
+        batch_lo, batch_hi = seg_lo.min(axis=0), seg_hi.max(axis=0)
+        cand = np.flatnonzero(((tri_hi >= batch_lo) & (tri_lo <= batch_hi)).all(axis=1))
+        if not len(cand):
+            continue
+        c_lo, c_hi = tri_lo[cand], tri_hi[cand]
+
+        for r_local in range(end - start):
+            r_idx = start + r_local
+            o = orig[r_local]
+            d = dirs[r_local]
+            hit_box = ((c_hi >= seg_lo[r_local]) & (c_lo <= seg_hi[r_local])).all(axis=1)
+            if not hit_box.any():
+                continue
+            sub_idx = cand[hit_box]
+            if exclude_faces is not None:
+                ex = exclude_faces[r_idx]
+                keep = sub_idx != ex
+                if not keep.any():
+                    continue
+                sub_idx = sub_idx[keep]
+            sv0, se1, se2 = v0[sub_idx], e1[sub_idx], e2[sub_idx]
+            h = np.cross(d, se2)
+            a = np.einsum("ij,ij->i", se1, h)
+            valid = np.abs(a) > eps
+            if not valid.any():
+                continue
+            sub_idx, sv0, se1, se2, h, a = sub_idx[valid], sv0[valid], se1[valid], se2[valid], h[valid], a[valid]
+            inv_a = 1.0 / a
+            s = o - sv0
+            u = inv_a * np.einsum("ij,ij->i", s, h)
+            ok_u = (u >= -1e-6) & (u <= 1.0 + 1e-6)
+            if not ok_u.any():
+                continue
+            sub_idx, s, se1, se2, inv_a, u = sub_idx[ok_u], s[ok_u], se1[ok_u], se2[ok_u], inv_a[ok_u], u[ok_u]
+            q = np.cross(s, se1)
+            v = inv_a * (q @ d)
+            ok_v = (v >= -1e-6) & (u + v <= 1.0 + 1e-6)
+            if not ok_v.any():
+                continue
+            sub_idx, se2, q, inv_a = sub_idx[ok_v], se2[ok_v], q[ok_v], inv_a[ok_v]
+            t = inv_a * np.einsum("ij,ij->i", se2, q)
+            ok_t = (t > t_min) & (t <= t_max)
+            if not ok_t.any():
+                continue
+            t_hit = t[ok_t]
+            i_min = int(np.argmin(t_hit))
+            best_dist[r_idx] = float(t_hit[i_min])
+            best_face[r_idx] = int(sub_idx[ok_t][i_min])
+
+    return best_dist, best_face
+
+
+def _point_to_triangles_min_dist(points: np.ndarray, mesh: trimesh.Trimesh) -> float:
+    """Exact point-to-triangle min distance using scipy cKDTree + pure-NumPy projection (zero rtree)."""
+    from scipy.spatial import cKDTree
+
+    centers = mesh.triangles_center
+    tris = mesh.triangles
+    v_tree = cKDTree(mesh.vertices)
+    d_v, _ = v_tree.query(points, k=1)
+    best_upper = float(np.min(d_v))
+
+    tri_radii = np.linalg.norm(tris - centers[:, None, :], axis=2).max(axis=1)
+    max_r = float(tri_radii.max()) if len(tri_radii) else 0.0
+    c_tree = cKDTree(centers)
+    k = min(8, len(centers))
+    d_c, idx_c = c_tree.query(points, k=k)
+    if k == 1:
+        d_c, idx_c = d_c[:, None], idx_c[:, None]
+    cand_pts = np.flatnonzero(d_c[:, 0] <= best_upper + max_r + 1e-6)
+    if len(cand_pts) == 0:
+        return best_upper
+    if len(cand_pts) > 256:
+        cand_pts = cand_pts[np.argsort(d_c[cand_pts, 0])[:256]]
+    tri_idx = idx_c[cand_pts].ravel()
+    q_pts = np.repeat(points[cand_pts], k, axis=0)
+    closest = trimesh.triangles.closest_point(tris[tri_idx], q_pts)
+    dists = np.linalg.norm(closest - q_pts, axis=1)
+    return float(min(best_upper, float(dists.min())))
+
+
+def mesh_min_distance(
+    mesh_a: trimesh.Trimesh,
+    mesh_b: trimesh.Trimesh,
+    *,
+    search_length: float | None = None,
+) -> float:
+    """Exact minimum surface distance between two meshes in mm via manifold3d.min_gap (zero rtree).
+
+    Falls back to rtree-free cKDTree point-to-triangle distance only for non-manifold/open meshes.
+    """
+    if search_length is None:
+        lo = np.minimum(mesh_a.bounds[0], mesh_b.bounds[0])
+        hi = np.maximum(mesh_a.bounds[1], mesh_b.bounds[1])
+        search_length = float(np.linalg.norm(hi - lo)) + 1.0
+    try:
+        ma = as_manifold(mesh_a.vertices, mesh_a.faces)
+        mb = as_manifold(mesh_b.vertices, mesh_b.faces)
+        return float(ma.min_gap(mb, float(search_length)))
+    except ValueError:
+        pts_a = np.vstack([mesh_a.vertices, mesh_a.triangles_center])
+        pts_b = np.vstack([mesh_b.vertices, mesh_b.triangles_center])
+        return min(
+            _point_to_triangles_min_dist(pts_a, mesh_b),
+            _point_to_triangles_min_dist(pts_b, mesh_a),
+        )
+
+
+def _orthonormal_basis(axis) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    w = np.asarray(axis, dtype=np.float64)
+    w = w / np.linalg.norm(w)
+    ref = np.array([0.0, 0.0, 1.0]) if abs(w[2]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(ref, w)
+    u /= np.linalg.norm(u)
+    return u, np.cross(w, u), w
+
+
+def _compute_cone_vignetting(spec: dict, obstruction_mesh: trimesh.Trimesh, n_rays: int = 2048) -> dict:
+    """Deterministic equal-solid-angle Fibonacci ray-casting for optical FOV vignetting %."""
+    orig = np.asarray(spec["origin"], dtype=np.float64)
+    u, v, w = _orthonormal_basis(spec["axis"])
+    cos_max = math.cos(math.radians(float(spec["fovDeg"]) / 2.0))
+    range_mm = float(spec["rangeMm"])
+    offset_tol = float(spec.get("offsetTolMm", 0.0))
+    axial_tol = float(spec.get("axialTolMm", 0.0))
+    aperture_r = float(spec.get("apertureRadiusMm", 0.0))
+
+    idx = np.arange(n_rays, dtype=np.float64) + 0.5
+    cos_t = 1.0 - (idx / n_rays) * (1.0 - cos_max)
+    sin_t = np.sqrt(np.maximum(0.0, 1.0 - cos_t * cos_t))
+    phi = idx * GOLDEN_ANGLE
+    dirs = (
+        (sin_t * np.cos(phi))[:, None] * u[None, :]
+        + (sin_t * np.sin(phi))[:, None] * v[None, :]
+        + cos_t[:, None] * w[None, :]
+    )
+    tris = np.asarray(obstruction_mesh.triangles, dtype=np.float64)
+
+    nom_dist, _ = ray_triangles_distances(orig, dirs, tris, t_min=1e-5, t_max=range_mm, chunk_rays=128)
+    nom_pct = 100.0 * float(np.isfinite(nom_dist).mean())
+    worst_pct = nom_pct
+    worst_offset = [0.0, 0.0, 0.0]
+
+    eff_lat = offset_tol + aperture_r
+    offsets = []
+    if eff_lat > 1e-6:
+        for k in range(8):
+            ang = k * (math.tau / 8.0)
+            lat = eff_lat * (math.cos(ang) * u + math.sin(ang) * v)
+            offsets.append(lat)
+            if axial_tol > 1e-6:
+                offsets.append(lat - axial_tol * w)
+    elif axial_tol > 1e-6:
+        offsets.append(-axial_tol * w)
+
+    for off in offsets:
+        dist, _ = ray_triangles_distances(orig + off, dirs, tris, t_min=1e-5, t_max=range_mm + axial_tol, chunk_rays=128)
+        pct = 100.0 * float(np.isfinite(dist).mean())
+        if pct > worst_pct:
+            worst_pct = pct
+            worst_offset = [round(float(x), 4) for x in off]
+
+    return {
+        "vignettingPct": round(worst_pct, 3),
+        "nominalVignettingPct": round(nom_pct, 3),
+        "worstOffsetMm": worst_offset,
+    }
+
+
+def evaluate_keepouts(
+    parts,
+    manifolds=None,
+    *,
+    poses: list[tuple[str, dict[str, np.ndarray]]] | None = None,
+    scope: str | None = None,
+    clearance_slack: float = 0.0,
+) -> list[dict]:
+    """Unified keepout volume evaluator operating on either a Part dict (build) or Body list (verify).
+
+    Validates `against` / `ignore` strictly (no silent green passes on typos or self-targets),
+    supports rest pose, drive motion samples, and robot poses via `poses`, and uses exact
+    `manifold3d.min_gap()` for mesh clearances.
+    """
+    items = list(parts.values()) if isinstance(parts, dict) else list(parts)
+    by_id = {p.id: p for p in items}
+    keepout_items = [p for p in items if getattr(p, "keepout", None) is not None]
+    if not keepout_items:
+        return []
+    keepout_ids = {p.id for p in keepout_items}
+
+    def _mesh_of(obj):
+        return obj.mesh if hasattr(obj, "mesh") and obj.mesh is not None else obj.shape
+
+    def _cad_of(obj):
+        shape = getattr(obj, "shape", None)
+        return shape if hasattr(shape, "distance") and not isinstance(shape, trimesh.Trimesh) else None
+
+    # Strict validation of against / ignore before running any booleans (P1-3)
+    for kp in keepout_items:
+        spec = kp.keepout
+        if spec.get("against") is not None:
+            against = list(spec["against"])
+            if not against:
+                raise ValueError(f"{kp.id}: against must name at least one target part")
+            unknown = [pid for pid in against if pid not in by_id]
+            if unknown:
+                raise ValueError(f"{kp.id}: unknown part(s) in against: {', '.join(unknown)}")
+            bad_self = [pid for pid in against if pid == kp.id or pid in keepout_ids]
+            if bad_self:
+                raise ValueError(f"{kp.id}: against cannot target a keepout volume: {', '.join(bad_self)}")
+        if spec.get("ignore"):
+            unknown_ign = [pid for pid in spec["ignore"] if pid not in by_id]
+            if unknown_ign:
+                raise ValueError(f"{kp.id}: unknown part(s) in ignore: {', '.join(unknown_ign)}")
+
+    physical_ids = [p.id for p in items if is_physical(p)]
+    needed_ids = set(keepout_ids) | set(physical_ids)
+    for kp in keepout_items:
+        if kp.keepout.get("against"):
+            needed_ids.update(kp.keepout["against"])
+
+    manifolds = {} if manifolds is None else dict(manifolds)
+    for pid in needed_ids:
+        if pid not in manifolds and pid in by_id:
+            mesh = _mesh_of(by_id[pid])
+            manifolds[pid] = as_manifold(mesh.vertices, mesh.faces)
+
+    eval_poses = poses if poses else [("rest", {})]
+    eval_scope = scope or ("motion" if poses else "rest")
+
+    def _xform_manifold(pid, mat):
+        base = manifolds[pid]
+        if mat is None:
+            return base
+        m = np.asarray(mat, dtype=float)
+        return base.transform(m[:3, :])
+
+    def _xform_mesh(pid, mat):
+        mesh = _mesh_of(by_id[pid])
+        if mat is None:
+            return mesh
+        m4 = np.eye(4, dtype=float)
+        m = np.asarray(mat, dtype=float)
+        m4[: m.shape[0], : m.shape[1]] = m
+        return mesh.copy().apply_transform(m4)
+
+    results = []
+    for kp in keepout_items:
+        spec = kp.keepout
+        ignore = set(spec.get("ignore") or ())
+        targets = (
+            list(spec["against"])
+            if spec.get("against") is not None
+            else [pid for pid in physical_ids if pid not in ignore]
+        )
+        k_cad = _cad_of(kp)
+
+        worst_overlap = 0.0
+        worst_pose = None
+        worst_offenders: list[dict] = []
+        worst_offender_mats: list[tuple[str, np.ndarray | None]] = []
+        min_clearance = float("inf")
+
+        for pose_label, pose_mats in eval_poses:
+            k_mat = pose_mats.get(kp.id)
+            k_man = _xform_manifold(kp.id, k_mat)
+            k_box = np.array(k_man.bounding_box()).reshape(2, 3)
+
+            pose_overlap = 0.0
+            pose_offenders = []
+            pose_off_mats = []
+            for tid in targets:
+                t_obj = by_id[tid]
+                t_mat = pose_mats.get(tid)
+                t_man = _xform_manifold(tid, t_mat)
+                t_box = np.array(t_man.bounding_box()).reshape(2, 3)
+
+                ov_box = np.minimum(k_box[1], t_box[1]) - np.maximum(k_box[0], t_box[0])
+                vol = 0.0
+                if min(ov_box) >= 1e-6:
+                    common = k_man ^ t_man
+                    if common.status() != md.Error.NoError:
+                        raise ValueError(f"Keepout boolean failed for {kp.id} × {tid}")
+                    vol = max(0.0, float(common.volume()))
+                if vol > OVERLAP_THRESHOLD:
+                    pose_overlap += vol
+                    min_clearance = 0.0
+                    off = {"part": tid, "overlapMm3": round(vol, 4)}
+                    if pose_label != "rest":
+                        off["at"] = pose_label
+                    pose_offenders.append(off)
+                    pose_off_mats.append((tid, t_mat))
+                else:
+                    t_cad = _cad_of(t_obj)
+                    if k_mat is None and t_mat is None and k_cad is not None and t_cad is not None:
+                        dist = float(k_cad.distance(t_cad))
+                    else:
+                        lo = np.minimum(k_box[0], t_box[0])
+                        hi = np.maximum(k_box[1], t_box[1])
+                        search_len = float(np.linalg.norm(hi - lo)) + 1.0
+                        dist = float(k_man.min_gap(t_man, search_len))
+                    min_clearance = min(min_clearance, dist)
+
+            if pose_overlap > worst_overlap:
+                worst_overlap = pose_overlap
+                worst_pose = pose_label
+                worst_offenders = pose_offenders
+                worst_offender_mats = pose_off_mats
+
+        clearance_req = float(spec.get("clearanceMinMm", 0.0))
+        effective_slack = float(clearance_slack) if (clearance_slack > 0 and min_clearance > 0.0) else 0.0
+        ok = (worst_overlap <= OVERLAP_THRESHOLD) and (
+            clearance_req <= 0.0 or min_clearance >= clearance_req - effective_slack - 1e-5
+        )
+        entry = {
+            "id": kp.id,
+            "label": getattr(kp, "label", kp.id),
+            "kind": spec["kind"],
+            "ok": bool(ok),
+            "severity": spec.get("severity", "error"),
+            "scope": eval_scope,
+            "overlapMm3": round(worst_overlap, 4),
+            "minClearanceMm": None if not math.isfinite(min_clearance) else round(min_clearance, 4),
+            "clearanceMinMm": clearance_req,
+            "offsetTolMm": float(spec.get("offsetTolMm", 0.0)),
+            "offenders": worst_offenders,
+        }
+        if worst_pose and worst_pose != "rest":
+            entry["worstPose"] = worst_pose
+        if spec["kind"] == "cone":
+            if worst_overlap <= OVERLAP_THRESHOLD:
+                entry.update(vignettingPct=0.0, nominalVignettingPct=0.0, worstOffsetMm=[0.0, 0.0, 0.0])
+            else:
+                obstruct = trimesh.util.concatenate([_xform_mesh(tid, mat) for tid, mat in worst_offender_mats])
+                entry.update(_compute_cone_vignetting(spec, obstruct))
+        results.append(entry)
+    return results
 
 
 def split_spaces(spaces, x, y, w, h):
@@ -300,7 +697,8 @@ def pack(jobs, bed, gap, limit, blocks=(), reserve=0, margin=9):
                     break
             if choice is None:
                 raise ValueError(
-                    f"{p['id']}: {p['stock']} will not fit bed {bed} with {edge:g} mm margin and keep-outs"
+                    f"{p['id']}: {p['stock']} will not fit bed {bed} with {edge:g} mm margin and keep-outs. "
+                    'Turn it with print_rot, split it, or state process="cnc", "cut" or "buy" if nobody prints it'
                 )
             _, x, y, w, depth, rot = choice
             plates[index][2] = split_spaces(spaces, x, y, w, depth)
@@ -443,12 +841,12 @@ def lay_out(d):
     jobs = []
     ids = d.settings.get("printIds")
     for p in d.parts.values():
-        if p.process not in ("print", "cut"):
+        if not is_manufactured(p):
             continue
         pose = matrix(p.print_rot)
         posed = p.mesh.copy().apply_transform(pose)
         p.info["stock"] = posed.extents.tolist()
-        if p.process == "print":
+        if is_printable(p):
             pose[:3, 3] = -posed.bounds[0]
             p.info["pose"] = pose.tolist()
             defaults = d.printing.get(p.id)

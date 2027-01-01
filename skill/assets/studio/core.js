@@ -65,14 +65,25 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ESC[c]);
 const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)');
 
 // Reference layers, shared by every tab --------------------------------------------------------
-const LAYERS = [['pcb', 'PCB'], ['comp', 'Components'], ['port', 'Ports'], ['cut', 'Cutouts'], ['other', 'Other references']];
-const layerOn = { pcb: true, comp: true, port: true, cut: false, other: true };
+const LAYERS = [
+  ['ref', 'Locked refs'],
+  ['keepout', 'Keepouts'],
+  ['pcb', 'PCB'],
+  ['comp', 'Components'],
+  ['port', 'Ports'],
+  ['cut', 'Cutouts'],
+  ['other', 'Other references'],
+];
+const layerOn = { ref: true, keepout: true, pcb: true, comp: true, port: true, cut: false, other: true };
 function layerOf(p) {
+  if (p.keepout) return 'keepout';
+  if (p.locked) return 'ref';
   if (p.process !== 'reference') return null;
   if (p.id === 'pcb') return 'pcb';
   for (const k of ['comp', 'port', 'cut']) if (p.id.startsWith(k + '_')) return k;
   return 'other';
 }
+const isOverlay = p => p.layer === 'cut' || p.layer === 'keepout';
 for (const p of DATA.parts) {
   p.layer = layerOf(p);
   if (p.layer === 'cut') p.color = '#d97757';

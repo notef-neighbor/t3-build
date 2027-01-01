@@ -527,6 +527,7 @@ def preflight(jobs, settings, machine, t, *, parts=None):
 
 def fit_report(report, all_models=False):
     from .geometry import layout
+    from .scene import is_printable
 
     items = catalog()
     rows = []
@@ -536,7 +537,7 @@ def fit_report(report, all_models=False):
         jobs = [
             {**p, "plateColor": cfg.get("singleColor") or p["color"]}
             for p in report["parts"]
-            if p["process"] == "print" and (not cfg.get("printIds") or p["id"] in cfg["printIds"])
+            if is_printable(p) and (not cfg.get("printIds") or p["id"] in cfg["printIds"])
         ]
         if not jobs:
             raise ValueError("No printed parts")

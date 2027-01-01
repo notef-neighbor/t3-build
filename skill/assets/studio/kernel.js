@@ -57,7 +57,7 @@ globalThis.T3Kernel = (() => {
       for (const { v, f, layer, motion: m } of list) {
         const frames = m?.frames || [], moves = Boolean(m && (m.degrees || m.frames || (m.slide || []).some(x => x)));
         arg(moves, m?.pivot || [0, 0, 0], m?.axis || [0, 0, 1], m?.degrees || 0, m?.slide || [0, 0, 0]);
-        K.part_add(put('f32', v), v.length / 3, put('u32', f), Math.floor(f.length / 3), layer === 'cut' || layer === 'other' ? 2 : layer ? 1 : 0, put('f64', frames.flat()), frames.length);
+        K.part_add(put('f32', v), v.length / 3, put('u32', f), Math.floor(f.length / 3), layer === 'cut' || layer === 'other' || layer === 'keepout' ? 2 : layer ? 1 : 0, put('f64', frames.flat()), frames.length);
       }
     },
     // Millimeters of air at a place, over the whole motion, with or without the part that the hand holds (-1).

@@ -147,6 +147,14 @@ def unbuilt_source_edits(project) -> bool:
             return any(f.stat().st_mtime > path.stat().st_mtime for f in source_files(project))
         if fingerprint(project) != report["sourceHash"]:
             return True
+        meta = (report.get("robot") or report).get("partMeta", {})
+        for pm in meta.values():
+            if pm.get("locked") and pm.get("sourcePath") and pm.get("sourceSha256"):
+                src = Path(pm["sourcePath"])
+                if not src.is_absolute():
+                    src = (project / src).resolve()
+                if not src.is_file() or hashlib.sha256(src.read_bytes()).hexdigest() != pm["sourceSha256"]:
+                    return True
         # Colors and the printer do not change what physics and exports use.
         saved, built = saved_settings(project), report.get("settings", {})
         return bool(saved) and any(saved.get(key) != built.get(key) for key in ("params", "sketches"))
@@ -249,15 +257,70 @@ def check_poses(robot, t):
     ]
 
 
-def render(source, work, version, settings, parent, asked=()):
+def _motion_keepout_poses(motions: dict, samples: int, prefix: str = "") -> list[tuple[str, dict]]:
+    """Sample 4×4 transforms for moving parts along a drive or scenario."""
+    import numpy as np
+
+    from .geometry import at
+
+    times = {round(t, 14) for t in np.linspace(0, 1, max(1, samples))}
+    for m in motions.values():
+        times.update(round(f[0], 14) for f in m.get("frames", []))
+    out = []
+    for t in sorted(times):
+        label = f"{prefix}{t:.1%} stroke" if t or prefix else "rest"
+        mats = {k: at(m, t) for k, m in motions.items() if t and m}
+        out.append((label, mats))
+    return out
+
+
+def _robot_keepout_poses(robot) -> list[tuple[str, dict]]:
+    """Compute per-part 3×4 CAD-assembly-frame transforms for every named robot pose."""
+    import mujoco
+    import numpy as np
+
+    compiled = robot.compile()
+    model = compiled.load()
+    data0, data, frames = mujoco.MjData(model), mujoco.MjData(model), compiled.frames(model)
+    mujoco.mj_forward(model, data0)
+    rest = {
+        key: (data0.xmat[bid].reshape(3, 3).copy(), data0.xpos[bid] * 1000.0, np.asarray(origin, float))
+        for key, (bid, origin) in frames.items()
+    }
+    out = [("rest", {})]
+    for pose in robot.poses:
+        compiled.place(model, data, pose)
+        mats = {}
+        for key, (bid, _) in frames.items():
+            r0, p0, origin = rest[key]
+            turn = data.xmat[bid].reshape(3, 3) @ r0.T
+            shift = (data.xpos[bid] * 1000.0 - p0) + origin - turn @ origin
+            mats[key] = np.column_stack((turn, shift))
+        out.append((f"pose:{pose}", mats))
+    return out
+
+
+def _keepout_message(kc: dict) -> str:
+    extra = f", vignetting {kc['vignettingPct']:g}%" if "vignettingPct" in kc else ""
+    clr = (
+        f", min clearance {kc['minClearanceMm']:g} mm < {kc['clearanceMinMm']:g} mm"
+        if kc["minClearanceMm"] is not None and kc["clearanceMinMm"] > 0
+        else ""
+    )
+    where = f" at {kc['worstPose']}" if kc.get("worstPose") else ""
+    return f"Keepout violation ({kc['id']}{where}): overlap {kc['overlapMm3']:g} mm³{extra}{clr}"
+
+
+def render(source, work, version, settings, parent, asked=(), *, prev_report=None):
     import numpy as np
 
     from . import trace
     from . import scene as published
     from .design import Design
     from .exports import documentation, manufacturing
-    from .geometry import Interference, inspect_motion, lay_out, prepare, spin_model
+    from .geometry import Interference, evaluate_keepouts, inspect_motion, lay_out, prepare, spin_model
     from .recorder import Recorder
+    from .scene import is_manufactured, is_physical
 
     live = Live(source)
     recorder = None
@@ -278,7 +341,7 @@ def render(source, work, version, settings, parent, asked=()):
     snapshot = files / "source"
     copy_source(source, snapshot)
     key = fingerprint(snapshot)
-    d = Design(snapshot, settings, recorder)
+    d = Design(snapshot, settings, recorder, source_root=source)
     try:
         make = runpy.run_path(str(snapshot / "design.py")).get("build")
         if not callable(make):
@@ -299,6 +362,29 @@ def render(source, work, version, settings, parent, asked=()):
         robot = robot_graph({"parts": parts, "robot": d.assembly().robot, "gravity": d.gravity}, friction=0)
         robot.check()
     check = sweep()
+    keepout_poses, keepout_scope = None, "rest"
+    if d.driver or d.scenes:
+        keepout_poses = _motion_keepout_poses(
+            {k: p.motion for k, p in d.parts.items() if p.motion},
+            d.samples if d.driver else 1,
+        )
+        for sc in d.scenes:
+            keepout_poses.extend(_motion_keepout_poses(sc.motions, sc.samples, prefix=f"{sc.driver['label']} "))
+        keepout_scope = "motion"
+    elif robot and robot.poses:
+        try:
+            keepout_poses = _robot_keepout_poses(robot)
+            keepout_scope = "poses"
+        except (ImportError, ValueError):
+            keepout_poses, keepout_scope = None, "rest"
+    keepout_checks = evaluate_keepouts(d.parts, poses=keepout_poses, scope=keepout_scope)
+    keepout_warnings = []
+    for kc in keepout_checks:
+        if not kc["ok"]:
+            msg = _keepout_message(kc)
+            if kc.get("severity", "error") == "error":
+                raise ValueError(msg)
+            keepout_warnings.append(msg)
     scenes = []
     for scene in d.scenes:
         try:
@@ -309,7 +395,18 @@ def render(source, work, version, settings, parent, asked=()):
     if d.spin_settings:
         d.driver["spin"] = spin_model(d)
     beds = lay_out(d)
-    d.warnings += d.density_warnings()
+    d.warnings += d.density_warnings() + keepout_warnings
+    if prev_report:
+        prev_meta = (prev_report.get("robot") or prev_report).get("partMeta", {})
+        prev_ver = prev_report.get("version", "previous version")
+        for p in d.parts.values():
+            pm_prev = prev_meta.get(p.id, {})
+            if p.locked and pm_prev.get("locked") and pm_prev.get("sourceSha256") and p.source_sha256 != pm_prev["sourceSha256"]:
+                d.warnings.append(
+                    f"{p.id}: locked reference changed since {prev_ver} "
+                    f"({pm_prev['sourceSha256'][:12]} → {p.source_sha256[:12]}): {p.source_path}. "
+                    "Pass sha256= in d.ref_part() to hard-pin it."
+                )
     if robot and robot.poses:
         check["poses"], warnings = check_poses(robot, d.t)
         d.warnings += warnings
@@ -321,14 +418,25 @@ def render(source, work, version, settings, parent, asked=()):
 
         for i, case in enumerate(d.studies, 1):
             p = d.parts[case["id"]]
-            if not p.info["cad"] or p.process not in ("print", "cut"):
-                raise ValueError("FEA needs a manufactured CAD part")
-            outcome, data = solve(files / "parts" / (p.id + ".step"), {"material": p.material, **case}, p.info["volume"],
-                                  others={key: other.mesh for key, other in d.parts.items()})
+            if not p.info["cad"]:
+                raise ValueError(f"{p.id}: a strength study needs a CAD solid, and this part is a mesh")
+            with tempfile.TemporaryDirectory() as study_dir:  # the kit has no file of a bought or reference part
+                step_path = Path(study_dir) / "part.step"
+                p.shape.exportStep(str(step_path))
+                outcome, data = solve(step_path, {"material": p.material, **case}, p.info["volume"],
+                                      others={key: other.mesh for key, other in d.parts.items()})
             studies.append(outcome)
             np.savez_compressed(files / f"study-{i:02d}.npz", **data)
-    boxes = np.array([p.mesh.bounds for p in d.parts.values() if p.process != "reference"])
+    # Post-build zero-byte tamper guard on locked external references
+    for p in d.parts.values():
+        if p.locked and p.source_path and p.source_sha256:
+            resolved, _ = d._resolve_ref_path(p.source_path)
+            if hashlib.sha256(resolved.read_bytes()).hexdigest() != p.source_sha256:
+                raise ValueError(f"{p.id}: locked reference modified during build: {p.source_path}")
+    boxes = np.array([p.mesh.bounds for p in d.parts.values() if is_physical(p)])
     bounds = np.stack((boxes[:, 0].min(axis=0), boxes[:, 1].max(axis=0)))
+    promo_path = snapshot / "inputs" / "promoted" / "promotion.json"
+    promotion = read_json(promo_path) if promo_path.is_file() else None
     report = {
         "schema": published.SCHEMA,
         "engineVersion": __version__,
@@ -362,6 +470,8 @@ def render(source, work, version, settings, parent, asked=()):
         "tolerance": d.tolerance,
         "angle": d.angle,
         "parts": [p.info for p in d.parts.values()],
+        **({"keepoutChecks": keepout_checks} if keepout_checks else {}),
+        **({"promotion": promotion} if promotion else {}),
         **d.declared(),
     }
     documentation(files, d, report)
@@ -434,7 +544,7 @@ def build(project, patch=None, *, base=None, restore=None, reset=False):
             staging.mkdir()
             patch = patch or {}
             report = render(
-                project, staging, version, merge(settings, patch), parent, patch.get("params", ())
+                project, staging, version, merge(settings, patch), parent, patch.get("params", ()), prev_report=last or None
             )
             if (
                 before != fingerprint(project)
@@ -451,13 +561,14 @@ def build(project, patch=None, *, base=None, restore=None, reset=False):
         return report
 
 
-def verify(project, version=None):
-    """Checksums, package consistency, dimensional and volume round trips."""
+def verify(project, version=None, process=None):
+    """Checksums, package consistency, locked refs, independent keepout re-check, optional DFM profile audit."""
     import numpy as np
     import trimesh
 
+    from .geometry import evaluate_keepouts
     from .imports import read_shapes
-    from .scene import GEOMETRY, read
+    from .scene import GEOMETRY, Scene, _stated, exports_stl, is_physical, is_printable, read
 
     old = versions(project)
     v = next((p for p in reversed(old) if version in (None, p.name)), None)
@@ -465,7 +576,7 @@ def verify(project, version=None):
         raise ValueError("No such version")
     folder = v / "files"
     report = read_json(folder / "report.json")
-    parts = [p for p in report["parts"] if p["process"] != "reference"]
+    parts = [p for p in report["parts"] if is_physical(p)]
 
     def need(ok, msg):
         if not ok:
@@ -504,7 +615,7 @@ def verify(project, version=None):
                 body.isValid() and np.isclose(body.Volume(), p["volume"], rtol=2e-5, atol=0.001),
                 p["id"] + " STEP",
             )
-        if p["process"] == "print":
+        if exports_stl(p):
             m = trimesh.load_mesh(str(path) + ".stl")
             need(
                 m.is_volume
@@ -627,7 +738,7 @@ def verify(project, version=None):
     ids = report["settings"].get("printIds")
     need(
         {p["id"] for p in parts if p.get("bed")}
-        == {p["id"] for p in parts if p["process"] == "print" and (ids is None or p["id"] in ids)},
+        == {p["id"] for p in parts if is_printable(p) and (ids is None or p["id"] in ids)},
         "3MF selection",
     )
     scene = trimesh.load_scene(folder / "model.glb")
@@ -636,9 +747,96 @@ def verify(project, version=None):
         and np.allclose(scene.extents * 1000, np.array(report["size"])[[0, 2, 1]], atol=0.005),
         "GLB units",
     )
-    return {
+    meta = _stated(report)
+    # Strict zero-byte immutability check on locked external references
+    locked_count = 0
+    for p in report["parts"]:
+        pm = meta.get(p["id"], {})
+        if not pm.get("locked"):
+            continue
+        locked_count += 1
+        src_str = pm.get("sourcePath")
+        need(bool(src_str), f"{p['id']} locked reference missing sourcePath")
+        src_path = Path(src_str)
+        if not src_path.is_absolute():
+            src_path = (Path(project).resolve() / src_path).resolve()
+        need(src_path.is_file(), f"{p['id']} locked reference missing: {src_str}")
+        raw = src_path.read_bytes()
+        if pm.get("sourceBytes") is not None:
+            need(len(raw) == pm["sourceBytes"], f"{p['id']} locked reference modified (size mismatch): {src_str}")
+        need(
+            hashlib.sha256(raw).hexdigest() == pm.get("sourceSha256"),
+            f"{p['id']} locked reference modified (SHA-256 mismatch): {src_str}",
+        )
+    # Independent keepout re-evaluation directly from scene.npz (zero design.py exec; catches spoofed report.json)
+    keepout_count = 0
+    keepout_warnings = []
+    if (folder / GEOMETRY).is_file() and any(meta.get(p["id"], {}).get("keepout") for p in report["parts"]):
+        loaded_scene = Scene.read(folder)
+        ko_poses, ko_scope = None, "rest"
+        motions = {r.a.body: r.motion for r in loaded_scene.relations if r.motion}
+        if motions or report.get("scenes"):
+            ko_poses = _motion_keepout_poses(
+                motions,
+                int((report.get("interference") or {}).get("samples") or 9) if motions else 1,
+            )
+            for sc in report.get("scenes") or ():
+                sc_samples = int((sc.get("interference") or {}).get("samples") or 17)
+                ko_poses.extend(_motion_keepout_poses(sc.get("motions") or {}, sc_samples, prefix=f"{sc['driver']['label']} "))
+            ko_scope = "motion"
+        elif loaded_scene.robot and loaded_scene.states:
+            try:
+                from .robot import robot_graph
+                from .scene import load as load_scene_dict
+
+                rob = robot_graph(load_scene_dict(project, version_dir=v, physics=False), friction=0)
+                if rob.poses:
+                    ko_poses = _robot_keepout_poses(rob)
+                    ko_scope = "poses"
+            except (ImportError, ValueError):
+                ko_poses, ko_scope = None, "rest"
+        chord_slack = float(report.get("tolerance", 0.055))
+        rechecked = evaluate_keepouts(
+            loaded_scene.bodies,
+            poses=ko_poses,
+            scope=ko_scope,
+            clearance_slack=chord_slack,
+        )
+        keepout_count = len(rechecked)
+        for kc in rechecked:
+            if not kc["ok"]:
+                if kc.get("severity", "error") == "error":
+                    need(False, _keepout_message(kc))
+                else:
+                    keepout_warnings.append(_keepout_message(kc))
+    out = {
         "verified": v.name,
         "parts": len(parts),
         "files": len(report["files"]) + 1,
         "beds": report["beds"],
     }
+    if locked_count:
+        out["lockedRefs"] = locked_count
+    if keepout_count:
+        out["keepouts"] = keepout_count
+    if keepout_warnings:
+        out["keepoutWarnings"] = keepout_warnings
+    promo = report.get("promotion")
+    if promo and (folder / GEOMETRY).is_file():
+        proto_path = Path(project).resolve() / promo.get("sourceStl", "")
+        pid = promo.get("promotedPart")
+        if proto_path.is_file() and pid:
+            from .sculta_bridge import compare_promotion_fidelity
+
+            scene_meshes = read(folder)
+            if pid in scene_meshes:
+                proto_mesh = trimesh.load_mesh(str(proto_path), force="mesh")
+                out["promotionFidelity"] = compare_promotion_fidelity(proto_mesh, scene_meshes[pid])
+    if process is not None:
+        from . import dfm
+
+        dfm_result = dfm.audit_version(folder, report, process)
+        out["dfm"] = dfm_result
+        out["orderManifest"] = dfm_result["orderManifest"]
+        out["ok"] = dfm_result["status"] != "fail"
+    return out

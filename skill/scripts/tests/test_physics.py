@@ -406,5 +406,49 @@ class Physics(unittest.TestCase):
             self.assertEqual(engine.command(dict(cmd="reset"))[0], 200)
 
 
+class StandingHeightDropInvariantTest(unittest.TestCase):
+    """Floor-relative standing-height invariant: upright high drops pass; collapsed drops fail."""
+
+    def _run_robot_drop(self, *, motor_spec, height_mm=150.0, with_keepout=False):
+        keepout_line = (
+            '    d.keepout_cone("fov", origin=(0, 0, 120), axis=(0, 0, 1), fov_deg=90, range_mm=40)\n'
+            if with_keepout
+            else ""
+        )
+        design_py = f"""
+import cadquery as cq
+
+def build(d):
+    d.title, d.lang = "DropWalker", "en"
+    # Wide flat table-like 4-legged robot standing 80 mm tall (base center z=70 mm)
+    d.part("torso", cq.Workplane(origin=(0, 0, 70)).box(90, 90, 20), material="PLA", mass=120)
+    d.base("torso", free=True)
+    for i, (sx, sy) in enumerate(((-38, -38), (38, -38), (-38, 38), (38, 38))):
+        d.part(f"leg_{{i}}", cq.Workplane(origin=(sx, sy, 30)).box(12, 12, 60), material="PLA", mass=25)
+        d.joint(f"hip_{{i}}", "torso", f"leg_{{i}}", axis="y", at=(sx, sy, 60), limits=(-90, 90),
+                damping=0.05, motor={motor_spec!r})
+    d.pose("stand")
+{keepout_line}"""
+        from open3dbuilds import pipeline
+
+        with tempfile.TemporaryDirectory(prefix="t3build_drop_inv_") as tmp:
+            proj = Path(tmp)
+            (proj / "design.py").write_text(design_py, encoding="utf-8")
+            pipeline.build(proj)
+            return physics.simulate(proj, mode="drop", height_mm=height_mm, duration_s=1.8)
+
+    def test_upright_high_drop_passes_standing_invariant(self):
+        # Drop from 150 mm (> 2× standing base height 70 mm) with keepout cone ignored by MuJoCo.
+        res = self._run_robot_drop(
+            motor_spec=dict(volts=12, stall_nm=3.0, rpm=120),
+            height_mm=150.0,
+            with_keepout=True,
+        )
+        rob = res["robot"]
+        self.assertFalse(rob["fell"], rob)
+        self.assertTrue(rob["standing"], rob)
+        self.assertTrue(res["stable"], res)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

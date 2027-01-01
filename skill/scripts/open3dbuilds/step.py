@@ -13,6 +13,7 @@ from .live import Live, write_private
 from .pipeline import fingerprint, known, merge, saved_settings
 from .printers import hanging
 from .recorder import Recorder, Trial
+from .scene import is_printable
 
 PATIENCE = 90  # seconds for trying the limits, less than most tools allow for one command
 
@@ -113,7 +114,7 @@ def printability(d, recorder):
     width, depth, height = d.machine["bed"]
     printer = "every listed printer" if d.machine["id"] == "common" else d.machine["name"]
     for p in d.parts.values():
-        shown = recorder.load(recorder.now[p.id]["mesh"]) if p.process == "print" else None
+        shown = recorder.load(recorder.now[p.id]["mesh"]) if is_printable(p) else None
         if shown is None:
             continue
         points = shown.points @ matrix(p.print_rot)[:3, :3].T

@@ -76,7 +76,7 @@ function setView(v, targetOverride = null, distOverride = null) {
   framed = { cam: camKey(), area: '', width: 0 };
 }
 // Every solid part where it belongs, whatever the current step shows, so that the view stays still from step to step.
-const assembledBodies = () => DATA.parts.filter(p => !p.layer || (p.layer !== 'cut' && layerOn[p.layer])).map(p => [p.v, M4.ident()]);
+const assembledBodies = () => DATA.parts.filter(p => !p.layer || (!isOverlay(p) && layerOn[p.layer])).map(p => [p.v, M4.ident()]);
 // On a portrait screen a wide model would run out on both sides. Moves away until it fits, never closer.
 const FIT_WIDTH = 0.9;
 function fitWidth() {
@@ -84,7 +84,7 @@ function fitWidth() {
   if (cssW >= cssH || (activeTab === 'build' && buildMode === 'bed')) return;
   const st = activeStudy();
   const bodies = st ? shownBodies() : activeTab === 'build' ? assembledBodies()
-    : DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).map(p => [p.v, partMatrix(p)]);
+    : DATA.parts.filter(p => !isOverlay(p) && partStyle(p)).map(p => [p.v, partMatrix(p)]);
   const span = () => {
     const vp = cameraVp(cssW, cssH);
     let half = 0;
@@ -125,14 +125,14 @@ function shownBodies() {
   if (st) return [[studyPart(st).v, M4.ident()], [arrowSpan(st), M4.ident()]];
   if (activeTab === 'build') return buildMode === 'bed' ? printParts.map(p => [p.v, bedMatrix(p)]) : assembledBodies();
   if (activeTab === 'try' && extReplay.on) return extBodies();
-  const bodies = DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).map(p => [p.v, partMatrix(p)]);
+  const bodies = DATA.parts.filter(p => !isOverlay(p) && partStyle(p)).map(p => [p.v, partMatrix(p)]);
   return activeTab === 'try' ? [...bodies, ...sweptBodies()] : bodies;
 }
 const SWEEP_STEP = 30; // degrees between two poses of a turning part. Up to 45 is fine, less only costs time
 // Where the drive takes the parts: both ends of a slide, and a turning part also on the way between them.
 function sweptBodies() {
   const rest = M4.translate(0, 0, deskShift), at = (v, p, t) => [v, M4.mul(rest, motionTransform(p.motion, t))];
-  return DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).flatMap(p => {
+  return DATA.parts.filter(p => !isOverlay(p) && partStyle(p)).flatMap(p => {
     const m = p.motion, turn = Math.abs(m?.degrees || 0);
     const ends = slideLen(m) > 0 ? [at(p.v, p, 0), at(p.v, p, 1)] : [];
     if (!turn && !m?.frames) return ends;
@@ -194,7 +194,7 @@ function boundsOf(bodies) {
 const STAYED_MM = 2; // less than this is only the parts settling on the desk
 // In Try it the parts may have fallen or slid away. Looks at where they are now, not at where they started.
 function resetTryView() {
-  const bodies = DATA.parts.filter(p => p.layer !== 'cut' && partStyle(p)).map(p => [p.v, partMatrix(p)]);
+  const bodies = DATA.parts.filter(p => !isOverlay(p) && partStyle(p)).map(p => [p.v, partMatrix(p)]);
   const [lo, hi] = boundsOf(bodies), [lo0, hi0] = boundsOf(bodies.map(([v]) => [v, M4.translate(0, 0, deskShift)]));
   if (![...lo, ...hi].every(Number.isFinite) || [0,1,2].every(k => Math.abs(lo[k] - lo0[k]) < STAYED_MM && Math.abs(hi[k] - hi0[k]) < STAYED_MM)) return setView('iso');
   const size = Math.max(radius, V3.len(V3.sub(hi, lo)) * 0.62); // as `radius` is made from the model

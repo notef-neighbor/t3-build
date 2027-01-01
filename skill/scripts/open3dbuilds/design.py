@@ -2,6 +2,7 @@
 
 import copy
 import difflib
+import hashlib
 import itertools
 import math
 import re
@@ -15,7 +16,22 @@ import trimesh
 from . import materials
 from .live import Live, resolve_language
 from .robot import COLLISION_SHAPES, MOTOR_KEYS, SENSORS, joint_spec, one_of
-from .scene import GRAVITY, GROUND, Scene, State, face, placement, relations_of
+from .scene import (
+    GRAVITY,
+    GROUND,
+    VALID_PROCESSES,
+    Scene,
+    State,
+    face,
+    is_manufactured,
+    is_physical,
+    is_printable,
+    is_reference,
+    numbers,
+    placement,
+    process_spec,
+    relations_of,
+)
 
 
 def scalar(x, key="number"):
@@ -24,10 +40,8 @@ def scalar(x, key="number"):
     return float(x)
 
 
-def vec(x, n=3):
-    if len(x) != n:
-        raise ValueError(f"Expected {n} coordinates")
-    return [scalar(v) for v in x]
+def vec(x, n=3, key="a vector"):
+    return list(numbers(x, n, key))
 
 
 def uid(name):
@@ -53,24 +67,54 @@ def several(x, key):
     return names
 
 
-def solid(shape):
+def solid(shape, *, allow_multi=False):
     if isinstance(shape, cq.Workplane):
         values = shape.vals()
-        if len(values) != 1:
+        if not values:
+            raise ValueError("Expected one shape per instance, found 0")
+        if len(values) == 1:
+            shape = values[0]
+        elif allow_multi and all(isinstance(v, cq.Shape) for v in values):
+            shape = cq.Compound.makeCompound(values)
+        elif allow_multi and all(isinstance(v, trimesh.Trimesh) for v in values):
+            return trimesh.util.concatenate(values)
+        else:
             raise ValueError(f"Expected one shape per instance, found {len(values)}")
-        shape = values[0]
     if isinstance(shape, trimesh.Trimesh):
         return shape.copy()
-    count = len(shape.Solids()) if isinstance(shape, cq.Shape) and not shape.isNull() else 0
-    if count != 1:
-        raise ValueError(
-            f"Each part must be exactly one solid or one mesh, found {count}"
-            + (
-                ". A union that does not touch or a cut through the body leaves loose pieces"
-                * (count > 1)
-            )
+    solids = shape.Solids() if isinstance(shape, cq.Shape) and not shape.isNull() else []
+    count = len(solids)
+    if count == 1:
+        return solids[0]
+    if allow_multi and count > 1:
+        return cq.Compound.makeCompound(solids)
+    raise ValueError(
+        f"Each part must be exactly one solid or one mesh, found {count}"
+        + (
+            ". A union that does not touch or a cut through the body leaves loose pieces"
+            * (count > 1)
         )
-    return shape.Solids()[0]
+    )
+
+
+def _orthonormal_basis(axis, up=None):
+    w = np.asarray(normal(axis), dtype=float)
+    if up is not None:
+        ref = np.asarray(normal(up), dtype=float)
+        if abs(float(np.dot(ref, w))) > 0.999:
+            raise ValueError("up vector cannot be parallel to axis")
+    else:
+        ref = np.array([0.0, 0.0, 1.0]) if abs(w[2]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(ref, w)
+    u /= np.linalg.norm(u)
+    return u, np.cross(w, u), w
+
+
+STRESS_PRESETS = {
+    "lanyard_pull": {"force": (0.0, 0.0, 30.0), "load_label": "Lanyard pull (30 N)", "fix_label": "Body retention"},
+    "button_press": {"force": (0.0, 0.0, -5.0), "load_label": "Finger button press (5 N)", "fix_label": "Cantilever root"},
+    "snap_deflect": {"force": (0.0, 0.0, 15.0), "load_label": "Snap-on thumb push (15 N)", "fix_label": "Base retention"},
+}
 
 
 def placed(shape, place):
@@ -104,6 +148,17 @@ class Part:
     rest: object = None  # the shape before `place` moved it. None for a part that was made where it stands
     place: np.ndarray = None
     body: object = None  # its scene.Body, after geometry.prepare()
+    locked: bool = False
+    source_path: str | None = None
+    source_sha256: str | None = None
+    source_bytes: int | None = None
+    check_interference: bool = False
+    keepout: dict | None = None
+
+    @property
+    def made(self):
+        """Somebody makes it from this design, so its shape is exact and a workshop needs its file."""
+        return is_manufactured(self)
 
     def weigh(self, volume=None):
         """Everything that computes a mass reads the density, so let it lead to the stated mass."""
@@ -181,8 +236,9 @@ def validate_motion(driver, motions, parts):
 
 
 class Design:
-    def __init__(self, root: Path, settings: dict, recorder=None, preview=False):
-        self.root = root
+    def __init__(self, root: Path, settings: dict, recorder=None, preview=False, source_root: Path | None = None):
+        self.root = Path(root)
+        self.source_root = Path(source_root).resolve() if source_root is not None else self.root.resolve()
         self.settings = settings
         self.recorder = recorder
         self.preview = preview
@@ -282,15 +338,11 @@ class Design:
         uid(key)
         if key.lower() in (s.lower() for s in self.parts):
             raise ValueError(f"Duplicate part {key}")
-        if not re.fullmatch(r"#[\da-fA-F]{6}", color) or process not in (
-            "print",
-            "cut",
-            "buy",
-            "reference",
-        ):
-            raise ValueError(f"{key}: invalid color or fabrication process")
+        one_of(process, VALID_PROCESSES, f"{key}: process")
+        if not re.fullmatch(r"#[\da-fA-F]{6}", color):
+            raise ValueError(f"{key}: color must look like #4e8c89")
         if material is None:
-            material = "PLA" if process == "print" else ""
+            material = process_spec(process).default_material
         if (
             (density is not None and scalar(density) <= 0)
             or not 0 <= scalar(metallic) <= 1
@@ -302,7 +354,7 @@ class Design:
         one_of(collide, COLLISION_SHAPES, f"{key}: collide")
         place = placement(place, f"{key}: place")
         try:
-            body = solid(shape)
+            body = solid(shape, allow_multi=is_reference(process))
         except ValueError as exc:
             raise ValueError(f"{key}: {exc}") from exc
         self.parts[key] = Part(
@@ -318,19 +370,342 @@ class Design:
             note,
             metallic,
             roughness,
-            weighed=density is not None or mass is not None or process == "print",
             mass_g=None if mass is None else float(mass),
             collide=collide,
             assumed=density is None and mass is None,
             rest=None if place is None else body,
             place=place,
         )
-        self.parts[key].weigh()
+        part = self.parts[key]
+        # The model of a bought part is often only its outline, so its volume is not its weight.
+        part.weighed = not part.assumed or is_printable(part) or (part.made and materials.find(material) is not None)
+        part.weigh()
         if key in self.sketched:
             self.sketched[key] = shape
         elif self.recorder:
             self.recorder.part(self.parts[key], shape)
         return self.parts[key]
+
+    def _resolve_ref_path(self, path) -> tuple[Path, str]:
+        p = Path(path)
+        if p.is_absolute():
+            resolved = p.resolve()
+            if not resolved.is_file():
+                raise ValueError(f"Reference file not found: {path}")
+            return resolved, str(p)
+        for base in (self.root, self.source_root):
+            candidate = (base / p).resolve()
+            if candidate.is_file():
+                return candidate, p.as_posix()
+        raise ValueError(f"Reference file not found relative to project: {path}")
+
+    def ref_part(
+        self,
+        key,
+        path,
+        *,
+        locked=True,
+        sha256=None,
+        check_interference=True,
+        scale=1.0,
+        solid_index=None,
+        label=None,
+        color="#94a3b8",
+        material="",
+        note="",
+        place=None,
+        metallic=0.08,
+        roughness=0.48,
+    ):
+        """Import a read-only external STEP/STL/3MF reference body into the assembly.
+
+        With `locked=True`, the source file's SHA-256 is recorded in report.json and verified strictly
+        by `t3build verify` (any 1-byte modification fails). With `check_interference=True`, physical
+        parts are automatically checked for 0.0 mm³ interference against this reference.
+        """
+        from .imports import read_shapes
+
+        resolved, declared_path = self._resolve_ref_path(path)
+        raw = resolved.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if sha256 is not None:
+            expected = str(sha256).strip().lower()
+            if digest != expected:
+                raise ValueError(
+                    f"{key}: locked reference SHA-256 mismatch for {declared_path} "
+                    f"(expected {expected}, got {digest})"
+                )
+        shapes = read_shapes(resolved, scale=scalar(scale, f"{key}: scale"))
+        if solid_index is not None:
+            if type(solid_index) is not int or not 0 <= solid_index < len(shapes):
+                raise ValueError(f"{key}: solid_index {solid_index} out of range (found {len(shapes)})")
+            geom = shapes[solid_index]
+        elif len(shapes) == 1:
+            geom = shapes[0]
+        elif all(isinstance(s, trimesh.Trimesh) for s in shapes):
+            geom = trimesh.util.concatenate(shapes)
+        elif all(isinstance(s, cq.Shape) for s in shapes):
+            geom = cq.Compound.makeCompound(shapes)
+        else:
+            raise ValueError(f"{key}: mixed shape types in reference file {declared_path}")
+        part = self.part(
+            key,
+            geom,
+            label=label or key,
+            color=color,
+            material=material,
+            process="reference",
+            note=note,
+            place=place,
+            metallic=metallic,
+            roughness=roughness,
+        )
+        part.locked = bool(locked)
+        part.source_path = declared_path
+        part.source_sha256 = digest
+        part.source_bytes = len(raw)
+        part.check_interference = bool(check_interference)
+        return part
+
+    def keepout(
+        self,
+        key,
+        shape,
+        *,
+        kind="volume",
+        label=None,
+        color="#ef4444",
+        clearance_min=0.0,
+        offset_tol=0.0,
+        against=None,
+        ignore=(),
+        severity="error",
+        note="",
+        place=None,
+        meta=None,
+    ):
+        """Register any 3D keepout / access volume through the unified Body pipeline."""
+        if kind not in ("volume", "cone", "sweep", "plug"):
+            raise ValueError(f"{key}: keepout kind must be volume, cone, sweep or plug, not {kind!r}")
+        if severity not in ("error", "warn"):
+            raise ValueError(f"{key}: severity must be 'error' or 'warn'")
+        cmin = scalar(clearance_min, f"{key}: clearance_min")
+        otol = scalar(offset_tol, f"{key}: offset_tol")
+        if cmin < 0 or otol < 0:
+            raise ValueError(f"{key}: clearance_min and offset_tol must be non-negative")
+        against_list = None if against is None else several(against, f"{key}: against")
+        ignore_list = [] if not ignore else several(ignore, f"{key}: ignore")
+        spec = {
+            "kind": kind,
+            "clearanceMinMm": cmin,
+            "offsetTolMm": otol,
+            "against": against_list,
+            "ignore": ignore_list,
+            "severity": severity,
+            **(meta or {}),
+        }
+        part = self.part(
+            key,
+            shape,
+            label=label or key,
+            color=color,
+            material="",
+            process="reference",
+            note=note,
+            place=place,
+        )
+        part.keepout = spec
+        return part
+
+    def keepout_cone(
+        self,
+        key,
+        *,
+        origin=(0, 0, 0),
+        axis=(0, 0, 1),
+        fov_deg=120.0,
+        range_mm=50.0,
+        aperture_r=0.0,
+        offset_tol=0.0,
+        axial_tol=0.0,
+        clearance_min=0.0,
+        label=None,
+        color="#f59e0b",
+        against=None,
+        ignore=(),
+        severity="error",
+        note="",
+    ):
+        """Thin constructor for an optical/sensor FOV frustum keepout volume."""
+        fov = scalar(fov_deg, f"{key}: fov_deg")
+        rng = scalar(range_mm, f"{key}: range_mm")
+        apr = scalar(aperture_r, f"{key}: aperture_r")
+        otol = scalar(offset_tol, f"{key}: offset_tol")
+        atol = scalar(axial_tol, f"{key}: axial_tol")
+        if not 0 < fov < 175:
+            raise ValueError(f"{key}: fov_deg must be in (0, 175)")
+        if rng <= 0 or apr < 0 or otol < 0 or atol < 0:
+            raise ValueError(f"{key}: range_mm must be positive; aperture_r and tolerances non-negative")
+        orig = np.asarray(vec(origin), dtype=float)
+        w = np.asarray(normal(axis), dtype=float)
+        p0 = orig - atol * w
+        h = rng + atol
+        r0 = max(0.05, apr + otol)
+        r1 = r0 + h * math.tan(math.radians(fov / 2.0))
+        cone = cq.Solid.makeCone(r0, r1, h, cq.Vector(*p0.tolist()), cq.Vector(*w.tolist()))
+        return self.keepout(
+            key,
+            cone,
+            kind="cone",
+            label=label or f"{key} ({fov:g}° FOV)",
+            color=color,
+            clearance_min=clearance_min,
+            offset_tol=otol,
+            against=against,
+            ignore=ignore,
+            severity=severity,
+            note=note,
+            meta={
+                "origin": orig.tolist(),
+                "axis": w.tolist(),
+                "fovDeg": fov,
+                "rangeMm": rng,
+                "apertureRadiusMm": apr,
+                "axialTolMm": atol,
+            },
+        )
+
+    def keepout_sweep(
+        self,
+        key,
+        *,
+        plane_z=0.0,
+        origin=None,
+        normal=(0, 0, 1),
+        finger_d=16.0,
+        radius=None,
+        size=None,
+        overtravel=0.0,
+        offset_tol=0.0,
+        clearance_min=0.0,
+        label=None,
+        color="#38bdf8",
+        against=None,
+        ignore=(),
+        severity="error",
+        note="",
+    ):
+        """Thin constructor for a swept finger ergonomic touch-access volume."""
+        fd = scalar(finger_d, f"{key}: finger_d")
+        ot = scalar(overtravel, f"{key}: overtravel")
+        otol = scalar(offset_tol, f"{key}: offset_tol")
+        if fd <= 0 or ot < 0 or otol < 0:
+            raise ValueError(f"{key}: invalid finger_d, overtravel or offset_tol")
+        rf = fd / 2.0
+        orig = (
+            np.array([0.0, 0.0, scalar(plane_z, f"{key}: plane_z")], dtype=float)
+            if origin is None
+            else np.asarray(vec(origin), dtype=float)
+        )
+        u, _, w = _orthonormal_basis(normal)
+        plane = cq.Plane(origin=cq.Vector(*orig.tolist()), xDir=cq.Vector(*u.tolist()), normal=cq.Vector(*w.tolist()))
+        if size is not None:
+            sx, sy = vec(size, 2)
+            if sx <= 0 or sy <= 0:
+                raise ValueError(f"{key}: size dimensions must be positive")
+            outer_x = sx + 2.0 * (ot + otol + rf)
+            outer_y = sy + 2.0 * (ot + otol + rf)
+            shape = (
+                cq.Workplane(plane)
+                .rect(outer_x, outer_y)
+                .extrude(2.0 * rf)
+                .edges("|Z")
+                .fillet(rf * 0.99)
+                .edges()
+                .fillet(rf * 0.95)
+                .val()
+            )
+        else:
+            r_touch = fd if radius is None else scalar(radius, f"{key}: radius")
+            if r_touch <= 0:
+                raise ValueError(f"{key}: radius must be positive")
+            r_path = r_touch + ot + otol
+            shape = (
+                cq.Workplane(plane)
+                .circle(r_path + rf)
+                .extrude(2.0 * rf)
+                .faces("<Z or >Z")
+                .edges()
+                .fillet(rf * 0.99)
+                .val()
+            )
+        return self.keepout(
+            key,
+            shape,
+            kind="sweep",
+            label=label or f"{key} (Ø{fd:g} finger)",
+            color=color,
+            clearance_min=clearance_min,
+            offset_tol=otol,
+            against=against,
+            ignore=ignore,
+            severity=severity,
+            note=note,
+            meta={
+                "origin": orig.tolist(),
+                "normal": w.tolist(),
+                "fingerDMm": fd,
+                "radiusMm": None if radius is None else float(radius),
+                "overtravelMm": ot,
+            },
+        )
+
+    def keepout_plug(
+        self,
+        key,
+        *,
+        at=(0, 0, 0),
+        axis=(0, -1, 0),
+        size=(12.5, 7.0, 20.0),
+        up=None,
+        fillet=None,
+        offset_tol=0.0,
+        clearance_min=0.0,
+        label=None,
+        color="#a855f7",
+        against=None,
+        ignore=(),
+        severity="error",
+        note="",
+    ):
+        """Thin constructor for a connector plug insertion envelope (e.g. USB-C)."""
+        bw, bh, depth = vec(size, 3)
+        otol = scalar(offset_tol, f"{key}: offset_tol")
+        if min(bw, bh, depth) <= 0 or otol < 0:
+            raise ValueError(f"{key}: plug size must be positive and offset_tol non-negative")
+        bw_env, bh_env = bw + 2.0 * otol, bh + 2.0 * otol
+        r = min(bw_env, bh_env) * 0.35 if fillet is None else scalar(fillet, f"{key}: fillet")
+        r = max(0.0, min(r, min(bw_env, bh_env) * 0.49))
+        orig = np.asarray(vec(at), dtype=float)
+        u, _, w = _orthonormal_basis(axis, up=up)
+        plane = cq.Plane(origin=cq.Vector(*orig.tolist()), xDir=cq.Vector(*u.tolist()), normal=cq.Vector(*w.tolist()))
+        wp = cq.Workplane(plane).rect(bw_env, bh_env).extrude(depth)
+        if r > 1e-4:
+            wp = wp.edges("|Z").fillet(r)
+        return self.keepout(
+            key,
+            wp.val(),
+            kind="plug",
+            label=label or f"{key} ({bw:g}×{bh:g} plug)",
+            color=color,
+            clearance_min=clearance_min,
+            offset_tol=otol,
+            against=against,
+            ignore=ignore,
+            severity=severity,
+            note=note,
+            meta={"at": orig.tolist(), "axis": w.tolist(), "sizeMm": [bw, bh, depth]},
+        )
 
     def check(self, label, value, *, minimum=None, maximum=None, unit="mm", note=""):
         value = scalar(value)
@@ -364,7 +739,7 @@ class Design:
 
     def print_setup(self, key, *, walls=3, infill=20, layer=0.2):
         if (
-            self.parts[key].process != "print"
+            not is_printable(self.parts[key])
             or type(walls) is not int
             or not 1 <= walls <= 100
             or not 0 <= scalar(infill) <= 100
@@ -399,10 +774,10 @@ class Design:
 
     def world(self, *, gravity):
         """What holds everywhere. `gravity` is in m/s² along x, y and z, such as (0, 0, -1.62) on the moon or (0, 0, 0) in orbit."""
-        self.gravity = tuple(vec(gravity))
+        self.gravity = tuple(vec(gravity, key="gravity"))
 
-    def stress(self, key, *, fixed, loaded, force, young=None, poisson=None, size=3, material=None, label=None, fix_label="",
-               load_label=""):
+    def stress(self, key, *, fixed, loaded, force=None, young=None, poisson=None, size=3, material=None, label=None, fix_label="",
+               load_label="", preset=None):
         """The strength of one part under one load, solved by build.
 
         `fixed` and `loaded` are an outermost flat face like "-x", bounded as in ["+z", [xmin,ymin,zmin], [xmax,ymax,zmax]],
@@ -410,8 +785,22 @@ class Design:
         dict(touch="part"). Stiffness and strength come from the material of the part, or from `material` to try another
         one. `young` in MPa and `poisson` win over both.
 
+        `preset` optionally applies an ergonomic load preset ("lanyard_pull", "button_press", "snap_deflect"); an
+        explicit `force=` overrides the preset's default force vector.
         `fix_label` and `load_label` name the two patches for people, such as "Wall" and "Motor".
         """
+        if preset is not None:
+            if preset not in STRESS_PRESETS:
+                raise ValueError(f"{key}: unknown stress preset {preset!r}. Choose from {', '.join(STRESS_PRESETS)}")
+            spec = STRESS_PRESETS[preset]
+            if force is None:
+                force = spec["force"]
+            if not load_label:
+                load_label = spec["load_label"]
+            if not fix_label:
+                fix_label = spec["fix_label"]
+        if force is None:
+            raise ValueError(f"{key}: force is required (or specify preset=)")
         names = {"fix_label": fix_label, "load_label": load_label}
         if not all(isinstance(name, str) for name in names.values()):
             raise ValueError(f"{key}: fix_label and load_label must be text")
@@ -422,7 +811,9 @@ class Design:
             if known is None or known.young is None:
                 raise ValueError(f"{key}: no stiffness is known for the material {name!r}. Set young= in MPa, or material= to one of "
                                  + materials.knowing("young"))
-            young, poisson = known.young, known.poisson if poisson is None else poisson
+            young = known.young
+        if poisson is None and known is not None and known.poisson is not None:
+            poisson = known.poisson
         for selector in (fixed, loaded):
             face(key, selector)
         self.studies.append(
@@ -430,12 +821,13 @@ class Design:
                 "id": key,
                 "fixed": fixed,
                 "loaded": loaded,
-                "force": vec(force),
+                "force": vec(force, key=f"{key}: force"),
                 "young": scalar(young),
                 "poisson": scalar(.33 if poisson is None else poisson),
                 "size": scalar(size),
                 "label": label or part.label,
                 **({} if material is None else {"material": material}),
+                **({} if preset is None else {"preset": preset}),
                 **{k: name.strip() for k, name in names.items() if name.strip()},
             }
         )
@@ -463,7 +855,9 @@ class Design:
         with kt in N·m/A (N/A on a slide), r in Ω, rotor in kg·m² and currents in A. `armature` is the rotor inertia
         at the output in kg·m² or kg. None lets the compiler estimate it for a motor. 0 adds nothing, for a rotor that is
         a part itself, such as a reaction wheel. A spring of `stiffness` in N·m/rad or N/m pulls towards `springref`,
-        in degrees or mm, which may lie beyond the limits.
+        in degrees or mm, which may lie beyond the limits. For a passive spring (`stiffness > 0` without a motor),
+        also set a positive `damping` (e.g. `c_crit ≈ 2·sqrt(stiffness·I)` or `>= 0.1·stiffness`) so it settles
+        instead of oscillating indefinitely.
         """
         uid(name)
         if name in self.robot["joints"]:
@@ -570,9 +964,24 @@ class Design:
     def declared(self):
         """What report.json holds beyond the older keys. A design that says nothing of it adds nothing."""
         usual = {"mass_g": None, "collide": "hull", "weighed": True}
-        meta = {key: {k: getattr(p, k) for k, v in usual.items() if getattr(p, k) != v} for key, p in self.parts.items()
-                if p.process != "reference"}
-        meta = {key: values for key, values in meta.items() if values}
+        meta = {}
+        for key, p in self.parts.items():
+            if is_physical(p):
+                values = {k: getattr(p, k) for k, v in usual.items() if getattr(p, k) != v}
+            else:
+                values = {}
+                if p.locked:
+                    values["locked"] = True
+                if p.source_path is not None:
+                    values["sourcePath"] = p.source_path
+                    values["sourceSha256"] = p.source_sha256
+                    values["sourceBytes"] = p.source_bytes
+                if p.check_interference:
+                    values["checkInterference"] = True
+                if p.keepout is not None:
+                    values["keepout"] = p.keepout
+            if values:
+                meta[key] = values
         return {**({"partMeta": meta} if meta else {}), **self.assembly().data()}
 
     def input(self, name):
@@ -586,20 +995,20 @@ class Design:
         """A sentence for each unknown material whose made parts silently weigh as much as PLA. Bought ones are reported without a weight."""
         groups = {}
         for p in self.parts.values():
-            if p.assumed and p.process in ("print", "cut") and p.material.strip() and not materials.find(p.material):
+            if p.assumed and is_manufactured(p) and p.material.strip() and not materials.find(p.material):
                 groups.setdefault(p.material.strip(), []).append(p.id)
         found, used = [], f"{materials.density():g} g/cm³"
         for material, keys in groups.items():
             names = ", ".join(keys)
-            only_cut = all(self.parts[k].process == "cut" for k in keys)
+            unweighed = all(not self.parts[k].weighed for k in keys)
             found.append(self.t(
-                f"{names}：不认识材料“{material}”，也没有给出密度，" + ("报告不列重量，物理计算" if only_cut else "重量")
+                f"{names}：不认识材料“{material}”，也没有给出密度，" + ("报告不列重量，物理计算" if unweighed else "重量")
                 + f"按 PLA 的 {used} 计算。请在 d.part() 中设置 density= 或 mass=",
                 f"{names}: the material \"{material}\" is not in the table and no density is stated, so "
-                + ("the report omits weight and physics assumes " if only_cut else "the weight is computed with ")
+                + ("the report omits weight and physics assumes " if unweighed else "the weight is computed with ")
                 + f"{used}, the density of PLA. Set density= or mass= in d.part()",
                 f"{names}: 材料「{material}」は表に無く、密度も指定されていないため、"
-                + ("レポートでは重さを未記載とし、物理計算では " if only_cut else "重さを ")
+                + ("レポートでは重さを未記載とし、物理計算では " if unweighed else "重さを ")
                 + f"PLA の {used} で計算しています。d.part() に density= か mass= を指定してください",
             ))
         return found
@@ -647,7 +1056,7 @@ class Design:
         if allowed is not None and (
             not isinstance(allowed, list)
             or not allowed
-            or any(k not in self.parts or self.parts[k].process != "print" for k in allowed)
+            or any(k not in self.parts or not is_printable(self.parts[k]) for k in allowed)
         ):
             raise ValueError("Choose one or more printable parts or null for all")
         self.apply_sketches()
@@ -714,6 +1123,8 @@ class Design:
     def apply_sketch(self, e):
         """Editable closed polyline, circle or rectangle in a principal projection."""
         p = self.parts[e["part"]]
+        if p.locked:
+            raise ValueError(f"{p.id}: cannot modify a locked reference part")
         if isinstance(p.shape, trimesh.Trimesh):
             raise TypeError("Sketches require a CAD solid")
         plane = e["plane"]

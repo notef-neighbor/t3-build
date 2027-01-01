@@ -9,7 +9,7 @@ import numpy as np
 
 from . import mesher
 from .live import Live, read_json
-from .scene import load as load_scene
+from .scene import is_keepout, is_locked_ref, is_physical, load as load_scene
 
 # Directions from the model to the eye. Straight up has no upper edge of the picture, hence the small tilt.
 VIEWS = {
@@ -87,7 +87,16 @@ def _draw(parts, framed, view, target):
             paint.SetAmbient(0.4)
             paint.SetDiffuse(0.65)
             paint.SetLineWidth(1.5)
-            paint.SetOpacity(0.28 if look.get("process") == "reference" else 1)
+            opacity = (
+                0.18
+                if is_keepout(look)
+                else 0.85
+                if is_locked_ref(look)
+                else 0.28
+                if not is_physical(look)
+                else 1.0
+            )
+            paint.SetOpacity(opacity)
             renderer.AddActor(actor)
 
     eye = np.array(VIEWS[view], float) / np.linalg.norm(VIEWS[view])
@@ -132,7 +141,11 @@ def look(project, view="iso", part=None, plates=False, everything=False) -> dict
         if part not in known:
             raise ValueError(f"Unknown part {part}. Known parts: {', '.join(known)}")
         parts = [p for p in parts if p[0] == part]
-    framed = [p for p in parts if everything or p[1].get("process") != "reference"] or parts
+    framed = [
+        p
+        for p in parts
+        if everything or (not is_keepout(p[1]) and (is_physical(p[1]) or is_locked_ref(p[1])))
+    ] or parts
     target = live.root / "shots" / f"{secrets.token_hex(4)}.png"
     target.parent.mkdir(exist_ok=True)
     _draw(parts, framed, view, target)

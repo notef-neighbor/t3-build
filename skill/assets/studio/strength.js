@@ -172,13 +172,28 @@ const solvedCase = st => st.solved || st.saved || st;
 // Rates the load of now as strength() in stress.py does. test_fea_interactive.py compares the two.
 function judge(st, peak, p95) {
   const limit = st.yieldMpa, filtered = p95 == null ? null : Math.max(p95, 0.72 * peak), sf = limit ? limit / peak : null, calm = limit && filtered ? limit / filtered : null;
-  const verdict = !limit ? 'notEvaluated' : sf >= st.targetSf ? 'pass' : calm >= st.targetSf ? 'review' : sf >= 1 ? 'marginal' : 'weak';
+  const rawVerdict = !limit ? 'notEvaluated' : sf >= st.targetSf ? 'pass' : calm >= st.targetSf ? 'review' : sf >= 1 ? 'marginal' : 'weak';
+  const strainLimit = st.linearStrainLimitPct ?? 5.0;
+  const peakStrainPct = st.young > 0 ? 100 * peak / st.young : null;
+  const overStrain = rawVerdict !== 'weak' && peakStrainPct != null && peakStrainPct > strainLimit;
+  const verdict = overStrain ? 'notEvaluated' : rawVerdict;
+  const ratedNow = verdict !== 'notEvaluated';
   Object.assign(st, {
     peak: mpa(peak), p95: filtered && mpa(p95), filteredStress: filtered && mpa(filtered), verdict, verdictText: DATA.verdicts[verdict].en,
-    safetyFactor: sf && Number(sf.toFixed(2)), filteredSafetyFactor: calm && Number(calm.toFixed(2)), peakPctStrength: limit ? Number(Math.min(999, 100 * peak / limit).toFixed(1)) : null,
+    peakStrainPct: peakStrainPct == null ? null : Number(peakStrainPct.toFixed(2)),
+    strainRegime: overStrain ? 'large_strain' : 'small_strain',
+    safetyFactor: ratedNow && sf != null ? Number(sf.toFixed(2)) : null,
+    filteredSafetyFactor: ratedNow && calm != null ? Number(calm.toFixed(2)) : null,
+    peakPctStrength: limit ? Number(Math.min(999, 100 * peak / limit).toFixed(1)) : null,
     weakestRatio: st.weakestPeakMpaPerN * V3.len(st.force) / peak,
-    yieldLoadKg: limit ? Number((limit / peak * kgOf(st)).toPrecision(2)) : null, ja: { ...st.ja, [DATA.verdicts[verdict].en]: DATA.verdicts[verdict].ja },
-    reason: !limit ? st.reason : verdict === 'review' ? T('目標に届くのは平滑化した値だけで、最大応力では届きません。印刷の前に、応力が最大の角を確かめてください。', 'Only the filtered value reaches the target, the peak does not. Inspect the peak corner before printing.') : '',
+    yieldLoadKg: ratedNow && limit ? Number((limit / peak * kgOf(st)).toPrecision(2)) : null,
+    ...(ratedNow ? {} : { yieldText: '' }),
+    ja: { ...st.ja, [DATA.verdicts[verdict].en]: DATA.verdicts[verdict].ja },
+    reason: overStrain
+      ? T(`最大ひずみ（${peakStrainPct.toFixed(1)}%）が微小変形仮定の上限（${strainLimit}%）を超えています。大変形・超弾性域の強度は未評価です。`,
+          `Peak linear strain (${peakStrainPct.toFixed(1)}%) exceeds the ${strainLimit}% small-strain validity limit. Large-deformation / hyperelastic strength is not evaluated.`)
+      : !limit ? st.reason
+      : verdict === 'review' ? T('目標に届くのは平滑化した値だけで、最大応力では届きません。印刷の前に、応力が最大の角を確かめてください。', 'Only the filtered value reaches the target, the peak does not. Inspect the peak corner before printing.') : '',
   });
 }
 const keepOriginal = st => { st.saved ||= { ...st, model: stressCache.get(st.id) }; };

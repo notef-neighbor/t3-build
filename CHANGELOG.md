@@ -5,6 +5,35 @@ Versioning follows `MAJOR.MINOR.PATCH` and stays in lockstep across `VERSION`, `
 
 ---
 
+## [0.8.0] - 2027-01-01
+
+Product-grade manufacturing & studio upgrade — turning T3 Build from a prototype tool into a unified design-to-production studio with photorealistic Cycles rendering, tamper-proof frozen CAD references, unified 3D keepout verification, declarative material/process DFM guardrails, honest elastomer FEA, Sculta/SDF-to-B-Rep promotion, and fundamental physics/CLI hardening — all built on the single unified `materials.py` / `scene.py` / `geometry.py` foundation with zero duplicate tables and 100% `v0.6.2`/`v0.7.0` backward compatibility.
+
+### Added
+- **Photorealistic Studio Renderer (`t3build render`, `open3dbuilds/render.py`, `doctor.py`)**:
+  - Reads built `scene.npz` + `report.json` with zero `bpy` or CadQuery dependency on the host.
+  - Primary **Blender Cycles** backend (auto-detects `METAL`/`OPTIX`/`CUDA`/`HIP`/`ONEAPI`/`CPU`, `AgX` tone mapping, OIDN denoising, studio cyclorama, `--shot iso|front|rear|closeup|exploded|lineup`, `--material PART=MAT[:#RRGGBB]|M1,M2,M3`) driven by 7 new optical columns (`ior`, `roughness`, `metallic`, `transmission`, `clearcoat`, `absorption`, `finish`) in the single `materials.py` table (`RESIN 8001`, `TPU TRANSLUCENT`, matte fine-grain `TPU`, sintered `PA12`, anodized `ALUMINUM`).
+  - Automatic **Sculta** fallback when Blender is absent or `--fast`/`--backend sculta` is passed, emitting honest `limitations` and OS-specific `installRecommendation` (`brew install --cask blender`, `winget`, `snap`/`apt`) in both `render` and non-blocking `t3build doctor`.
+- **Frozen External CAD References & Unified 3D Keepout Volumes (`design.py`, `scene.py`, `geometry.py`, `pipeline.py`, `recorder.py`, `section.py`, `t3_preview.py`, `look.py`, `assets/studio/*.js`)**:
+  - `d.ref_part(key, path, *, locked=True, sha256=None, check_interference=True)` imports external read-only STEP/STL/3MF parts (including multi-solid assemblies), records raw-file SHA-256 in `report.json["partMeta"]`, automatically checks `0.0 mm³` interference against physical parts (skipping ref×ref seams), and strictly rejects any 1-byte source modification in `t3build verify`.
+  - Single unified `d.keepout(key, shape, ...)` primitive with 3 thin geometric constructors (`d.keepout_cone` optical FOV with `offset_tol` equal-solid-angle vignetting %, `d.keepout_sweep` Ø16 finger touch access, `d.keepout_plug` USB-C plug envelope), evaluated through ONE `rtree`-free engine (`geometry.evaluate_keepouts`) at `build`, independently re-verified from `scene.npz` in `verify`, drawn dashed in `section --include-keepouts`, and toggled as Studio `Locked refs` / `Keepouts` layers.
+- **Generic Process Taxonomy, Declarative DFM Guardrails & Order Manifest (`scene.py`, `dfm.py`, `pipeline.py`, `exports.py`, `step.py`)**:
+  - Unified `scene.PROCESSES` capability table (`print`, `fdm`, `sla`, `sls`, `cnc`, `cut`, `buy`, `reference`) with 9 shared predicates; `cnc`/`sla`/`sls` skip FDM bed-fit & overhang warnings while staying 100% FEA-eligible.
+  - `t3build verify <project> --process <profile>` (`jlc3dp_8001_clear`, `jlc3dp_tpu95a`, `jlc3dp_pa12_sls`, `cnc_al6061`, generic baselines, or custom JSON profile) checks 3D `thin_wall`, `tunnel_collapse` (with bilateral `finish_adder_mm`), `brittle_snap_undercut` (6-axis extraction sweep), `finish_interference`/`tight_clearance`, and emits a 64-char SHA-256 `orderManifest`.
+- **Honest Elastomer / Lanyard FEA (`stress.py`, `design.py`)**:
+  - Ergonomic presets `d.stress(..., preset="lanyard_pull"|"button_press"|"snap_deflect")`, `peakStrainPct`, `p95StrainPct`, `stiffnessNPerMm`, and Benchmark **B1** small-strain validity gate forcing `verdict="notEvaluated"` (`safetyFactor=None`, `code="large_strain_hyperelastic"`) whenever `peakStrainPct > linear_strain_limit_pct` (blocking false passes on large-deformation TPU snap-on/pull).
+- **Sculta / SDF Prototype → CadQuery B-Rep Promotion (`t3build promote`, `sculta_bridge.py`)**:
+  - Archives prototype STL into `inputs/promoted/` with SHA-256 and scaffolds a parameterized CadQuery `design.py` with locked `d.ref_part(...)` ghost overlay in the same project & version timeline, plus surface fidelity metrics in `verify`.
+- **CLI Version Flag**: Added `t3build -V` / `--version` directly in `commands.py`.
+
+### Fixed
+- **Universal Pose-Relative Standing & Airborne Invariant (`physics.py`)**: `_StandLog` now measures baseline standing height by posing a fresh `MjData` in the robot's rest pose (`SUNK = 0.6`), and `_carried(model, data)` requires actual floor/desk contact (`geom_bodyid == 0`) before reporting `settled`/`standing` — eliminating false `fell=True` reports on upright high-drop landings and false `standing=True` passes while floating mid-air in weak gravity; excluded keepout volumes from MuJoCo collision geoms and added bilingual critical-damping hints for undamped passive springs.
+- **MCP `switch=False` Forwarding (`commands.py`)**: `P.argv()` now emits `--no-<flag>` for `kind="switch"` when `value is False`, ensuring `default=True` switches like `section --no-include-keepouts` work identically in CLI and MCP.
+- **Strict Scene & Stress Validation (`scene.py`, `design.py`, `stress.py`)**: Rejected negative/NaN/bool/str `Body.mass`, required explicit `mass` for open surfaces, hardened `Site(near=/normal=/x_axis=/patch=)` and `vec()`, preserved material `poisson` when `young=` is supplied with `poisson=None`, improved planar extremum / coarse `touch=` error hints, and removed hardcoded density from `skill/assets/imported.py`.
+- **Passive Spring Damping Documentation (`design.py`, `API-REFERENCE.md`, `references/motion.md`)**: Documented setting `damping > 0` alongside passive `stiffness > 0` joints so spring-loaded mechanisms settle cleanly.
+
+---
+
 ## [0.7.0] - 2027-01-01
 
 Foundational architecture swap ("zero new physics, clean unified core") — replacing scattered material tables, duplicated geometry, and parallel relation dicts with a single first-principles scene model (`Material`, `Body(rest, place)`, `Site`, `Relation`, `State`, `world`), electromechanical actuator modeling, zero-gravity & spring joint support, and Benchmark B2 verification — while maintaining byte-for-byte MJCF backward compatibility with `v0.6.2`.

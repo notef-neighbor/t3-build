@@ -27,8 +27,8 @@ let litPartId = null; // the part that somebody chose in the list or on the mode
 let openParts = new Set([DATA.parts[0]?.id]);
 let measurePts = [];
 let activeBuildStep = 0;
-const printParts = DATA.parts.filter(p => p.process === 'print');
-const cutParts = DATA.parts.filter(p => p.process === 'cut');
+const printParts = DATA.parts.filter(p => p.process === 'print' || p.process === 'fdm');
+const cutParts = DATA.parts.filter(p => ['cut', 'cnc'].includes(p.process)); // made by a workshop from a file of their own
 const hasBed = printParts.length > 0;
 let buildMode = hasBed ? 'bed' : 'assembly'; // 'bed' | 'assembly'
 const PRINT_SECONDS = 4, MOVE_IN_MS = 900;
@@ -87,7 +87,7 @@ function extBodies() {
   const kept = extReplay.t, bodies = [];
   for (let i = 0; i <= EXT_VIEWS; i++) {
     extReplay.t = extSpan * i / EXT_VIEWS;
-    for (const p of DATA.parts) if (p.layer !== 'cut' && partStyle(p)) bodies.push([p.hull.map((x, k) => x + p.com[k % 3]), extMatrix(p)]);
+    for (const p of DATA.parts) if (!isOverlay(p) && partStyle(p)) bodies.push([p.hull.map((x, k) => x + p.com[k % 3]), extMatrix(p)]);
     bodies.push([extMarkers().flatMap(m => m.pos), M4.translate(0, 0, deskShift)]);
   }
   extReplay.t = kept;

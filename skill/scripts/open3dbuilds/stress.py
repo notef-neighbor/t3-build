@@ -201,13 +201,23 @@ def _flat(mesh, site):
     xyz = mesh.p.T[mesh.facets[:, edges].T]
     val = (np.max if site.normal[axis] > 0 else np.min)(mesh.p[axis])
     mask = (abs(xyz[:, :, axis] - val) < 1e-5).all(axis=1)
+    side = f"{'+' if site.normal[axis] > 0 else '-'}{'xyz'[axis]}"
+    if not mask.any():
+        raise ValueError(
+            f"{site.body}: the part has no flat face at its {side} end. "
+            'Name the place as dict(near=((x, y, z), radius)) or dict(touch="part")'
+        )
     if site.patch:
         low, high = site.patch
         center = xyz.mean(1)
-        mask &= ((center >= low) & (center <= high)).all(1)
-    if not mask.any():
-        side = f"{'+' if site.normal[axis] > 0 else '-'}{'xyz'[axis]}"
-        raise ValueError(f"No triangular faces on patch {[side, *(site.patch or ())]}. Select a planar extremum.")
+        inside = mask & ((center >= low) & (center <= high)).all(1)
+        if not inside.any():
+            lower, upper = (np.round(end(xyz[mask], axis=(0, 1)), 2).tolist() for end in (np.min, np.max))
+            raise ValueError(
+                f"{site.body}: the box {list(low)} to {list(high)} misses the {side} face, "
+                f"which spans {lower} to {upper}. Move the box, or try a smaller size="
+            )
+        mask = inside
     return edges[mask]
 
 
@@ -221,15 +231,42 @@ VERDICTS = {
 }
 
 
-def strength(material, peak, p95) -> dict:
-    """Yield, safety factor and verdict for the stresses of a study. Without a known yield there is no verdict."""
+def strength(material, peak, p95, young=None) -> dict:
+    """Yield, safety factor, linear strain and verdict for the stresses of a study.
+
+    Without a known yield — or when linearized strain exceeds small-strain validity — there is no passing verdict.
+    """
     peak, p95, name = max(float(peak), 1e-4), max(float(p95), 1e-4), (material or "").strip()
     # The peak decides. The filtered stress leaves single hot corners of the mesh out and is only a reference.
     filtered = max(p95, 0.72 * peak)
     found = materials.find(name)
     limit = found and found.yield_mpa
-    result = dict(yieldMpa=limit, targetSf=TARGET_SF, filteredStress=round(filtered, 2), safetyFactor=None,
-                  filteredSafetyFactor=None, peakPctStrength=None)  # fmt: skip
+    linear_limit_pct = (
+        found.linear_strain_limit_pct
+        if (found is not None and found.linear_strain_limit_pct is not None)
+        else 5.0
+    )
+    young_val = float(young) if (young is not None and float(young) > 0) else None
+    peak_strain_pct = round(100.0 * peak / young_val, 2) if young_val is not None else None
+    p95_strain_pct = round(100.0 * p95 / young_val, 2) if young_val is not None else None
+    exceeds_linear = peak_strain_pct is not None and peak_strain_pct > linear_limit_pct
+    strain_regime = (
+        ("large_strain_nonlinear" if exceeds_linear else "small_strain_linear")
+        if peak_strain_pct is not None
+        else None
+    )
+    result = dict(
+        yieldMpa=limit,
+        targetSf=TARGET_SF,
+        filteredStress=round(filtered, 2),
+        safetyFactor=None,
+        filteredSafetyFactor=None,
+        peakPctStrength=None,
+        peakStrainPct=peak_strain_pct,
+        p95StrainPct=p95_strain_pct,
+        linearStrainLimitPct=linear_limit_pct,
+        strainRegime=strain_regime,
+    )
     if limit is None:
         known = materials.knowing("yield_mpa")
         verdict, reason = "notEvaluated", Say(
@@ -250,6 +287,21 @@ def strength(material, peak, p95) -> dict:
         )
         result.update(safetyFactor=round(factor, 2), filteredSafetyFactor=round(reference, 2),
                       peakPctStrength=round(min(999.0, 100 * peak / limit), 1))  # fmt: skip
+
+    # B1 honesty gate: linear small-strain elasticity cannot issue a passing/marginal verdict
+    # when linearized strain exceeds the small-strain validity limit (e.g. >5% on TPU 95A).
+    if exceeds_linear and verdict != "weak":
+        mat_label = found.name if found is not None else (name or "this material")
+        verdict = "notEvaluated"
+        reason = Say(
+            f"Peak linear strain is {peak_strain_pct:.1f}% (p95 {p95_strain_pct:.1f}%), exceeding the "
+            f"{linear_limit_pct:.1f}% small-strain linear-elasticity limit for {mat_label}. "
+            "Hyperelastic / large-deformation strength is not evaluated by linear FEA.",
+            f"最大線形ひずみは {peak_strain_pct:.1f}%（95%値 {p95_strain_pct:.1f}%）で、{mat_label} の微小ひずみ線形弾性の上限 "
+            f"{linear_limit_pct:.1f}% を超えています。大変形・超弾性強度は線形 FEA では未評価です。",
+        )
+        result.update(safetyFactor=None, filteredSafetyFactor=None, peakPctStrength=None)
+
     result.update(verdict=verdict, verdictText=VERDICTS[verdict], reason=reason)
     return {**result, "ja": japanese(result)}
 
@@ -413,41 +465,89 @@ def _plain(value, digits=2):
     return f"{value:,.0f}" if value >= 10 ** (digits - 1) else f"{value:g}"
 
 
-def assess(case, model, q, facets, force) -> dict:
+def assess(case, model, q, facets, force, *, displacement=None) -> dict:
     """Everything that a force on these facets says about the part."""
     force = np.asarray(force, float)
     newtons = float(np.linalg.norm(force))
     towards, von = force / newtons, von_mises(q, force)
     peak = float(von.max())
-    judged = strength(case.get("material"), peak, np.percentile(von, 95))
+    p95 = float(np.percentile(von, 95))
+    young = float(case.get("young") or 0.0)
+    judged = strength(case.get("material"), peak, p95, young=young if young > 0 else None)
     limit, fix, load = judged["yieldMpa"], model.site(model.fixed), model.site(facets)
+    peak_strain_pct = judged["peakStrainPct"]
+    linear_limit_pct = judged["linearStrainLimitPct"]
+    exceeds_linear = judged["strainRegime"] == "large_strain_nonlinear"
+    # Never extrapolate a linear yield load when strength is notEvaluated or when yield itself
+    # lies beyond small-strain linear validity (e.g. TPU Shore 95A: 20 MPa / 26 MPa = 77% >> 5%).
+    yield_beyond_linear = bool(limit and young > 0 and (100.0 * limit / young) > linear_limit_pct + 1e-6)
+    report_yield = bool(limit) and judged["verdict"] != "notEvaluated" and not yield_beyond_linear
+
     weak, weak_peak = weakest(q)
     # A force and its opposite cause the same stress. Prefer the one that the study leans to.
     lean = weak @ towards
     weak = weak * np.sign(lean if abs(lean) > 1e-6 else weak[np.abs(weak).argmax()])
     ratio = weak_peak * newtons / peak
-    holds, weak_holds = _load_kg(peak / newtons, limit), _load_kg(weak_peak, limit)
+    holds = _load_kg(peak / newtons, limit) if report_yield else None
+    weak_holds = _load_kg(weak_peak, limit) if report_yield else None
     notice, warnings = "", []
     if ratio >= WEAKER:
         way = ", ".join(f"{x + 0.0:.2f}" for x in np.round(weak, 2))
         notice = Say(
             f"This place is weaker in another direction. Along ({way}) the same force causes {ratio:.1f}× the stress"
-            + (f", and the part starts to yield around ~{_plain(weak_holds)} kg (estimate)." if limit else "."),
+            + (f", and the part starts to yield around ~{_plain(weak_holds)} kg (estimate)." if report_yield else "."),
             f"この場所には、もっと弱い向きがあります。({way}) の向きでは、同じ力で応力が {ratio:.1f} 倍になります。"
-            + (f"その向きでは約 {_plain(weak_holds)} kg で変形し始めます（目安）。" if limit else ""),
+            + (f"その向きでは約 {_plain(weak_holds)} kg で変形し始めます（目安）。" if report_yield else ""),
         )
         warnings.append(_entry("weaker_direction", notice, params=dict(
             direction=weak.tolist(), ratio=round(ratio, 2), yieldLoadKg=weak_holds)))  # fmt: skip
+
+    stiffness = round(newtons / max(float(displacement), 1e-9), 3) if displacement is not None else None
+    # P2 geometric nonlinearity check: slender beams (e.g. thin TPU strip) can rotate/deflect
+    # far beyond linear small-deflection assumptions even when local strain stays modest.
+    if displacement is not None:
+        extents = np.ptp(model.mesh.p, axis=1)
+        max_span, min_span = float(extents.max()), float(extents.min())
+        if max_span > 0 and (float(displacement) > 0.05 * max_span or (min_span > 0 and float(displacement) > 0.5 * min_span)):
+            defl_msg = Say(
+                f"Large deflection ({float(displacement):.2f} mm on a {min_span:.1f}–{max_span:.1f} mm part): "
+                "geometric nonlinearity (large rotations / stress stiffening) is not modeled by linear static FEA.",
+                f"大きなたわみ（{min_span:.1f}–{max_span:.1f} mm の部品で {float(displacement):.2f} mm）: "
+                "幾何学的非線形（大変形・応力剛化）は線形静解析では計算されていません。",
+            )
+            warnings.append(_entry(
+                "large_deflection", defl_msg,
+                params=dict(displacementMm=round(float(displacement), 3), minSpanMm=round(min_span, 2), maxSpanMm=round(max_span, 2)),
+            ))
+
+    not_evaluated = []
+    if limit is None:
+        not_evaluated.append(_entry("unknown_yield_strength", judged["reason"], what="yieldLoadKg"))
+    if exceeds_linear and judged["verdict"] == "notEvaluated":
+        not_evaluated.append(_entry(
+            "large_strain_hyperelastic", judged["reason"], what="largeDeformationStrength",
+            peakStrainPct=peak_strain_pct, linearStrainLimitPct=linear_limit_pct,
+        ))
+    elif yield_beyond_linear and judged["verdict"] != "notEvaluated":
+        extrap_msg = Say(
+            f"Yield load is not extrapolated because {case.get('material') or 'this material'} reaches its "
+            f"{linear_limit_pct:.1f}% linear-elastic strain limit well before yield ({limit:g} MPa).",
+            f"{case.get('material') or 'この材料'} は降伏（{limit:g} MPa）より前に線形弾性上限（{linear_limit_pct:.1f}%）に"
+            "達するため、降伏荷重の線形外挿は未評価です。",
+        )
+        not_evaluated.append(_entry("yield_load_nonlinear", extrap_msg, what="yieldLoadKg"))
+
     result = dict(
         judged,
         peak=peak,
-        p95=float(np.percentile(von, 95)),
+        p95=p95,
+        **({} if stiffness is None else {"stiffnessNPerMm": stiffness}),
         appliedLoadN=round(newtons, 4),
         appliedLoadKg=round(newtons / KGF, 4),
-        peakPct=round(100 * peak / limit, 1) if limit else None,
+        peakPct=round(100 * peak / limit, 1) if (limit and judged["verdict"] != "notEvaluated") else None,
         yieldLoadKg=holds,
         yieldText=Say(f"Starts to yield around ~{_plain(holds)} kg (estimate)", f"約 {_plain(holds)} kg で変形し始める（目安）")
-        if limit else "",
+        if report_yield else "",
         weakestDir=weak.tolist(),
         weakestPeakMpaPerN=weak_peak,
         weakestRatio=round(ratio, 2),
@@ -467,14 +567,19 @@ def assess(case, model, q, facets, force) -> dict:
             "計算による目安で、実物の試験では確かめていません。最大応力はメッシュの細かさで変わり、"
             "印刷の層の間の弱さ・充填率・衝撃は計算に入っていません。",
         ),
-        notEvaluated=[] if limit else [_entry("unknown_yield_strength", judged["reason"], what="yieldLoadKg")],
+        notEvaluated=not_evaluated,
         warnings=warnings,
     )  # fmt: skip
     return {**result, "ja": japanese(result)}
 
 
 def solve(path, case, volume, others=None):
-    E, nu, h = case["young"], case["poisson"], case["size"]
+    E, h = case["young"], case["size"]
+    nu = case.get("poisson")
+    if nu is None:
+        known = materials.find(case.get("material"))
+        nu = known.poisson if (known is not None and known.poisson is not None) else 0.33
+        case = {**case, "poisson": nu}
     force = np.array(case["force"])
     if not (E > 0 and -1 < nu < 0.499 and h > 0 and np.linalg.norm(force) > 0):
         raise ValueError("Check E, poisson ratio, target size and force")
@@ -504,7 +609,8 @@ def solve(path, case, volume, others=None):
     model.factorise(E, nu)
     unit_stress, moved, reaction = model.press(model.loaded)
     q = quadratic(unit_stress)
-    judged = assess(case, model, q, model.loaded, force)
+    disp_max = float(np.linalg.norm((moved @ force).reshape(-1, 3), axis=1).max())
+    judged = assess(case, model, q, model.loaded, force, displacement=disp_max)
     unit, nodes, mesh = model.at_nodes(moved), model.mesh.p.T, model.mesh
     result = dict(
         case,
@@ -512,7 +618,7 @@ def solve(path, case, volume, others=None):
         dofs=int(basis.N),
         area=judged["loadAreaMm2"],
         reaction=(force @ reaction).tolist(),
-        displacement=float(np.linalg.norm((moved @ force).reshape(-1, 3), axis=1).max()),
+        displacement=disp_max,
         volumeError=error,
         method="Quadratic tetrahedra / nodal averaged von Mises / linear static",
         **judged,
@@ -689,7 +795,8 @@ def move_load_site(project, study, load_origin_mm, load_dir=None, load_n=None) -
     given = np.array(case["force"], float)
     towards = given if towards is None else towards
     force = towards / np.linalg.norm(towards) * (np.linalg.norm(given) if newtons is None else newtons)
-    result = assess(case, model, q, facets, force)
+    disp_max = float(np.linalg.norm((moved @ force).reshape(-1, 3), axis=1).max())
+    result = assess(case, model, q, facets, force, displacement=disp_max)
     before, now = model.site(model.loaded)["area"], result["loadAreaMm2"]
     if abs(now / before - 1) > 0.1:
         result["warnings"].append(_entry("load_area", Say(
@@ -702,7 +809,7 @@ def move_load_site(project, study, load_origin_mm, load_dir=None, load_n=None) -
         "version": version.name,
         **result,
         "force": force.tolist(),
-        "displacement": float(np.linalg.norm((moved @ force).reshape(-1, 3), axis=1).max()),
+        "displacement": disp_max,
         "basis": pack_basis(q, model.at_nodes(moved), level=1, unit_stress=unit_stress),
         "solveMs": round((time.perf_counter() - start) * 1000, 1),
     }

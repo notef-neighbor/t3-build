@@ -32,12 +32,11 @@ def build(d):
             label=f"Part {i}",
             color=colors[(i - 1) % len(colors)],
             process="cut" if flat else "print",
-            material="Plywood (assumed)" if flat else "PLA (assumed)",
-            density=0.65 if flat else 1.24,
+            material="Plywood" if flat else "PLA",
         )
     d.notes = [
         "The original file is part of the package. Check license, visible data and content before sharing.",
-        "Process, density and orientation are first guesses. Feature history, assembly relations and machine settings were not recovered.",
+        "Process, material and orientation are first guesses. Feature history, assembly relations and machine settings were not recovered.",
     ]
     d.step(
         "Compare scale, hole spacing and part count with the object or drawing. Check outline and kerf, and cut a test piece."

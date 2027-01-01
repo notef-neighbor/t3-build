@@ -5,6 +5,18 @@ Versioning follows `MAJOR.MINOR.PATCH` and stays in lockstep across `VERSION`, `
 
 ---
 
+## [0.8.1] - 2027-01-02
+
+Fast, zero-dependency photorealistic studio rendering via **Bob** (`~1.5 MB` single static binary, Metal GPU / multi-core CPU path tracer, MIT) integrated cleanly into `t3build render` alongside Blender Cycles and Sculta fallback — driven by the same single `materials.py` optical table and shared shot/lighting geometry constants.
+
+### Added
+- **Bob Path-Tracer Backend (`t3build render --backend auto|bob|blender|sculta`, `render.py`, `commands.py`, `doctor.py`)**:
+  - Auto-discovers `bob` (`T3_BOB_BIN`, `PATH`, `~/.local/bin/bob`) and prefers `bob` → `blender` → `sculta` in `--backend auto`, giving ~1 s Metal GPU / ~6 s CPU path-traced studio renders (refraction, Beer-Lambert `depth=` absorption for 8001 clear resin, brushed/anodized metal `aniso=`, matte TPU `rough_var=`, AgX tone mapping, denoising, straight-alpha `--transparent` RGBA PNG) with zero Blender installation required.
+  - Pure-stdlib host execution: exports 32°-crease smooth-normal Wavefront `.obj` meshes and the same 20-segment curved studio cyclorama (`studio` / `white` / `dark`), sharing `ANGLES`, `STUDIO_LIGHTS`, `BG_COLORS`, and `_resolve_optical` with Blender Cycles (zero duplicate tables or constants).
+  - Full shot parity (`iso`, `front`, `rear`, `closeup --focus`, `exploded`, `lineup` multi-material colorways and 3-angle sheets), atomic temp PNG writes, timeout handling, and OS-specific 1-line `bob` install advice in `t3build doctor` & Sculta fallback.
+
+---
+
 ## [0.8.0] - 2027-01-01
 
 Product-grade manufacturing & studio upgrade — turning T3 Build from a prototype tool into a unified design-to-production studio with photorealistic Cycles rendering, tamper-proof frozen CAD references, unified 3D keepout verification, declarative material/process DFM guardrails, honest elastomer FEA, Sculta/SDF-to-B-Rep promotion, and fundamental physics/CLI hardening — all built on the single unified `materials.py` / `scene.py` / `geometry.py` foundation with zero duplicate tables and 100% `v0.6.2`/`v0.7.0` backward compatibility.

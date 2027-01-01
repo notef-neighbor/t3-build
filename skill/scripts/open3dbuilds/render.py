@@ -1,8 +1,8 @@
-"""Photorealistic studio rendering (`t3build render`) with Blender Cycles primary & Sculta fallback.
+"""Photorealistic studio rendering (`t3build render`) with Bob / Blender Cycles & Sculta fallback.
 
-Zero core dependency on Blender (`bpy` is never imported in T3 Build) and zero duplicate material
-tables: all optical attributes come directly from `open3dbuilds.materials`. Reads only the built
-Scene (`versions/vNNN/files/scene.npz` + `report.json`), so host execution is pure standard library.
+Zero core dependency on Blender or Bob (`bpy` is never imported in T3 Build) and zero duplicate
+material tables: all optical attributes come directly from `open3dbuilds.materials`. Reads only
+the built Scene (`versions/vNNN/files/scene.npz` + `report.json`), so host execution is pure stdlib.
 """
 
 from __future__ import annotations
@@ -26,8 +26,19 @@ from . import materials as mat_db
 from . import sculta_bridge
 
 SHOTS = ("iso", "front", "rear", "closeup", "exploded", "lineup")
-BACKENDS = ("auto", "blender", "sculta")
+BACKENDS = ("auto", "bob", "blender", "sculta")
 BACKGROUNDS = ("studio", "dark", "white")
+ANGLES = {
+    "iso": (34, 21, 65, 0.80), "front": (0, 7, 70, 0.80), "rear": (180, 9, 70, 0.80),
+    "closeup": (26, 16, 85, 0.94), "exploded": (38, 24, 60, 0.82), "lineup": (0, 12, 72, 0.86),
+}
+STUDIO_LIGHTS = (
+    ("Key", 48.0, 38.0, 4.2, 1.35, 2.0, 1.6, (1.00, 0.97, 0.93)),
+    ("Rim", -132.0, 28.0, 4.0, 1.15, 1.6, 2.2, (0.88, 0.94, 1.00)),
+    ("Fill", -58.0, 18.0, 4.5, 0.42, 2.4, 1.8, (0.94, 0.97, 1.00)),
+    ("Top", 8.0, 74.0, 4.2, 0.65, 3.2, 0.8, (1.00, 1.00, 1.00)),
+)
+BG_COLORS = {"studio": "#c8ced8", "white": "#eff1f5", "dark": "#151922"}
 SCULTA_VIEW_MAP = {"iso": "iso", "front": "front", "rear": "back", "closeup": "iso", "exploded": "iso", "lineup": "quad"}
 SCULTA_LIMITATIONS = (
     "Sculta raster preview does not simulate physical refraction (IOR), volumetric absorption/tint "
@@ -37,6 +48,23 @@ SCULTA_LIMITATIONS = (
 
 
 # Discovery, OS-specific install advice & status ----------------------------------------------------------
+
+
+def bob_install_recommendation(system: str | None = None) -> dict:
+    sys_name = system or platform.system()
+    if sys_name == "Windows":
+        return {
+            "os": "Windows",
+            "command": "irm https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.ps1 | iex",
+            "url": "https://github.com/Bndrwe/bob",
+            "note": "Install Bob (~1.5 MB single binary, zero dependencies) for fast path-traced studio renders (refraction, clearcoat, AgX).",
+        }
+    return {
+        "os": "macOS" if sys_name == "Darwin" else sys_name,
+        "command": "curl -fsSL https://raw.githubusercontent.com/bndrwe/bob/main/tools/install.sh | sh",
+        "url": "https://github.com/Bndrwe/bob",
+        "note": "Install Bob (~1.5 MB single binary, zero dependencies; Metal ray tracing on Apple Silicon) for fast path-traced studio renders.",
+    }
 
 
 def install_recommendation(system: str | None = None) -> dict:
@@ -61,6 +89,42 @@ def install_recommendation(system: str | None = None) -> dict:
         "url": "https://www.blender.org/download/",
         "note": "Install Blender 4.x LTS for Cycles CUDA/HIP/CPU studio renders.",
     }
+
+
+def find_bob() -> str | None:
+    env_bin = os.environ.get("T3_BOB_BIN")
+    if env_bin is not None:
+        return env_bin if env_bin and Path(env_bin).is_file() else None
+    found = shutil.which("bob")
+    if found:
+        return found
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        local = os.environ.get("LOCALAPPDATA", "")
+        candidates = [
+            str(Path.home() / ".local/bin/bob.exe"),
+            *([] if not local else [str(Path(local) / "bob/bob.exe"), str(Path(local) / "Programs/bob/bob.exe")]),
+        ]
+    else:
+        candidates = [
+            str(Path.home() / ".local/bin/bob"),
+            "/usr/local/bin/bob",
+            "/opt/homebrew/bin/bob",
+            "/usr/bin/bob",
+        ]
+    return next((c for c in candidates if Path(c).is_file() and os.access(c, os.X_OK)), None)
+
+
+def bob_version(binary: str | None = None) -> str | None:
+    binary = binary or find_bob()
+    if not binary:
+        return None
+    try:
+        proc = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=15, check=False)
+        match = re.search(r"bob[^\s]*\s+(\d+\.\d+(?:\.\d+)?)", proc.stdout)
+        return match.group(1) if match else None
+    except Exception:
+        return None
 
 
 def find_blender() -> str | None:
@@ -98,14 +162,16 @@ def blender_version(binary: str | None = None) -> str | None:
 
 
 def status() -> dict:
-    b_bin, s_bin = find_blender(), sculta_bridge.find_sculta()
-    rec = None if b_bin else install_recommendation()
+    bob_bin, b_bin, s_bin = find_bob(), find_blender(), sculta_bridge.find_sculta()
+    primary = "bob" if bob_bin else ("blender" if b_bin else ("sculta" if s_bin else None))
+    rec = None if (bob_bin or b_bin) else bob_install_recommendation()
     return {
-        "ok": bool(b_bin or s_bin),
-        "primaryBackend": "blender" if b_bin else ("sculta" if s_bin else None),
+        "ok": bool(bob_bin or b_bin or s_bin),
+        "primaryBackend": primary,
+        "bob": {"available": bool(bob_bin), "binary": bob_bin, "version": bob_version(bob_bin) if bob_bin else None},
         "blender": {"available": bool(b_bin), "binary": b_bin, "version": blender_version(b_bin) if b_bin else None},
         "sculta": {"available": bool(s_bin), "binary": s_bin},
-        **({"installRecommendation": rec} if rec else {}),
+        **({"installRecommendation": rec, "blenderRecommendation": install_recommendation()} if rec else {}),
     }
 
 
@@ -263,9 +329,7 @@ z_floor, lo, hi = float(all_p[:, 2].min()), frm.min(axis=0), frm.max(axis=0)
 center, half = (lo + hi) / 2.0, (hi - lo) / 2.0
 radius = max(float(np.linalg.norm(half)), 0.01)
 
-ANGLES = {"iso": (34, 21, 65, 0.80), "front": (0, 7, 70, 0.80), "rear": (180, 9, 70, 0.80),
-          "closeup": (26, 16, 85, 0.94), "exploded": (38, 24, 60, 0.82), "lineup": (0, 12, 72, 0.86)}
-az_d, el_d, lens, fill = ANGLES[shot]
+az_d, el_d, lens, fill = job["angles"][shot]
 az, el = math.radians(az_d), math.radians(el_d)
 eye = np.array([math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el)])
 right = np.array([math.cos(az), math.sin(az), 0.0]); up = np.cross(eye, right)
@@ -299,16 +363,11 @@ if not job["transparent"]:
     cob.location, cob.rotation_euler = (center[0], center[1], z_floor - 0.00015), (0.0, 0.0, az)
     cmat = bpy.data.materials.new("CycloMat"); cmat.use_nodes = True
     cbs = cmat.node_tree.nodes["Principled BSDF"]
-    cbs.inputs["Base Color"].default_value = rgba_of({"studio": "#c8ced8", "white": "#eff1f5", "dark": "#151922"}[bg_mode])
+    cbs.inputs["Base Color"].default_value = rgba_of(job["bg_colors"][bg_mode])
     cbs.inputs["Roughness"].default_value, cbs.inputs["Specular IOR Level"].default_value = (0.88 if bg_mode != "dark" else 0.72), 0.12
     cob.data.materials.append(cmat)
 
-for name, daz, delv, mult, irr, sx, sy, col in (
-    ("Key",   48.0, 38.0, 4.2, 1.35, 2.0, 1.6, (1.00, 0.97, 0.93)),
-    ("Rim", -132.0, 28.0, 4.0, 1.15, 1.6, 2.2, (0.88, 0.94, 1.00)),
-    ("Fill", -58.0, 18.0, 4.5, 0.42, 2.4, 1.8, (0.94, 0.97, 1.00)),
-    ("Top",    8.0, 74.0, 4.2, 0.65, 3.2, 0.8, (1.00, 1.00, 1.00)),
-):
+for name, daz, delv, mult, irr, sx, sy, col in job["lights"]:
     a, e, d = az + math.radians(daz), math.radians(delv), radius * mult
     ld = bpy.data.lights.new(name, "AREA"); ld.shape, ld.size, ld.size_y = "RECTANGLE", radius * sx, radius * sy
     ld.energy, ld.color = irr * 4.0 * math.pi * d * d, col
@@ -444,10 +503,291 @@ def _atomic_write(src: Path, dst: Path) -> None:
         staged.unlink(missing_ok=True)
 
 
+# Bob path-tracer backend (1.4 MB single binary, pure-stdlib host, smooth OBJ + shared optical table) ----
+
+
+def _v_sub(a, b): return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+def _v_add(a, b): return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+def _v_scale(a, s): return (a[0] * s, a[1] * s, a[2] * s)
+def _v_dot(a, b): return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+def _v_cross(a, b): return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+def _v_norm(a): return math.sqrt(_v_dot(a, a))
+
+
+def _write_smooth_obj(path: Path, verts: list[tuple[float, float, float]], faces: list[tuple[int, int, int]],
+                      crease_deg: float = 32.0) -> None:
+    """Write a Wavefront OBJ with crease-angle split smooth normals (pure Python stdlib)."""
+    cos_thr = math.cos(math.radians(crease_deg))
+    fn: list[tuple[float, float, float]] = []
+    adj: list[list[int]] = [[] for _ in range(len(verts))]
+    for fi, (a, b, c) in enumerate(faces):
+        n = _v_cross(_v_sub(verts[b], verts[a]), _v_sub(verts[c], verts[a]))
+        ln = _v_norm(n)
+        fn.append(_v_scale(n, 1.0 / ln) if ln > 1e-12 else (0.0, 0.0, 1.0))
+        adj[a].append(fi); adj[b].append(fi); adj[c].append(fi)
+    out_v = [f"v {x:.6f} {y:.6f} {z:.6f}" for x, y, z in verts]
+    out_vn: list[str] = []
+    out_f: list[str] = []
+    vn_idx = 0
+    for fi, (a, b, c) in enumerate(faces):
+        n0 = fn[fi]
+        tri_vn = []
+        for vi in (a, b, c):
+            ax = ay = az = 0.0
+            for nfi in adj[vi]:
+                nf = fn[nfi]
+                if n0[0] * nf[0] + n0[1] * nf[1] + n0[2] * nf[2] >= cos_thr:
+                    ax += nf[0]; ay += nf[1]; az += nf[2]
+            ln = math.sqrt(ax * ax + ay * ay + az * az)
+            nv = (ax / ln, ay / ln, az / ln) if ln > 1e-12 else n0
+            vn_idx += 1
+            out_vn.append(f"vn {nv[0]:.5f} {nv[1]:.5f} {nv[2]:.5f}")
+            tri_vn.append(vn_idx)
+        out_f.append(f"f {a + 1}//{tri_vn[0]} {b + 1}//{tri_vn[1]} {c + 1}//{tri_vn[2]}")
+    path.write_text("\n".join(out_v + out_vn + out_f) + "\n", encoding="utf-8")
+
+
+def _write_cyclorama_obj(path: Path, center: tuple[float, float, float], z_floor: float, radius: float, az: float) -> None:
+    """Write the same 20-segment curved studio cyclorama used by Blender Cycles."""
+    w, df, db, hw, rc = radius * 16, radius * 7, radius * 5, radius * 9, radius * 2.2
+    pts = [(-df, 0.0), (db - rc, 0.0)] + [
+        (db - rc + rc * math.cos(-math.pi / 2 + math.pi / 2 * i / 20),
+         rc + rc * math.sin(-math.pi / 2 + math.pi / 2 * i / 20))
+        for i in range(1, 21)
+    ] + [(db, hw)]
+    cz, sz = math.cos(az), math.sin(az)
+    cx, cy, z0 = center[0], center[1], z_floor - 0.00015
+    verts = []
+    for y, z in pts:
+        for s in (-1.0, 1.0):
+            lx = s * w * 0.5
+            verts.append((cx + lx * cz - y * sz, cy + lx * sz + y * cz, z0 + z))
+    faces = []
+    for i in range(len(pts) - 1):
+        a, b, c, d = 2 * i, 2 * i + 1, 2 * i + 3, 2 * i + 2
+        faces.append((a, b, c))
+        faces.append((a, c, d))
+    _write_smooth_obj(path, verts, faces, crease_deg=85.0)
+
+
+def _bob_mat_expr(tag: str, spec: dict) -> str:
+    """Map T3 Build's single optical spec (from materials.py) to a Bob Principled BSDF expression."""
+    hx = (spec.get("color") or "#8892a0").lstrip("#")
+    r_c, g_c, b_c = (int(hx[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+    luma = 0.2126 * r_c + 0.7152 * g_c + 0.0722 * b_c
+    trans = float(spec["transmission"])
+    rough = float(spec["roughness"])
+    metal = float(spec["metallic"])
+    coat = float(spec["clearcoat"])
+    ior = spec.get("ior")
+    fin = spec["finish"]
+    if spec.get("material_canonical") == "GLASS" and luma < 0.12:
+        return (f'mat("{tag}", color=({r_c * 0.4:.3f},{g_c * 0.4:.3f},{b_c * 0.4:.3f}), '
+                f'metallic=0, roughness=0.02, transmission=0.08, ior=1.52, clearcoat=1.0, wear=0)')
+    args = [f'"{tag}"']
+    if trans > 0.5:
+        if spec.get("absorption"):
+            ar, ag, ab, dens = spec["absorption"]
+            if spec.get("explicit_color"):
+                ar, ag, ab = (0.4 * a + 0.6 * min(1.0, ch * 0.7 + 0.3) for a, ch in zip((ar, ag, ab), (r_c, g_c, b_c)))
+            args.append(f"color=({ar:.3f},{ag:.3f},{ab:.3f})")
+            args.append(f"depth={max(0.005, 1.0 / max(float(dens), 1e-3)):.4f}")
+        else:
+            args.append(f'color="#{hx}"')
+    else:
+        args.append(f'color="#{hx}"')
+    args.extend([f"metallic={metal:.3f}", f"roughness={rough:.3f}"])
+    if trans > 0.0:
+        args.append(f"transmission={trans:.3f}")
+    if ior is not None:
+        args.append(f"ior={float(ior):.3f}")
+    if coat > 0.0:
+        args.append(f"clearcoat={coat:.3f}")
+    if fin == "matte_grain":
+        args.append("rough_var=0.18")
+    elif fin == "sintered":
+        args.extend(["rough_var=0.22", "subsurface=0.06"])
+    elif fin in ("anodized", "brushed"):
+        args.append("aniso=0.35")
+    args.append("wear=0")
+    return f"mat({', '.join(args)})"
+
+
+def _bob_render(
+    bob_bin: str,
+    scene_npz: Path,
+    version_name: str,
+    parts_resolved: list[dict],
+    variants_resolved: list[dict[str, dict]],
+    out_path: Path,
+    *,
+    shot: str,
+    width: int,
+    height: int,
+    samples: int,
+    focus: str | None,
+    background: str,
+    transparent: bool,
+    t0: float,
+) -> dict:
+    raw_mm = _read_npz_stdlib(scene_npz)
+    raw = {pid: ([_v_scale(v, 0.001) for v in verts], faces) for pid, (verts, faces) in raw_mm.items()}
+    present = [p for p in parts_resolved if p["id"] in raw]
+    if not present:
+        raise ValueError("No renderable meshes found in scene.npz")
+
+    all_v0 = [v for p in present for v in raw[p["id"]][0]]
+    lo0 = tuple(min(v[i] for v in all_v0) for i in range(3))
+    hi0 = tuple(max(v[i] for v in all_v0) for i in range(3))
+    span0 = _v_sub(hi0, lo0)
+    ctr0 = _v_scale(_v_add(lo0, hi0), 0.5)
+
+    has_exp = any(any(abs(x) > 1e-6 for x in p.get("explode", [0, 0, 0])) for p in present)
+    exp_map: dict[str, tuple[float, float, float]] = {}
+    if shot == "exploded":
+        for p in present:
+            if has_exp:
+                exp_map[p["id"]] = _v_scale(tuple(float(x) for x in p.get("explode", [0, 0, 0])), 0.001)
+            else:
+                vs = raw[p["id"]][0]
+                plo = tuple(min(v[i] for v in vs) for i in range(3))
+                phi = tuple(max(v[i] for v in vs) for i in range(3))
+                dv = _v_sub(_v_scale(_v_add(plo, phi), 0.5), ctr0)
+                n = _v_norm(dv)
+                exp_map[p["id"]] = _v_scale(dv, max(_v_norm(span0) * 0.16, 0.015) / n) if n > 1e-5 else (0.0, 0.0, 0.0)
+
+    if shot == "lineup":
+        sp = max(span0[0], span0[1]) * (1.32 if variants_resolved else 1.36)
+        instances = (
+            [{"tag": f"v{i}", "shift": ((-0.5 * (len(variants_resolved) - 1) + i) * sp, 0.0, 0.0), "rot_z": 0.0, "ov": v}
+             for i, v in enumerate(variants_resolved)]
+            if variants_resolved
+            else [{"tag": f"a{i}", "shift": ((i - 1) * sp, 0.0, 0.0), "rot_z": math.radians(deg), "ov": {}}
+                  for i, deg in enumerate((0.0, -35.0, 180.0))]
+        )
+    else:
+        instances = [{"tag": "m", "shift": (0.0, 0.0, 0.0), "rot_z": 0.0, "ov": {}}]
+
+    placed_items: list[tuple[str, dict, list[tuple[float, float, float]], list[tuple[int, int, int]]]] = []
+    placed_pts: list[tuple[float, float, float]] = []
+    framed_pts: list[tuple[float, float, float]] = []
+    for inst in instances:
+        cz, sz = math.cos(inst["rot_z"]), math.sin(inst["rot_z"])
+        sh = inst["shift"]
+        for p in present:
+            pid = p["id"]
+            spec = {**p, **inst["ov"].get(pid, {})}
+            verts, faces = raw[pid]
+            ex = exp_map.get(pid, (0.0, 0.0, 0.0))
+            sv = []
+            for x, y, z in verts:
+                dx, dy, dz = x - ctr0[0], y - ctr0[1], z - ctr0[2]
+                rx, ry = dx * cz - dy * sz, dx * sz + dy * cz
+                sv.append((rx + ctr0[0] + ex[0] + sh[0], ry + ctr0[1] + ex[1] + sh[1], dz + ctr0[2] + ex[2] + sh[2]))
+            tag = f"{inst['tag']}_{pid}"
+            placed_items.append((tag, spec, sv, faces))
+            placed_pts.extend(sv)
+            if focus:
+                if pid == focus:
+                    framed_pts.extend(sv)
+            elif p.get("frame", True):
+                framed_pts.extend(sv)
+
+    frm = framed_pts or placed_pts
+    z_floor = min(v[2] for v in placed_pts)
+    lo = tuple(min(v[i] for v in frm) for i in range(3))
+    hi = tuple(max(v[i] for v in frm) for i in range(3))
+    center = _v_scale(_v_add(lo, hi), 0.5)
+    half = _v_scale(_v_sub(hi, lo), 0.5)
+    radius = max(_v_norm(half), 0.01)
+
+    az_d, el_d, lens, fill = ANGLES[shot]
+    az, el = math.radians(az_d), math.radians(el_d)
+    eye = (math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el))
+    right = (math.cos(az), math.sin(az), 0.0)
+    up = _v_cross(eye, right)
+    tan_x = 18.0 / lens
+    tan_y = tan_x / (width / height)
+    corners = [(sx * half[0], sy * half[1], sz * half[2]) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
+    if shot == "closeup" and not focus:
+        corners = [_v_scale(c, 0.65) for c in corners]
+    dist = max(
+        max(abs(_v_dot(c, right)) / (tan_x * fill) + _v_dot(c, eye) for c in corners),
+        max(abs(_v_dot(c, up)) / (tan_y * fill) + _v_dot(c, eye) for c in corners),
+        radius * 1.4,
+    )
+    cam_pos = _v_add(center, _v_scale(eye, dist))
+    vfov = 2.0 * math.degrees(math.atan(tan_y))
+
+    with tempfile.TemporaryDirectory(prefix="t3render-bob-") as tmp_s:
+        tmp = Path(tmp_s)
+        lines = []
+        for idx, (tag, spec, sv, faces) in enumerate(placed_items):
+            obj_name = f"p_{idx}.obj"
+            _write_smooth_obj(tmp / obj_name, sv, faces)
+            lines.append(f'p_{idx} = load("{obj_name}") | {_bob_mat_expr(tag, spec)}')
+        if not transparent:
+            cyclo_name = "cyclo.obj"
+            _write_cyclorama_obj(tmp / cyclo_name, center, z_floor, radius, az)
+            rough_bg = 0.88 if background != "dark" else 0.72
+            lines.append(f'cyclo = load("{cyclo_name}") | mat("cyclo", color="{BG_COLORS[background]}", metallic=0, roughness={rough_bg}, wear=0)')
+        for _, daz, delv, mult, irr, sx, sy, col in STUDIO_LIGHTS:
+            a, e, d_m = az + math.radians(daz), math.radians(delv), radius * mult
+            ldir = (math.sin(a) * math.cos(e), -math.cos(a) * math.cos(e), math.sin(e))
+            lpos = _v_add(center, _v_scale(ldir, d_m))
+            power = irr * 4.0 * math.pi * d_m * d_m
+            lines.append(
+                f'light("area", at=({lpos[0]:.5f},{lpos[1]:.5f},{lpos[2]:.5f}), '
+                f'look=({center[0]:.5f},{center[1]:.5f},{center[2]:.5f}), '
+                f'color=({col[0]:.2f},{col[1]:.2f},{col[2]:.2f}), power={power:.4f}, '
+                f'size=({radius * sx:.5f},{radius * sy:.5f}))'
+            )
+        lines.append(
+            f"camera(({cam_pos[0]:.5f},{cam_pos[1]:.5f},{cam_pos[2]:.5f}), "
+            f"({center[0]:.5f},{center[1]:.5f},{center[2]:.5f}), fov={vfov:.2f})"
+        )
+        has_trans = any(float(p["transmission"]) > 0.05 for p in present)
+        bounces = 12 if has_trans else 8
+        lines.append(
+            f'render(size=({int(width)},{int(height)}), spp={int(samples)}, bounces={bounces}, '
+            f'denoise=true, tonemap="agx", ground=false, '
+            f'transparent={"true" if transparent else "false"}, '
+            f'studio={"false" if background == "dark" else "true"}, bloom=0, round=0)'
+        )
+        pipe_file, tmp_png = tmp / "scene.pipe", tmp / "render.png"
+        pipe_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                [bob_bin, "render", "--out", str(tmp_png), str(pipe_file)],
+                cwd=str(tmp), capture_output=True, text=True, timeout=300, check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("Bob render timed out after 300 s") from exc
+        if proc.returncode != 0 or not tmp_png.is_file() or tmp_png.stat().st_size == 0:
+            detail = (proc.stderr or proc.stdout).strip()[-800:] or "missing output image"
+            raise ValueError(f"Bob render failed (exit {proc.returncode}): {detail}")
+        _atomic_write(tmp_png, out_path)
+
+    m_be = re.search(r"\bbackend=(\w+)", proc.stdout)
+    m_dev = re.search(r'\bdevice="([^"]+)"', proc.stdout)
+    return {
+        "ok": True, "backend": "bob", "bobVersion": bob_version(bob_bin),
+        "bobBackend": m_be.group(1) if m_be else "cpu",
+        "device": m_dev.group(1) if m_dev else "CPU",
+        "png": str(out_path), "version": version_name, "shot": shot,
+        "width": int(width), "height": int(height), "samples": int(samples),
+        "partsRendered": len(placed_items), "elapsedS": round(time.time() - t0, 2),
+        "materialsUsed": {p["id"]: p["material_canonical"] or p["material"] or "unspecified" for p in parts_resolved},
+    }
+
+
 def _sculta_fallback(files: Path, report: dict, parts_resolved: list[dict], out: Path, shot: str,
                      size: int, fallback_reason: str, has_locked: bool, ignored: list[str], t0: float) -> dict:
     if not sculta_bridge.find_sculta():
-        raise ValueError(f"Neither Blender nor Sculta was found. Install Blender (`{install_recommendation()['command']}`) or Sculta.")
+        raise ValueError(
+            f"No render backend found (Bob, Blender, or Sculta). "
+            f"Install Bob (`{bob_install_recommendation()['command']}`) or Blender (`{install_recommendation()['command']}`)."
+        )
     view = SCULTA_VIEW_MAP[shot]
     with tempfile.TemporaryDirectory(prefix="t3render-sculta-") as tmp_s:
         tmp = Path(tmp_s)
@@ -479,7 +819,9 @@ def _sculta_fallback(files: Path, report: dict, parts_resolved: list[dict], out:
         "ok": True, "backend": "sculta", "fallbackReason": fallback_reason, "png": str(out),
         "version": files.parent.name, "shot": shot, "scultaView": view, "size": size,
         "partsRendered": len(parts_resolved), "elapsedS": round(time.time() - t0, 2),
-        "ignored": ignored, "limitations": limitations, "installRecommendation": install_recommendation(),
+        "ignored": ignored, "limitations": limitations,
+        "installRecommendation": bob_install_recommendation(),
+        "blenderRecommendation": install_recommendation(),
     }
 
 
@@ -498,7 +840,7 @@ def render(
     background: str = "studio",
     transparent: bool = False,
 ) -> dict:
-    """Render a photorealistic studio PNG of the latest built version (Blender Cycles or Sculta fallback)."""
+    """Render a photorealistic studio PNG of the latest built version (Bob / Blender Cycles / Sculta fallback)."""
     if shot not in SHOTS:
         raise ValueError(f"shot must be one of {', '.join(SHOTS)}")
     if backend not in BACKENDS:
@@ -534,10 +876,10 @@ def render(
 
     parts_resolved = [_resolve_optical(p, single_ov.get(p["id"])) for p in visible_parts]
     out_path = Path(out).expanduser().resolve() if out else (project / f"render_{shot}.png")
-    blender_bin = find_blender()
+    bob_bin, blender_bin = find_bob(), find_blender()
 
-    if fast or backend == "sculta" or (backend == "auto" and not blender_bin):
-        reason = "requested_fast" if fast else ("requested_sculta" if backend == "sculta" else "blender_not_found")
+    if fast or backend == "sculta" or (backend == "auto" and not bob_bin and not blender_bin):
+        reason = "requested_fast" if fast else ("requested_sculta" if backend == "sculta" else "raytracer_not_found")
         ignored = []
         if shot == "exploded":
             ignored.append("--shot exploded (Sculta renders assembled pose)")
@@ -552,10 +894,20 @@ def render(
         if background != "studio":
             ignored.append(f"--background {background} (Sculta uses fixed preview backdrop)")
         return _sculta_fallback(files, report, parts_resolved, out_path, shot, max(width, height), reason, has_locked, ignored, t0)
+
+    variants_resolved = [{pid: _resolve_optical(by_id[pid], ov) for pid, ov in vmap.items()} for vmap in variant_ovs]
+    if backend == "bob" or (backend == "auto" and bob_bin):
+        if not bob_bin:
+            raise ValueError(f"Bob was requested (`--backend bob`) but not found. Install with `{bob_install_recommendation()['command']}`.")
+        return _bob_render(
+            bob_bin, scene_npz, files.parent.name, parts_resolved, variants_resolved, out_path,
+            shot=shot, width=width, height=height, samples=samples,
+            focus=focus, background=background, transparent=transparent, t0=t0,
+        )
+
     if not blender_bin:
         raise ValueError(f"Blender was requested (`--backend blender`) but not found. Install with `{install_recommendation()['command']}`.")
 
-    variants_resolved = [{pid: _resolve_optical(by_id[pid], ov) for pid, ov in vmap.items()} for vmap in variant_ovs]
     with tempfile.TemporaryDirectory(prefix="t3render-cycles-") as tmp_s:
         tmp = Path(tmp_s)
         worker, job_file, meta_file, tmp_png = tmp / "stage.py", tmp / "job.json", tmp / "meta.json", tmp / "render.png"
@@ -565,6 +917,7 @@ def render(
             "width": int(width), "height": int(height), "samples": int(samples), "shot": shot,
             "focus": focus, "background": background, "transparent": bool(transparent),
             "parts": parts_resolved, "variants": variants_resolved,
+            "angles": ANGLES, "lights": STUDIO_LIGHTS, "bg_colors": BG_COLORS,
         }), encoding="utf-8")
         try:
             proc = subprocess.run(

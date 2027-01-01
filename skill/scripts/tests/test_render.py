@@ -102,6 +102,13 @@ class RenderUnitTests(unittest.TestCase):
         lin = render.install_recommendation("Linux")
         self.assertIn("blender", lin["command"])
 
+        b_mac = render.bob_install_recommendation("Darwin")
+        self.assertIn("install.sh", b_mac["command"])
+        b_win = render.bob_install_recommendation("Windows")
+        self.assertIn("install.ps1", b_win["command"])
+        b_lin = render.bob_install_recommendation("Linux")
+        self.assertIn("install.sh", b_lin["command"])
+
     def test_parse_material_overrides(self):
         single, variants = render._parse_material_overrides(["bumper=jlc_8001_clear", "button=jlc_tpu95a_matte:#2563eb"])
         self.assertEqual(single, {"bumper": ("jlc_8001_clear", None), "button": ("jlc_tpu95a_matte", "#2563eb")})
@@ -139,23 +146,36 @@ class RenderUnitTests(unittest.TestCase):
         self.assertIsNone(unk["material_canonical"])
         self.assertTrue(unk["material_assumed"])
 
-    def test_status_and_doctor_without_blender(self):
-        with mock.patch.object(render, "find_blender", return_value=None):
+    def test_status_and_doctor_without_raytracers(self):
+        with mock.patch.object(render, "find_bob", return_value=None), \
+             mock.patch.object(render, "find_blender", return_value=None):
             st = render.status()
+            self.assertFalse(st["bob"]["available"])
             self.assertFalse(st["blender"]["available"])
             self.assertIn("installRecommendation", st)
+            self.assertIn("blenderRecommendation", st)
             if sculta_bridge.find_sculta():
                 self.assertTrue(st["ok"])
                 self.assertEqual(st["primaryBackend"], "sculta")
 
             doc = doctor.doctor(offline=True)
             self.assertIn("render", doc["checks"])
+            self.assertIsNone(doc["checks"]["render"]["bob"])
             self.assertIsNone(doc["checks"]["render"]["blender"])
             self.assertIn("installRecommendation", doc["checks"]["render"])
             if sculta_bridge.find_sculta():
                 self.assertTrue(doc["checks"]["render"]["ok"])
                 self.assertEqual(doc["checks"]["render"]["primaryBackend"], "sculta")
                 self.assertIn(st["installRecommendation"]["command"], doc["installHint"])
+
+        with mock.patch.object(render, "find_bob", return_value="/usr/local/bin/bob"), \
+             mock.patch.object(render, "bob_version", return_value="2.0"), \
+             mock.patch.object(render, "find_blender", return_value=None):
+            st_bob = render.status()
+            self.assertTrue(st_bob["ok"])
+            self.assertEqual(st_bob["primaryBackend"], "bob")
+            self.assertTrue(st_bob["bob"]["available"])
+            self.assertNotIn("installRecommendation", st_bob)
 
 
 class RenderIntegrationTests(unittest.TestCase):
@@ -191,31 +211,52 @@ class RenderIntegrationTests(unittest.TestCase):
         fake.chmod(0o755)
         stale = self.root / "stale_iso.png"
         stale.write_bytes(b"\x89PNG old stale picture")
-        with mock.patch.object(render, "find_blender", return_value=str(fake)):
+        with mock.patch.object(render, "find_bob", return_value=None), \
+             mock.patch.object(render, "find_blender", return_value=str(fake)):
             with self.assertRaisesRegex(ValueError, "Blender Cycles render failed"):
                 render.render(self.project, shot="iso", out=stale)
         # Stale PNG must never be silently overwritten or accepted as ok:true
         self.assertEqual(stale.read_bytes(), b"\x89PNG old stale picture")
 
-    def test_blender_timeout_raises_value_error(self):
+    @unittest.skipIf(os.name == "nt", "needs POSIX sh")
+    def test_fake_bob_failure_and_stale_png_rejected(self):
+        fake = self.root / "fake_bob.sh"
+        fake.write_text('#!/bin/sh\necho "error: boom" >&2\nexit 1\n', encoding="utf-8")
+        fake.chmod(0o755)
+        stale = self.root / "stale_bob.png"
+        stale.write_bytes(b"\x89PNG old bob picture")
+        with mock.patch.object(render, "find_bob", return_value=str(fake)):
+            with self.assertRaisesRegex(ValueError, "Bob render failed"):
+                render.render(self.project, backend="bob", shot="iso", out=stale)
+        self.assertEqual(stale.read_bytes(), b"\x89PNG old bob picture")
+
+    def test_bob_and_blender_timeouts_raise_value_error(self):
         with mock.patch.object(render, "find_blender", return_value="/usr/local/bin/blender"), \
              mock.patch.object(render.subprocess, "run", side_effect=subprocess.TimeoutExpired("blender", 300)):
             with self.assertRaisesRegex(ValueError, "timed out"):
                 render.render(self.project, backend="blender", out=self.root / "timeout.png")
+        with mock.patch.object(render, "find_bob", return_value="/usr/local/bin/bob"), \
+             mock.patch.object(render.subprocess, "run", side_effect=subprocess.TimeoutExpired("bob", 300)):
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                render.render(self.project, backend="bob", out=self.root / "timeout_bob.png")
 
-    def test_explicit_blender_fails_honestly_when_missing(self):
+    def test_explicit_backends_fail_honestly_when_missing(self):
         with mock.patch.object(render, "find_blender", return_value=None):
             with self.assertRaisesRegex(ValueError, re.escape(render.install_recommendation()["command"])):
                 render.render(self.project, backend="blender")
+        with mock.patch.object(render, "find_bob", return_value=None):
+            with self.assertRaisesRegex(ValueError, re.escape(render.bob_install_recommendation()["command"])):
+                render.render(self.project, backend="bob")
 
     @unittest.skipUnless(sculta_bridge.find_sculta(), "Sculta not installed")
     def test_sculta_auto_fallback_includes_locked_ref_and_excludes_keepout(self):
         out_png = self.root / "fallback_auto.png"
-        with mock.patch.object(render, "find_blender", return_value=None):
+        with mock.patch.object(render, "find_bob", return_value=None), \
+             mock.patch.object(render, "find_blender", return_value=None):
             res = render.render(self.project, shot="iso", backend="auto", width=256, height=256, out=out_png)
         self.assertTrue(res["ok"])
         self.assertEqual(res["backend"], "sculta")
-        self.assertEqual(res["fallbackReason"], "blender_not_found")
+        self.assertEqual(res["fallbackReason"], "raytracer_not_found")
         self.assertEqual(res["partsRendered"], 3)  # bumper + button + locked core_ref (cam_fov keepout excluded)
         self.assertTrue(res["limitations"])
         self.assertIn("command", res["installRecommendation"])
@@ -253,10 +294,48 @@ class RenderIntegrationTests(unittest.TestCase):
         self.assertTrue(any("Ignored in Sculta fallback" in line for line in res["limitations"]))
         self.assertTrue(out_ign.read_bytes().startswith(PNG_MAGIC))
 
+    @unittest.skipUnless(render.find_bob(), "Bob not installed")
+    def test_live_bob_iso_exploded_lineup_and_transparent(self):
+        out_iso = self.root / "bob_iso.png"
+        res = render.render(self.project, shot="iso", backend="auto", width=320, height=240, samples=16, out=out_iso)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["backend"], "bob")
+        self.assertIsNotNone(res["bobVersion"])
+        self.assertIn(res["bobBackend"], ("metal", "cpu", "cuda", "gpu"))
+        self.assertEqual(res["partsRendered"], 3)
+        self.assertEqual(res["materialsUsed"]["bumper"], "RESIN 8001")
+        self.assertEqual(res["materialsUsed"]["button"], "TPU")
+        self.assertEqual(res["materialsUsed"]["core_ref"], "ALUMINUM")
+        self.assertNotIn("cam_fov", res["materialsUsed"])
+        self.assertTrue(out_iso.read_bytes().startswith(PNG_MAGIC))
+
+        out_exp = self.root / "bob_exploded.png"
+        res_e = render.render(self.project, shot="exploded", backend="bob", width=320, height=240, samples=12, out=out_exp)
+        self.assertTrue(res_e["ok"])
+        self.assertEqual(res_e["partsRendered"], 3)
+        self.assertTrue(out_exp.read_bytes().startswith(PNG_MAGIC))
+
+        out_lineup = self.root / "bob_lineup.png"
+        res_l = render.render(
+            self.project, shot="lineup", backend="bob", width=400, height=240, samples=12,
+            materials=["bumper=jlc_8001_clear,jlc_tpu95a_matte:#2563eb"], out=out_lineup,
+        )
+        self.assertTrue(res_l["ok"])
+        self.assertEqual(res_l["partsRendered"], 6)
+        self.assertTrue(out_lineup.read_bytes().startswith(PNG_MAGIC))
+
+        out_trans = self.root / "bob_trans.png"
+        res_t = render.render(
+            self.project, shot="closeup", backend="bob", focus="button", transparent=True,
+            width=240, height=180, samples=12, out=out_trans,
+        )
+        self.assertTrue(res_t["ok"])
+        self.assertTrue(out_trans.read_bytes().startswith(PNG_MAGIC))
+
     @unittest.skipUnless(render.find_blender(), "Blender not installed")
     def test_live_blender_cycles_iso_and_lineup(self):
         out_iso = self.root / "cycles_iso.png"
-        res = render.render(self.project, shot="iso", width=320, height=240, samples=16, out=out_iso)
+        res = render.render(self.project, shot="iso", backend="blender", width=320, height=240, samples=16, out=out_iso)
         self.assertTrue(res["ok"])
         self.assertEqual(res["backend"], "blender")
         self.assertIsNotNone(res["blenderVersion"])
@@ -273,6 +352,7 @@ class RenderIntegrationTests(unittest.TestCase):
         res_l = render.render(
             self.project,
             shot="lineup",
+            backend="blender",
             width=400,
             height=240,
             samples=12,

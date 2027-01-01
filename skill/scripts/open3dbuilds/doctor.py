@@ -179,10 +179,13 @@ def doctor(*, offline: bool = False) -> dict:
         "render": {
             "ok": bool(rd.get("ok")),
             "primaryBackend": rd.get("primaryBackend"),
+            "bob": rd["bob"]["binary"],
+            "bobVersion": rd["bob"]["version"],
             "blender": rd["blender"]["binary"],
             "blenderVersion": rd["blender"]["version"],
             "fallback": "sculta",
             **({"installRecommendation": rd["installRecommendation"]} if rd.get("installRecommendation") else {}),
+            **({"blenderRecommendation": rd["blenderRecommendation"]} if rd.get("blenderRecommendation") else {}),
         },
         "easyeda": {"ok": True, "state": ee.get("state"), "bridge": ee.get("bridge"), "note": "Optional — offline KiCad/EasyEDA/STEP import always works"},
     }
@@ -203,7 +206,7 @@ def doctor(*, offline: bool = False) -> dict:
     if "sculta" in optional_missing:
         hint_parts.append("For Sculta renders/blueprints: re-run `install.sh` or install from `https://github.com/wrong-nebula/sculta/releases`.")
     if rd.get("installRecommendation"):
-        hint_parts.append(f"For photorealistic Cycles studio renders: `{rd['installRecommendation']['command']}`.")
+        hint_parts.append(f"For photorealistic path-traced studio renders: `{rd['installRecommendation']['command']}`.")
     if drift:
         hint_parts.append("To restore the locked engine packages: `t3build update mujoco`.")
     return {

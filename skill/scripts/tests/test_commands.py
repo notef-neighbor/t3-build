@@ -27,7 +27,7 @@ class Table(unittest.TestCase):
         tools = [c.mcp() for c in commands.BY_TOOL.values()]
         self.assertEqual(len(tools), 40)
         digest = hashlib.sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest()[:16]
-        self.assertEqual(digest, "dc173acd2d2d0c5f", "The MCP contract changed. If that is on purpose, put the new digest here")
+        self.assertEqual(digest, "ff19df1aa5f99fff", "The MCP contract changed. If that is on purpose, put the new digest here")
 
     def test_options_are_defined_only_here(self):
         users = [f.name for f in sorted([*SCRIPTS.glob("*.py"), *SCRIPTS.glob("open3dbuilds/*.py")])

@@ -4,7 +4,7 @@ description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it
 license: Apache-2.0
 compatibility: "Python 3.9+ CLI and WebGL 2 browser (isolated Python 3.12 engine via uv for CadQuery, Manifold3D, gmsh + scikit-fem, MuJoCo 4.2; optional Sculta, ngspice, Rust t3-pcb, clang/rustc, and EasyEDA Pro bridge)."
 metadata:
-  version: "0.8.0"
+  version: "0.8.1"
 ---
 
 # T3 Build — Design it · Try it · Build it
@@ -63,7 +63,7 @@ d.stress("arm", fixed="-x", loaded="+x", force=(0, 0, -10), fix_label="Shoulder"
 ```
 
 - **CLI**: `t3build <command> <project> ...` (legacy alias `open3dbuilds` also works).
-  - Core loop: `t3build open DIR --title "..." --no-browser` (session init only) → write `design.py` → `t3build step DIR --say "..."` → `t3build studio DIR --no-browser` (open dark Studio in sidebar + `inlineHtml` card in chat right from Step 1!) → iterate → `t3build try DIR --limits` → `t3build build DIR` → `t3build verify DIR [--process jlc3dp_8001_clear|jlc3dp_tpu95a|jlc3dp_pa12_sls|cnc_al6061]` → `t3build render DIR --shot iso|lineup|exploded` → refresh Studio & chat card
+  - Core loop: `t3build open DIR --title "..." --no-browser` (session init only) → write `design.py` → `t3build step DIR --say "..."` → `t3build studio DIR --no-browser` (open dark Studio in sidebar + `inlineHtml` card in chat right from Step 1!) → iterate → `t3build try DIR --limits` → `t3build build DIR` → `t3build verify DIR [--process jlc3dp_8001_clear|jlc3dp_tpu95a|jlc3dp_pa12_sls|cnc_al6061]` → `t3build render DIR --shot iso|lineup|exploded [--backend auto|bob|blender|sculta]` → refresh Studio & chat card
   - Add-on / case design on frozen CAD: `d.ref_part("core", "../body/Front.step", locked=True)` (SHA-256 tamper-proof + automatic `0.0 mm³` interference) + unified keepouts `d.keepout_cone(...)` (optical FOV vignetting %), `d.keepout_sweep(...)` (finger touch access), `d.keepout_plug(...)` (USB-C insertion)
   - Generic processes & promotion: `process="fdm"|"sla"|"sls"|"cnc"|"cut"|"buy"|"reference"` (`"print"` alias preserved); `d.stress(..., preset="lanyard_pull"|"button_press"|"snap_deflect")` with honest B1 large-strain gate; `t3build promote DIR` to promote Sculta/SDF mesh prototypes to parameterized CadQuery B-Rep in the same project
   - Built-in PCB templates: `pwm_motor_controller`, `sensor_breakout`, `smart_pocket_gadget`, `imu_servo_controller` (12-ch PCA9685 + BMI270) — `t3build pcb generate DIR --template <name>`

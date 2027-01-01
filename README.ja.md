@@ -102,6 +102,7 @@ t3build firmware step ./pocket --btn btn_a --ticks 3 --dt-ms 16.5 --png ./screen
 - **SPICE 回路連成（`Circuit`）**: **ngspice 47** によるモータードライバ＆電力保存 PCB 電源ツリー過渡解析（単独再実行可能な `circuit.cir`）
 - **実コンパイル C / Rust ファームウェア HIL（`Firmware`）**: `clang` / `rustc` でネイティブコンパイルし、3D WebGL 2 液晶＋物理 3D ボタン＋`ngspice` 連動 3.3V 電圧降下再起動をライブ動作
 - **3D プリンタ稼働プレビュー＆組立手順（`Build it`）**: 0% → 100% 造形プレビュー、印刷性警告（空中開始・重心外・薄壁）、ステップ別 3D 組立、1 クリック 3MF / STEP / STL(ZIP) / GLB / BOM / 手順書書き出し
+- **実写パストレーシング・スタジオ描画（`t3build render`）**: 単一 `materials.py` 光学表から **8001 クリアレジン屈折／透過吸収・TPU 95A マット・アルミ 6061** を 1 コマンド描画（約 1.5 MB・依存ゼロの **[Bob](https://github.com/Bndrwe/bob)** Metal/CPU パストレーサーまたは **Blender Cycles**、未導入時は Sculta 自動フォールバック）
 - **Sculta 4 面スタジオ描画＆図面＆20 形式変換（`Sculta`）**: 4 面 PNG・ミリ寸法 SVG 図面・USDZ / BLEND / OBJ 等 20 形式変換
 - **デスクトップ Studio ＋ スマホ（390px）インライン HTML**: チャット内でネットワーク不要の軽量 3D プレビュー
 

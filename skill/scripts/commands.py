@@ -345,22 +345,22 @@ COMMANDS = [
       PROJECT, P("version", "str", "Optional version ID (e.g. 'v001')."),
       P("process", "str", "Optional DFM process profile (e.g. jlc3dp_8001_clear, jlc3dp_tpu95a, jlc3dp_pa12_sls, cnc_al6061, or path to profile JSON)."),
       run="pipeline:verify"),
-    C("render", "Render a studio PNG of the latest build (Blender Cycles GPU with automatic Sculta fallback)",
-      "Render a photorealistic studio PNG of the newest built version using local Blender Cycles "
-      "(Metal/OptiX/CUDA/HIP/CPU auto-detect) with physical optical materials from materials.py "
+    C("render", "Render a studio PNG of the latest build (Bob / Blender Cycles GPU with automatic Sculta fallback)",
+      "Render a photorealistic studio PNG of the newest built version using Bob (~1.5 MB path tracer, Metal/CPU) or "
+      "local Blender Cycles (Metal/OptiX/CUDA/HIP/CPU auto-detect) with physical optical materials from materials.py "
       "(clear 8001 SLA refraction & volume absorption, matte fine-grain TPU 95A, frosted TPU, SLS PA12, anodized Al 6061). "
-      "Automatically falls back to Sculta (with honest limitations + OS install recommendation) when Blender is absent or --fast is set.",
+      "Automatically falls back to Sculta (with honest limitations + install recommendation) when neither ray tracer is installed or --fast is set.",
       PROJECT,
       P("shot", ("iso", "front", "rear", "closeup", "exploded", "lineup"),
         "Studio shot preset (default {default}). lineup renders colorway variants side-by-side if --material has commas, else a 3-angle sheet.",
         default="iso"),
-      P("backend", ("auto", "blender", "sculta"),
-        "Render engine: auto uses Blender Cycles if installed, else Sculta fallback (default {default}).", default="auto"),
-      P("fast", "bool", "Use fast Sculta raster preview even if Blender is installed."),
+      P("backend", ("auto", "bob", "blender", "sculta"),
+        "Render engine: auto prefers Bob, then Blender Cycles, else Sculta fallback (default {default}).", default="auto"),
+      P("fast", "bool", "Use fast Sculta raster preview even if Bob or Blender is installed."),
       P("out", "path", "Optional output PNG path (default <project>/render_<shot>.png).", also=("-o",)),
       P("width", "int", "Image width in pixels (default {default}).", fill=1280, minimum=64, maximum=4096),
       P("height", "int", "Image height in pixels (default {default}).", fill=960, minimum=64, maximum=4096),
-      P("samples", "int", "Cycles path-tracing samples (default {default}).", fill=48, minimum=8, maximum=512),
+      P("samples", "int", "Path-tracing samples (default {default}).", fill=48, minimum=8, maximum=512),
       P("material", "list", "Override part material: PART=MAT[:#RRGGBB] or PART=M1,M2,M3 for --shot lineup.", arg="materials"),
       P("focus", "str", "Optional part ID to frame tightly (especially with --shot closeup)."),
       P("background", ("studio", "dark", "white"), "Studio cyclorama backdrop (default {default}).", default="studio"),

@@ -83,6 +83,7 @@ No 3D printer yet? Export `.3mf`, `.stl`, or `.step` in 1 click and upload direc
 | **Electronic Circuit Co-Sim (`Circuit`)** | Real **ngspice 47** SPICE transient simulation (MOSFET PWM motor drivers, flyback kickback & overcurrent checks, power-conserving PCB power trees with replayable `.cir`) **directly driving the 3D MuJoCo 4.2 mechanism** |
 | **Live C & Rust Firmware HIL (`Firmware`)** | Real **`clang` (C / Arduino)** and zero-dependency **`rustc` (Rust `.rs`)** firmware compiled natively and projected live onto the **3D WebGL 2 touchscreen** with depressing physical 3D buttons, emissive RGB LED, and closed-loop **`ngspice 47` 3.3V brownout reboot** |
 | **Animated Print Bed & Assembly (`Build it`)** | Open-front 3D printer diorama with moving gantry & printhead (`0% → 100%`), step-by-step 3D assembly, geometry printability warnings (floating islands, center-of-mass stability, thin walls), 1-click **3MF, STEP, STL (ZIP), GLB, BOM, Build Guide** |
+| **Photorealistic Studio Renders (`t3build render`)** | 1-command path-traced product photography driven by the single `materials.py` optical table (**8001 Clear Resin** refraction & absorption, **TPU 95A** matte grain, brushed **Al 6061**, `iso` / `exploded` / `lineup` / `--transparent`) via **[Bob](https://github.com/Bndrwe/bob)** (~1.5 MB single binary, ~1 s Metal GPU / CPU) or **Blender Cycles**, with automatic **Sculta** fallback |
 | **Fast 3D DSL & Blueprints (`Sculta`)** | Pure-Rust **Sculta** script editor, 4-view studio PNG renders, dimensioned 2D mm SVG blueprints, and 20-format conversion (`USDZ`, `BLEND`, `OBJ`, `VOX`, …) |
 | **Desktop Studio + Inline Mobile (`390px`)** | Full-viewport Studio side-by-side in T3 Code Preview **and** zero-network inline WebGL cards in chat with 2-finger pinch-zoom, auto-framing sheets, and copy-to-chat Pin-to-Edit |
 
@@ -186,6 +187,7 @@ T3 Build stands on the shoulders of outstanding open-source engineering tools:
 - **[Open3DBuilds](https://github.com/limin112/Open3DBuilds)** (Apache-2.0) — parametric CadQuery pipeline, interference checking, slicer plates & FEA foundation
 - **[MuJoCo 4.2](https://github.com/google-deepmind/mujoco)** (Apache-2.0) — 500 Hz rigid-body & articulated mechanism physics
 - **[ngspice](https://ngspice.sourceforge.io/)** (BSD-3-Clause) — industrial SPICE circuit simulator
+- **[Bob](https://github.com/Bndrwe/bob)** (MIT) — ~1.5 MB zero-dependency Metal/CPU path-tracing renderer for `t3build render`
 - **[Sculta](https://github.com/wrong-nebula/sculta)** — pure-Rust 3D polyhedral modeling, studio rendering, blueprints & 20-format conversion
 - **[EasyEDA Pro API Skill](https://github.com/easyeda/easyeda-api-skill)** — live EasyEDA Pro WebSocket bridge
 - **CadQuery / OpenCASCADE**, **Manifold3D**, **gmsh**, and **scikit-fem**

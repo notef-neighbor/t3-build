@@ -482,6 +482,24 @@ class OneTable(Project):
             with self.subTest(words), self.assertRaisesRegex(ValueError, "no stiffness is known for the material .*PLA.*STEEL"):
                 pipeline.build(self.project)
 
+    def test_thermal_properties_single_table_and_b1_honesty(self):
+        steel = materials.find("steel")
+        self.assertEqual((steel.thermal_conductivity_w_mk, steel.thermal_expansion_1e6_k, steel.specific_heat_j_kgk), (51.0, 12.0, 486.0))
+        alu = materials.find("Aluminum 6061")
+        self.assertEqual((alu.thermal_conductivity_w_mk, alu.thermal_expansion_1e6_k, alu.specific_heat_j_kgk), (167.0, 23.6, 896.0))
+        # B1 honesty: modified/filled grades and generic/anisotropic materials must clear thermal traits to None
+        for unknown in ("Aluminum 7075", "PETG-CF", "Resin", "FR4", "Wood"):
+            m = materials.find(unknown)
+            self.assertIsNotNone(m, unknown)
+            self.assertIsNone(m.thermal_conductivity_w_mk, unknown)
+            self.assertIsNone(m.thermal_expansion_1e6_k, unknown)
+            self.assertIsNone(m.specific_heat_j_kgk, unknown)
+        # Titanium conductivity varies 3x across grades (CP vs Ti-6Al-4V), so k stays None while CTE & cp are known
+        ti = materials.find("Titanium")
+        self.assertIsNone(ti.thermal_conductivity_w_mk)
+        self.assertAlmostEqual(ti.thermal_expansion_1e6_k, 8.6)
+        self.assertAlmostEqual(ti.specific_heat_j_kgk, 523.0)
+
     def test_places_near_a_point_and_under_a_part(self):
         report = self.build(BEAM + '''
     d.stress("beam", fixed="-x", loaded=dict(touch="pad"), force=(0, 0, -50), size=3)

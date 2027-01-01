@@ -21,6 +21,7 @@ from .live import locked, read_json, running, write_private
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 CORE = SCRIPTS / "requirements.txt"
+PHYSICS = SCRIPTS / "requirements-physics.txt"  # apart from CORE, whose digest names the folder of the engine
 STUDIES = SCRIPTS / "requirements-studies.txt"
 UNUSED = 30 * 24 * 3600
 HELP = (
@@ -127,7 +128,7 @@ def create(studies):
     base = (
         [uv, "pip", "install", "--python", str(python)] if uv else [str(python), "-m", "pip", "install"]
     )
-    for file, wanted in ((CORE, not state), (STUDIES, studies)):
+    for file, wanted in ((CORE, not state), (PHYSICS, not state), (STUDIES, studies)):
         if wanted:
             call([*base, "--require-hashes", "-r", str(file)])
     # The first start is slow on macOS and Windows, where the system checks every new library.

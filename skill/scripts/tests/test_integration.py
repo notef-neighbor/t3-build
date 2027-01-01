@@ -276,7 +276,7 @@ class Tools(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual(mcp_server.SERVER_INFO["version"], __version__)
         self.assertEqual(m.group(1), __version__)
-        self.assertEqual(__version__, "0.6.1")
+        self.assertEqual(__version__, "0.6.2")
 
     def test_skill_quickstart_builds_and_verifies(self):
         import re
@@ -297,6 +297,28 @@ class Tools(unittest.TestCase):
             self.assertEqual(built["interference"].get("maxVolume", 0.0), 0.0)
             verified = pipeline.verify(proj)
             self.assertEqual(verified["verified"], built["version"])
+
+
+    def test_skill_robot_lines_build_as_they_are(self):
+        import re
+        from open3dbuilds import pipeline
+
+        skill_md = (SCRIPTS.parent / "SKILL.md").read_text(encoding="utf-8")
+        lines = re.search(r"\*\*Robot API, strength labels.*?```python\n(.*?)```", skill_md, re.S)[1]
+        design = """import cadquery as cq
+
+def build(d):
+    d.title = "Arm"
+    d.part("body", cq.Workplane().box(60, 60, 80).translate((0, 0, 40)), mass=900)
+    d.part("battery", cq.Workplane().box(40, 20, 20).translate((0, 40, 20)), mass=100)
+    arm = cq.Workplane().box(120, 20, 16).translate((40, 0, 90))
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder).resolve() / "arm"
+            project.mkdir()
+            (project / "design.py").write_text(design + "".join(f"    {line}\n" for line in lines.splitlines()), encoding="utf-8")
+            study, = pipeline.build(project)["studies"]
+        self.assertEqual((study["young"], study["loadLabel"], study["fixLabel"]), (2400, "Cup", "Shoulder"))
 
 
 class Language(unittest.TestCase):

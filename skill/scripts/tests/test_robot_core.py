@@ -16,7 +16,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 from open3dbuilds import live_physics, physics, robot
 from open3dbuilds.geometry import Interference
-from open3dbuilds.robot import AssemblyGraph
+from open3dbuilds.robot import AssemblyGraph, joint_spec
 from open3dbuilds.scene import Body
 
 EXAMPLES = SCRIPTS.parent / "assets/examples"
@@ -579,6 +579,25 @@ class Compiler(unittest.TestCase):
             np.testing.assert_allclose(other, relative[0], atol=1e-9)
         np.testing.assert_allclose(relative[0][1][:3, 3], [12, 0, 0], atol=1e-9)
         np.testing.assert_allclose(relative[0][0][:2, 0], [math.cos(math.radians(70)), math.sin(math.radians(70))])
+
+    def test_a_rotor_of_zero_is_not_an_unknown_rotor(self):
+        """A reaction wheel is its own rotor, so an estimate on top of it would be inertia that does not exist."""
+        motor = dict(volts=12, stall_nm=.1, rpm=3000)
+        estimate = .02 * .1 / (3000 * math.tau / 60)
+        for given, rotor, estimated in ((None, estimate, True), (0, 0, False), (0., 0, False), (1e-5, 1e-5, False)):
+            with self.subTest(armature=given):
+                g = AssemblyGraph()
+                g.part("bus", box((0, 0, 0), (100, 100, 100)))
+                g.part("wheel", box((0, 0, 60), (40, 40, 10)), density=8)
+                g.base("bus")
+                joint = g.joint("spin", "bus", "wheel", axis="z", motor=motor, armature=given)
+                self.assertAlmostEqual(joint.armature, rotor, 12)
+                self.assertIs(joint.motor["estimated"], estimated)
+                model, _ = load(g.compile())
+                self.assertAlmostEqual(model.dof_armature[model.joint("spin").dofadr[0]], rotor, 12)
+        self.assertEqual(joint_spec("free")["armature"], 0)  # without a motor there is no rotor to estimate
+        with self.assertRaisesRegex(ValueError, "armature"):
+            joint_spec("spin", motor=motor, armature=-1)
 
     def test_fixed_parts_weigh_as_one(self):
         """Fused parts have the mass, centre and inertia of the single solid."""

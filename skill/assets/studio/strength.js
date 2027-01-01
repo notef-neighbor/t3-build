@@ -7,6 +7,13 @@ let exaggerateBending = true;
 const stressCache = new Map(); // study id -> its model in the kernel, with the last load that was painted
 const section = { on: false, axis: 1, share: 0.5, normal: [0, -1, 0], d: 0 };
 const studyPart = st => DATA.parts.find(p => p.id === st.partId);
+// The middle of the part and its `radius`, made as that of the whole model. View and arrow follow it, or a small part of a
+// large robot would be a speck behind its arrow.
+const SMALLEST = 5; // mm
+function partSpan(st) {
+  const [lo, hi] = studyPart(st).bounds;
+  return { center: V3.scale(V3.add(lo, hi), 0.5), radius: Math.max(SMALLEST, V3.len(V3.sub(hi, lo)) * 0.62) };
+}
 
 function studyModel(h, lists) {
   const rest = T3Kernel.feaEval(h, [0, 0, 0]).pos.slice(), first = new Map();
@@ -295,7 +302,7 @@ const STUDY_CLICKS = {
   'btn-load-reset': st => { resetLoad(st); showArrow(st); },
   'sw-bend': (st, b) => { exaggerateBending = !exaggerateBending; b.classList.toggle('on', exaggerateBending); b.setAttribute('aria-checked', String(exaggerateBending)); paintStrength(st); },
   'btn-find-weak': st => {
-    flyTo(st.peakPt, radius * 1.15 * Math.max(1, Math.min(1.8, canvas.clientHeight / Math.max(1, canvas.clientWidth))));
+    flyTo(st.peakPt, partSpan(st).radius * 1.15 * Math.max(1, Math.min(1.8, canvas.clientHeight / Math.max(1, canvas.clientWidth))));
     showToast(`${T('最大応力', 'Peak')} ${st.peak} MPa (${peakShare(st)} · ${SF()} ${factor(st.safetyFactor)})`);
   },
   'st-explain': st => showToast(explained(st), 9000),
@@ -320,14 +327,14 @@ document.getElementById('stage').addEventListener('input', e => {
 });
 
 // The force arrow -----------------------------------------------------------------------------------
-// Its point stands on the load, its tail ends in a ball. Lengths are shares of `radius`. The length follows the root of the
+// Its point stands on the load, its tail ends in a ball. Lengths are shares of the `radius` of the part. The length follows the root of the
 // load up to the right end of the slider for the load as designed, so that a small load is still seen and a large one stays
 // on the screen. 0.25 to 0.7 is sensible for both ends.
 const HEAD = 0.16, BALL = 0.052, SHORT = 0.28, LONG = 0.62;
 const arrowHead = buildRound([[0, 0], [0.36, -1], [0, -1]], EXACT), arrowShaft = buildRound([[1, 0], [1, -1]], EXACT);
 const fullLoad = st => sliderTop(original(st)); // kg
-const arrowLength = (st, kg) => radius * (SHORT + (LONG - SHORT) * Math.sqrt(Math.min(1, kg / fullLoad(st))));
-const loadOfLength = (st, length) => fullLoad(st) * Math.max(0.03, Math.min(1, (length / radius - SHORT) / (LONG - SHORT))) ** 2;
+const arrowLength = (st, kg) => partSpan(st).radius * (SHORT + (LONG - SHORT) * Math.sqrt(Math.min(1, kg / fullLoad(st))));
+const loadOfLength = (st, length) => fullLoad(st) * Math.max(0.03, Math.min(1, (length / partSpan(st).radius - SHORT) / (LONG - SHORT))) ** 2;
 const pulled = () => held?.h === forceArrow ? held.g : null;
 let hotGrip = null; // what the mouse is on
 const loadPlace = st => st.loadOriginMm || st.loadCenter;
@@ -339,12 +346,12 @@ function arrowNow(st) {
   // It goes along with the bent surface.
   const at = site || V3.add(origin, V3.sub(middle(m.bent, m.siteTri), middle(m.rest, m.siteTri)));
   const dir = V3.norm(st.force), length = arrowLength(st, kgOf(st));
-  return { at, dir, length, tail: V3.sub(at, V3.scale(dir, length)), color: site ? NEW_SITE : EXACT, hot: g ? g.grip : hotGrip };
+  return { at, dir, length, radius: partSpan(st).radius, tail: V3.sub(at, V3.scale(dir, length)), color: site ? NEW_SITE : EXACT, hot: g ? g.grip : hotGrip };
 }
 // How far the arrow of a study may reach, for the camera.
 function arrowSpan(st) {
   const at = loadPlace(st);
-  return at && V3.len(st.force) ? [...at, ...V3.sub(at, V3.scale(V3.norm(st.force), radius * (LONG + 2 * BALL)))] : [];
+  return at && V3.len(st.force) ? [...at, ...V3.sub(at, V3.scale(V3.norm(st.force), partSpan(st).radius * (LONG + 2 * BALL)))] : [];
 }
 // After the arrow was turned without a pointer its ball may be under the panel or off the screen.
 function showArrow(st) {
@@ -357,7 +364,7 @@ function alongAxis({ at, dir }, wide, long, from = 0) {
   return new Float32Array([...V3.scale(u, wide), 0, ...V3.scale(v, wide), 0, ...V3.scale(dir, long), 0, ...o, 1]);
 }
 function drawArrow(vp, arrow) {
-  const { at, dir, length, tail, color, hot } = arrow, head = radius * HEAD, r = radius * BALL;
+  const { at, dir, length, radius, tail, color, hot } = arrow, head = radius * HEAD, r = radius * BALL;
   const shapes = [['site', arrowHead, alongAxis(arrow, head, head)], ['size', arrowShaft, alongAxis(arrow, radius * 0.018, length - head, head)], ['tilt', markerSphere, new Float32Array([r,0,0,0, 0,r,0,0, 0,0,r,0, ...tail,1])]];
   gl.uniform1i(U.mode, 0);
   // First as a ghost through the part, so that it is never lost behind it.
@@ -458,13 +465,13 @@ function cutGpu(st, m) {
   }
   return m.cut;
 }
-// `say` puts a label at a place of the model.
+// `say` puts a label at a place of the model. With the middle of the part as well, it stands off on the far side of it.
 function drawStudy(vp, st, say) {
   const m = getStressGpu(st);
   if (!m) return [say('fixed', KERNEL_UP ? T('準備中...', 'Loading...') : T('3D の計算が動いていません', 'The 3D calculation does not run'), center)];
   const cut = section.on && turnable(st), face = cut && cutGpu(st, m);
   m.edges ||= st.ec ? buildEdgeVao(st.e, [0.12, 0.14, 0.18]) : NOTHING;
-  m.fixLines ||= outline(st.fixOutlineMm, radius * 0.045, 0.55);
+  m.fixLines ||= outline(st.fixOutlineMm, partSpan(st).radius * 0.045, 0.55);
   if (m.loadLines?.of !== st.loadOutlineMm) m.loadLines = Object.assign(outline(st.loadOutlineMm, 1e9, 1), { of: st.loadOutlineMm });
   gl.uniformMatrix4fv(U.model, false, M4.ident());
   gl.uniformMatrix4fv(U.mvp, false, vp);
@@ -491,8 +498,8 @@ function drawStudy(vp, st, say) {
   if (arrow?.color === EXACT) drawDynLines(vp, m.loadLines, m.loadLines.map((_, i) => EXACT[i % 3]));
   if (arrow) drawArrow(vp, arrow);
   return [
-    say('peak', rated(st) ? T(`最大応力 強度の ${peakPct(st)}`, `Peak ${peakPct(st)} of strength`) : T(`最大応力 ${st.peak} MPa（強度は未評価）`, `Peak ${st.peak} MPa (strength not evaluated)`), m.peakAt),
-    ...(arrow ? [say(st.moving ? 'load busy' : arrow.color === NEW_SITE ? 'load busy' : 'load', st.moving ? T('再計算中...', 'Recalculating...') : `${loadLabel(st)} ${kgText(kgOf(st))}`, V3.sub(arrow.tail, V3.scale(arrow.dir, radius * BALL * 1.6)))] : []),
+    ...(cut && V3.dot(section.normal, m.peakAt) > section.d ? [] : [say('peak', rated(st) ? T(`最大応力 強度の ${peakPct(st)}`, `Peak ${peakPct(st)} of strength`) : T(`最大応力 ${st.peak} MPa（強度は未評価）`, `Peak ${st.peak} MPa (strength not evaluated)`), m.peakAt, partSpan(st).center)]),
+    ...(arrow ? [say(st.moving ? 'load busy' : arrow.color === NEW_SITE ? 'load busy' : 'load', st.moving ? T('再計算中...', 'Recalculating...') : `${loadLabel(st)} ${kgText(kgOf(st))}`, V3.sub(arrow.tail, V3.scale(arrow.dir, arrow.radius * BALL * 1.6)))] : []),
     ...(st.fixOriginMm || st.fixedCenter ? [say('fixed', fixLabel(st), st.fixOriginMm || st.fixedCenter)] : []),
   ];
 }

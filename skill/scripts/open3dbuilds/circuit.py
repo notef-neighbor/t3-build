@@ -251,33 +251,63 @@ def _parse_wrdata(path: Path) -> list[list[float]]:
             nums = [float(x) for x in parts]
         except ValueError:
             continue
-        if all(math.isfinite(x) for x in nums):
-            rows.append(nums)
+        if not all(math.isfinite(x) for x in nums):
+            raise ValueError(f"SPICE simulation failed: a value is not finite at time {nums[0]:.6g} s")
+        rows.append(nums)
     return rows
 
 
-def _run_ngspice(netlist: str, wrdata_file: Path, timeout_s: float = 15.0) -> tuple[list[list[float]], str]:
+_SPICE_SCALE = {"t": 1e12, "g": 1e9, "meg": 1e6, "k": 1e3, "mil": 25.4e-6, "m": 1e-3, "u": 1e-6, "n": 1e-9, "p": 1e-12, "f": 1e-15}
+
+
+def _tran_stop(text: str) -> float | None:
+    """The stop time in s of the last transient in a netlist or in an expanded ngspice listing."""
+    stop = None
+    for card in re.finditer(r"^[ \t]*(?:\d+[ \t]*:[ \t]*)?\.?tran[ \t]+\S+[ \t]+(\S+)", text, re.I | re.M):
+        number = re.fullmatch(r"([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(meg|mil|[tgkmunpf])?[a-z]*", card[1].lower())
+        stop = float(number[1]) * _SPICE_SCALE.get(number[2], 1.0) if number else None
+    return stop
+
+
+def _run_ngspice(netlist: str, wrdata_file: Path, signals: int, timeout_s: float = 15.0) -> tuple[list[list[float]], str]:
+    """Time and `signals` values per solver point of a transient that reached its stop time. Anything less raises.
+
+    ngspice exits with 0 after it gave up halfway, so neither its exit code nor the presence of data proves a result.
+    """
     binary = find_ngspice()
     if not binary:
         raise ValueError("ngspice is not installed. Install with: brew install ngspice")
     cir_path = wrdata_file.parent / "sim.cir"
     cir_path.write_text(netlist, encoding="utf-8")
-    proc = subprocess.run(
-        [str(Path(binary).absolute()), "-b", cir_path.name],
-        cwd=cir_path.parent,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_s,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [str(Path(binary).absolute()), "-b", cir_path.name],
+            cwd=cir_path.parent,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"SPICE simulation failed: no result after {timeout_s:g} s. Shorten the transient or use a larger step") from exc
     log = (proc.stdout + "\n" + proc.stderr).strip()
     rows = _parse_wrdata(wrdata_file)
     if not rows:
         err_lines = [l.strip() for l in log.splitlines() if re.search(r"error|fatal|abort|singular", l, re.I)]
         detail = "; ".join(err_lines[:4]) if err_lines else f"ngspice exited with code {proc.returncode}"
         raise ValueError(f"SPICE simulation failed: {detail}")
+    # The listing has numbers where the netlist may have parameters.
+    stop, last = _tran_stop(log) or _tran_stop(netlist), rows[-1][0]
+    if not stop:
+        raise ValueError("SPICE simulation failed: the stop time of the transient is unknown, so nothing shows that it finished")
+    gave_up = re.search(r"^(?:doAnalyses:|.*simulation\(s\) aborted).*$", log, re.M)
+    if gave_up or abs(last - stop) > 1e-3 * stop:
+        raise ValueError(f"SPICE simulation failed: incomplete transient, stopped at {last * 1000:.6g} of {stop * 1000:.6g} ms"
+                         + (f". {gave_up[0].strip()}" if gave_up else ""))
+    if any(len(row) != signals + 1 for row in rows):
+        raise ValueError(f"SPICE simulation failed: expected {signals} signal(s), got {len(rows[-1]) - 1}")
     return rows, log
 
 
@@ -384,9 +414,7 @@ quit
 .end
 """
         wr_path.unlink(missing_ok=True)
-        rows, _ = _run_ngspice(netlist, wr_path)
-        if len(rows[-1]) != 7 or rows[-1][0] < dur_ms * 0.999e-3:
-            raise ValueError("Incomplete motor transient")
+        rows, _ = _run_ngspice(netlist, wr_path, 6)
         times = [r[0] for r in rows]
         winding_ma = [r[3] / 0.05 * 1000 for r in rows]
         return netlist, rows, times, winding_ma, _time_average(times, winding_ma, start)
@@ -608,9 +636,7 @@ quit
 .endc
 .end
 """
-        rows, _ = _run_ngspice(netlist, wr_path)
-    if len(rows[-1]) != 7 or rows[-1][0] < 0.007999:
-        raise ValueError("Incomplete gadget transient")
+        rows, _ = _run_ngspice(netlist, wr_path, 6)
 
     times, bus, rail, source_i, led_i, gpio, ldo_i = zip(*rows)
     total_ma = [-1000 * i for i in source_i]
@@ -1368,9 +1394,7 @@ def simulate_pcb_power_tree(project: Path, *, supply_v: float | None = None,
 
     netlist, probes = _emit_power_netlist(model, title, duty)
     with tempfile.TemporaryDirectory(prefix="t3build_pcb_spice_") as tmp:
-        rows, _log = _run_ngspice(netlist, Path(tmp) / "pcb_wave.dat")
-    if len(rows[-1]) != len(probes) + 1 or rows[-1][0] < 0.009999:
-        raise ValueError("Incomplete PCB power transient")
+        rows, _log = _run_ngspice(netlist, Path(tmp) / "pcb_wave.dat", len(probes))
     columns = list(zip(*rows))
     times = columns[0]
     data = dict(zip(probes, columns[1:]))
@@ -1531,30 +1555,32 @@ def simulate_custom_netlist(project: Path | None, netlist: str, probes: list[str
     # Detect existing .tran line or add a clean default
     tran_line = None
     for line in clean_lines:
-        if line.strip().lower().startswith(".tran "):
+        if line.lower().split()[:1] == [".tran"]:
             tran_line = line.strip()[1:]
             break
-    body = "\n".join(l for l in clean_lines if not l.strip().lower().startswith(".tran "))
+    body = "\n".join(l for l in clean_lines if l.lower().split()[:1] != [".tran"])
     tran_cmd = tran_line or "tran 50u 10m 0 50u uic"
+    chosen = chosen[:3]
 
     with tempfile.TemporaryDirectory(prefix="t3build_custom_spice_") as tmp:
         wr_path = Path(tmp) / "custom.dat"
-        probe_expr = " ".join(chosen[:3])
+        probe_expr = " ".join(chosen)
         wrapped = f"""{body}
 .{tran_cmd}
 
 .control
 set wr_singlescale
 set wr_vecnames
+listing expand
 run
 wrdata {wr_path.name} {probe_expr}
 quit
 .endc
 .end
 """
-        rows, _log = _run_ngspice(wrapped, wr_path)
+        rows, _log = _run_ngspice(wrapped, wr_path, len(chosen))
 
-    n_sig = min(len(chosen), len(rows[0]) - 1) if rows else 0
+    n_sig = len(chosen)
     times = [r[0] for r in rows]
     packed = _downsample([[round(r[0] * 1000.0, 4), *[round(r[1 + k], 4) for k in range(n_sig)]] for r in rows])
     colors = ("#38bdf8", "#d97757", "#4ade80")
@@ -1581,7 +1607,7 @@ quit
         "engine": ngspice_version(),
         "metrics": metrics,
         "verdict": "pass",
-        "checks": [{"id": "spice_converged", "status": "pass", "label": f"Converged cleanly ({len(rows)} time points)"}],
+        "checks": [{"id": "spice_converged", "status": "pass", "label": f"Converged to the stop time of {times[-1] * 1000:g} ms ({len(rows)} time points)"}],
         "channels": channels,
         "waveforms": wf,
         "netlist": netlist,

@@ -309,6 +309,7 @@ def render(source, work, version, settings, parent, asked=()):
     if d.spin_settings:
         d.driver["spin"] = spin_model(d)
     beds = lay_out(d)
+    d.warnings += d.density_warnings()
     if robot and robot.poses:
         check["poses"], warnings = check_poses(robot, d.t)
         d.warnings += warnings

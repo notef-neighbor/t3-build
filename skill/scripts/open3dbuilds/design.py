@@ -16,6 +16,25 @@ from .live import Live, resolve_language
 from .robot import COLLISION_SHAPES, MOTOR_KEYS, SENSORS, WORLD, joint_spec, one_of
 
 
+DEFAULT_DENSITY = 1.24  # g/cm³, of PLA
+# Typical values in g/cm³, only to say how wrong the default is. Nothing is computed with them.
+TYPICAL_DENSITY = {
+    "PLA": 1.24, "PETG": 1.27, "TPU": 1.21, "PC": 1.20, "ABS": 1.04, "ASA": 1.07, "NYLON": 1.14, "PA12": 1.01, "POM": 1.41,
+    "ALUMINUM": 2.70, "ALUMINIUM": 2.70, "STEEL": 7.85, "STAINLESS": 7.9, "IRON": 7.87, "BRASS": 8.5, "BRONZE": 8.8,
+    "COPPER": 8.96, "TITANIUM": 4.5, "MAGNESIUM": 1.74, "GLASS": 2.5, "CONCRETE": 2.4, "FR4": 1.85, "PLYWOOD": 0.65, "WOOD": 0.6,
+}  # fmt: skip
+NEAR_DEFAULT = .05  # a typical density this close to the default needs no word. 3 to 10 % is sensible
+
+
+def doubtful_density(material):
+    """None if the default density fits the material, else the typical one, or 0 for a material that nobody knows here."""
+    if not (material or "").strip():
+        return None
+    known = [TYPICAL_DENSITY[word] for word in re.findall(r"[A-Z0-9]+", material.upper()) if word in TYPICAL_DENSITY]
+    far = [value for value in known if abs(value / DEFAULT_DENSITY - 1) > NEAR_DEFAULT]
+    return far[0] if far else None if known else 0
+
+
 def scalar(x, key="number"):
     if isinstance(x, bool) or not isinstance(x, (float, int, np.number)) or not math.isfinite(x):
         raise ValueError(f"{key} must be a finite number")
@@ -91,12 +110,14 @@ class Part:
     info: dict = field(default_factory=dict)
     mass_g: float = None  # as weighed. It decides the density
     collide: str = "hull"
+    assumed: bool = False  # neither a density nor a mass was stated
 
-    def weigh(self):
+    def weigh(self, volume=None):
         """Everything that computes a mass reads the density, so let it lead to the stated mass."""
         if self.mass_g is not None:
-            mesh = isinstance(self.shape, trimesh.Trimesh)
-            volume = abs(float(self.shape.volume if mesh else self.shape.Volume()))
+            if volume is None:
+                mesh = isinstance(self.shape, trimesh.Trimesh)
+                volume = abs(float(self.shape.volume if mesh else self.shape.Volume()))
             if volume > 1e-8:  # prepare() refuses anything smaller
                 self.density = self.mass_g * 1000 / volume
 
@@ -291,7 +312,7 @@ class Design:
             color,
             material,
             process,
-            1.24 if density is None else density,
+            DEFAULT_DENSITY if density is None else density,
             vec(explode),
             vec(print_rot),
             note,
@@ -300,6 +321,7 @@ class Design:
             weighed=density is not None or mass is not None or process == "print",
             mass_g=None if mass is None else float(mass),
             collide=collide,
+            assumed=density is None and mass is None,
         )
         self.parts[key].weigh()
         if key in self.sketched:
@@ -409,13 +431,13 @@ class Design:
         self.robot["base"] = {"part": self._robot_part(part, "base"), "free": free}
 
     def joint(self, name, parent, child, *, kind="hinge", axis="z", at=(0, 0, 0), limits=None, motor=None,
-              damping=0.0, frictionloss=0.0, armature=0.0):
+              damping=0.0, frictionloss=0.0, armature=None):
         """Let `child`, one part or a list that moves as one, move against `parent`.
 
         `at` is a point on the axis. Limits are degrees or mm from the assembled pose. A motor is
         dict(volts=, stall_nm=, rpm=) on a hinge, dict(volts=, stall_n=, mm_s=) on a slide, or the name
-        of a motor preset. `armature` is the rotor inertia at the output in kg·m² or kg. With a motor, 0
-        means that the compiler estimates it.
+        of a motor preset. `armature` is the rotor inertia at the output in kg·m² or kg. None lets the
+        compiler estimate it for a motor. 0 adds nothing, for a rotor that is a part itself, such as a reaction wheel.
         """
         uid(name)
         if name in self.robot["joints"]:
@@ -528,6 +550,31 @@ class Design:
             raise ValueError(f"Input missing or outside inputs/: {name}")
         return p
 
+    def density_warnings(self):
+        """A sentence for each material whose made parts silently weigh as much as PLA. Bought ones are reported without a weight."""
+        groups = {}
+        for p in self.parts.values():
+            if p.assumed and p.process in ("print", "cut") and doubtful_density(p.material) is not None:
+                groups.setdefault(p.material.strip(), []).append(p.id)
+        found = []
+        for material, keys in groups.items():
+            typical, names = doubtful_density(material), ", ".join(keys)
+            only_cut = all(self.parts[k].process == "cut" for k in keys)
+            found.append(self.t(
+                f"{names}：材料“{material}”没有给出密度，" + ("报告不列重量，物理计算" if only_cut else "重量")
+                + f"按 PLA 的 {DEFAULT_DENSITY} g/cm³ 计算"
+                + (f"（典型值约 {typical:g}）" if typical else "") + "。请在 d.part() 中设置 density= 或 mass=",
+                f"{names}: no density is stated for the material \"{material}\", so "
+                + ("the report omits weight and physics assumes " if only_cut else "the weight is computed with ")
+                + f"{DEFAULT_DENSITY} g/cm³, the density of PLA" + (f", not about {typical:g}" if typical else "")
+                + ". Set density= or mass= in d.part()",
+                f"{names}: 材料「{material}」の密度が指定されていないため、"
+                + ("レポートでは重さを未記載とし、物理計算では " if only_cut else "重さを ")
+                + f"PLA の {DEFAULT_DENSITY} g/cm³ で計算しています"
+                + (f"（代表値は約 {typical:g}）" if typical else "") + "。d.part() に density= か mass= を指定してください",
+            ))
+        return found
+
     def consistent(self):
         """Do the steps and motions fit the parts? Raises what is wrong."""
         if not self.parts:
@@ -588,7 +635,24 @@ class Design:
         self.apply_sketches()
         self.clearances = [c for c in self.clearances if c[0] in self.parts and c[1] in self.parts]
         self.check_clearances()
+        self.check_solids()
         self.machine = configure(dict(self.settings), self.bed)
+
+    def check_solids(self):
+        """Hold every part against what a build asks of it, with the triangles that the recorder already has."""
+        if not self.recorder:
+            return
+        from .geometry import measure
+
+        for key, p in self.parts.items():
+            entry, mesh = self.recorder.now[key], None
+            if (self.tolerance, self.angle) == self.recorder.quality and isinstance(p.shape, cq.Shape):
+                shown = self.recorder.load(entry["mesh"])
+                mesh = trimesh.Trimesh(*shown.shell(), process=False) if shown else None
+            try:
+                entry["volume"] = measure(p, self.tolerance, self.angle, mesh)[1]
+            except ValueError as exc:
+                self.obstacle = self.obstacle or str(exc)
 
     def pinned(self):
         """Parameters set by hand to something other than the default in the code."""

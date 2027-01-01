@@ -4,7 +4,7 @@ description: "T3 Build — Multi-model 3D Hardware Studio for T3 Code (Design it
 license: Apache-2.0
 compatibility: "Python 3.9+ CLI and WebGL 2 browser (isolated Python 3.12 engine via uv for CadQuery, Manifold3D, gmsh + scikit-fem, MuJoCo 4.2; optional Sculta, ngspice, Rust t3-pcb, clang/rustc, and EasyEDA Pro bridge)."
 metadata:
-  version: "0.6.1"
+  version: "0.6.2"
 ---
 
 # T3 Build — Design it · Try it · Build it
@@ -58,7 +58,7 @@ d.part("arm", arm, mass=350, color="#ff7a1a"); d.base("body", free=True)   # mas
 d.joint("elbow", "body", "arm", axis="y", at=(0, 0, 90), limits=(0, 120), motor=dict(volts=12, stall_nm=2, rpm=60))
 d.fix("battery", "body"); d.sensor("imu", "body", kind="imu", at=(0, 0, 60))   # every part needs a joint or a fix
 d.pose("stand"); d.pose("wave", elbow=90)   # starts in "stand". build checks every pose for overlaps
-d.stress("arm", fixed="-x", loaded="+x", force=(0, 0, -10), fix_label="Shoulder", load_label="Cup")   # FEA, solved by build
+d.stress("arm", fixed="-x", loaded="+x", force=(0, 0, -10), young=2400, fix_label="Shoulder", load_label="Cup")   # FEA, solved by build
 # shell: t3build physics DIR --mode stability · t3build robot export DIR · t3build video DIR --view orbit
 ```
 
@@ -80,6 +80,8 @@ See [docs/API-REFERENCE.md](docs/API-REFERENCE.md) for full CLI options, MCP too
 | A board open in EasyEDA Pro | `easyeda status`, then `easyeda pull DIR --enclosure` | As above |
 | A quick mesh shape, or a `.sculta` script | `sculta eval DIR --script FILE` (or `--code`) | `build` |
 | A STEP, STL, OBJ, 3MF, SVG or DXF file | `init DIR --from-file FILE` | [inputs.md](references/inputs.md) |
+
+**Check lofts yourself.** `cq.Solid.makeLoft` and `.loft()` through about 12 or more sections can return a solid with a third of the right volume that still counts as valid, and nothing here notices. Compare `solid.Volume()` with an estimate (mean section area × length) in `d.check`, or loft fewer sections at a time.
 
 Prefer CadQuery in `design.py` for anything with fits, sliders or a STEP file as the goal. Sculta gives meshes: fast, but its only parameter is the scale.
 
@@ -172,7 +174,11 @@ d.sensor("imu", "torso", kind="imu", at=(0, 0, 1200))  # imu, force, torque, tou
 
 **Video.** `video DIR` writes `simulation.mp4` (H.264) without a browser: the imported trajectory if there is one, else the last `physics` run of this version, else a simulation made for the film (a robot stands, takes a push and goes through its poses; a mechanism is driven; loose parts drop). `--source`, `--view iso|front|side|top|orbit`, `--seconds`, `--out FILE.mp4`. It needs `ffmpeg` and says how to install it. An external trajectory stays an external calculation in a film too, so say so.
 
-**Strength.** `d.stress("part_id", fixed="-x", loaded="+x", force=(0, 0, -10), young=2400, poisson=0.35, size=3.5, fix_label="Wall", load_label="Bag")` makes `build` compute peak and p95 von Mises stress (MPa) and deflection (mm). Its tab is interactive, also in `t3_preview.html` without a server: drag the force arrow to change size and direction, see the weakest direction and cut the part open. Dropping the arrow at another place needs the Studio. The kg value estimates where yielding **starts** at the peak element. It is not a safe working load, so do not promise it as one.
+**Strength.** `d.stress("part_id", fixed="-x", loaded="+x", force=(0, 0, -10), young=2400, poisson=0.35, size=3.5, fix_label="Wall", load_label="Bag")` makes `build` compute peak and p95 von Mises stress (MPa) and deflection (mm). Its tab is interactive, also in `t3_preview.html` without a server: drag the force arrow to change size and direction, see the weakest direction and cut the part open. Dropping the arrow at another place needs the Studio. The kg value estimates where yielding **starts** at the peak element. It is not a safe working load, so do not promise it as one. `young` is in MPa and required. A material without a known yield strength gives `notEvaluated`, which is not a pass.
+
+**Weight.** Without `density=` (g/cm³) or `mass=` (g), every part weighs as PLA, 1.24, whatever its `material` says. `build` names the printed and cut ones in `printWarnings`, and the report leaves the weight of bought ones open: state one of the two.
+
+**What is not computed.** Every solver runs alone, and its result goes one way into the next. Plasma, neutrons, superconductor limits, magnetic fields, heat flow, fluids, cloth and fracture are not simulated. Of a fusion device, T3 Build makes the shape and checks the static strength of single parts. Say so, and bring other results in with `trajectory` under their own name.
 
 ## Circuit board, SPICE simulation & enclosure
 

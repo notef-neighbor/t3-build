@@ -5,6 +5,28 @@ Versioning follows `MAJOR.MINOR.PATCH` and stays in lockstep across `VERSION`, `
 
 ---
 
+## [0.6.2] - 2027-01-01
+
+Honesty & GUI stabilization patch ahead of the `v0.7.0` foundational refactor — closing false-PASS loopholes (Benchmark B1), fixing all Playtester #2 GUI findings, pinning physics dependencies, and hardening volume/density/inertia checks without adding any architectural bloat.
+
+### Fixed
+- **Zero-False-PASS SPICE Verification (`scripts/open3dbuilds/circuit.py`)**: Unified transient completion, abort-log, non-finite value, channel-count, and timeout verification inside `_run_ngspice` (deleting 3 duplicate checks) so `circuit netlist` and all other SPICE entrypoints fail cleanly whenever ngspice stops early (e.g., `2.056 / 4 ms`).
+- **Explicit `armature=0` Preserved (`robot.py`, `design.py`)**: Distinguished explicit `armature=0` (e.g., reaction wheels whose inertia is already in the `Body`) from `None` (unknown/estimated).
+- **Silent Density Assumption Warning (`design.py`, `pipeline.py`, `step.py`)**: Emits explicit warnings in both `step` and `build` when a printed/cut part specifies a non-plastic material name without `density=` or `mass=` instead of silently assuming `1.24 g/cm³`.
+- **Consistent Volume Check & Curved-Solid Mesh Fallback (`geometry.py`, `design.py`)**: Runs the same volume check in `step` and `build`, trusting converged two-level mesh volume (`≤ 0.2%` delta) when B-rep volume integration diverges on long closed swept surfaces.
+- **Pinned Physics Dependencies & Drift Detection (`doctor.py`, `environment.py`, `requirements-physics.in/.txt`)**: Fixed `t3build update mujoco` so it installs pinned `mujoco` + `websockets` instead of `--upgrade` (which previously bumped `numpy` to `2.6.0` and broke `numba`), and added pin-drift diagnostics in `t3build doctor`.
+- **Try it Under-Floor Camera Guard & GUI Polish (`assets/studio/input.js`, `frame.js`, `strength.js`, `drawer.js`, `studio.css`)**:
+  - Unified `stayAboveDesk()` constraint across orbit, pan, zoom, and render frames so the camera never dips below the desk plane in `Try it` (verified on PC 1280×800 and Mobile 390×844 across 180–260 px upward drags).
+  - Auto-frames the stressed part when opening/switching Strength tabs, scales the force arrow to the part's bounding box, and offsets the Peak Stress callout diagonally with a leader line so the red hotspot is never covered.
+  - Enhanced dark-part selection visibility with adaptive warm tint + 2.5 px bright rim; clicking `Parts` smooth-scrolls directly to the parts list (and expands collapsed mobile sheets).
+- **Documentation (`skill/SKILL.md`, `skill/docs/API-REFERENCE.md`)**: Fixed `d.stress(...)` example in `SKILL.md` (`young=2400`), documented `makeLoft` volume caution, and clarified honest multiphysics scope.
+
+### Verification
+- **Benchmark B1 Anti-False-PASS Gate (`scripts/tests/test_b1_honesty.py`)**: **15/15 PASS** (aborted SPICE across all 4 entrypoints, diverged physics / broken FEA, unknown-yield material `notEvaluated`, and 7 degenerate mesh cases).
+- Full test suite: Python (`727` tests, 0 failures), Rust `t3_kernel` (`30/30`), Rust `t3-pcb` (`26/26`), `node --check` (`16/16`), Python 3.9.6 & 3.12 `py_compile`, `t3build doctor` (`0.6.2`), **38 MCP tools**, 0 leaks, 0 B skill diff.
+
+---
+
 ## [0.6.1] - 2027-01-01
 
 Hands-on UX & accuracy polish from blind desktop/mobile GUI playtesting, 3 zero-hint real-world robot builds, and external engineering review — fixing all 7 critical Studio UX bugs, adding universal headless **MP4 simulation video export (`t3build video` / 38th MCP tool `t3build_video`)**, raising FEA cantilever accuracy to `<1.2%` of theory, and eliminating Studio startup timeouts.

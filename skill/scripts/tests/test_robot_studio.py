@@ -239,6 +239,76 @@ class HumanoidOfflineTest(RobotPage):
                 self.assertLessEqual(page.js("document.getElementById('dock-wrap').getBoundingClientRect().right - innerWidth"), 0)
                 self.assertEqual(self.page("logged"), [])
 
+    # Height of the eye, and how many of the parts have their middle on the free stage.
+    SEEN = """(() => { const { left, top, right, bottom } = freeArea(), w = canvas.clientWidth, h = canvas.clientHeight, vp = cameraVp(w, h);
+      const at = DATA.parts.map(p => project2D(vp, matPt(partMatrix(p), p.com), w, h));
+      return [getEye()[2], at.filter(p => p && p[0] > left && p[0] < right && p[1] > top && p[1] < bottom).length / at.length]; })()"""
+
+    def stroke(self, kind, start, by, steps=10):
+        """One stroke of the mouse, its right button, or of one or two fingers. Gives what is seen after every step."""
+        page, seen = self.page, []
+        fingers = [[start[0] + 50 * i, start[1]] for i in range(2 if kind == "two fingers" else 1)]
+        mouse, button = kind in ("left", "right"), {"button": kind}
+        if mouse:
+            page("mouse", do="move", args=start)
+            page("mouse", do="down", args=[button])
+        else:
+            page("touch", type="touchStart", points=fingers)
+        for k in range(1, steps + 1):
+            at = [[x + by[0] * k / steps, y + by[1] * k / steps] for x, y in fingers]
+            if mouse:
+                page("mouse", do="move", args=at[0])
+            else:
+                page("touch", type="touchMove", points=at)
+            seen.append(page.js(self.SEEN))
+        if mouse:
+            page("mouse", do="up", args=[button])
+        else:
+            page("touch", type="touchEnd", points=[])
+        return seen
+
+    def test_the_eye_never_goes_below_the_desk(self):
+        for size, orbit, pan in (((1280, 800), "left", "right"), ((390, 844), "one finger", "two fingers")):
+            for kind, least in ((orbit, 0.9), (pan, 0.3)):
+                with self.subTest(size=size, kind=kind):
+                    page = self.offline("try", size)
+                    page("click", sel="#try-joints")  # closes the panel again
+                    page("click", sel="#btn-try-resetview")
+                    time.sleep(0.4)
+                    first = page.js(self.SEEN)
+                    self.assertGreater(first[1], 0.9)
+                    low = size[1] * 0.45
+                    for by in (-180, -260):  # each stroke alone is longer than the 120 px that hid the robot
+                        seen = self.stroke(kind, [30, low], (0, by))
+                        self.assertGreater(min(eye for eye, _ in seen), 0)
+                        self.assertGreater(min(share for _, share in seen), least)
+                        self.assertLess(seen[-1][0], first[0])
+                    # Nor by going away while the view is as low as it gets, and the next stroke still works.
+                    page.js("canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: 900 }))")
+                    self.assertGreater(page.js(self.SEEN)[0], 0)
+                    self.stroke(orbit, [30, 120], (0, 150))
+                    self.assertGreater(page.js(self.SEEN)[0], first[0] / 2)
+                    self.assertEqual(self.page("logged"), [])
+
+    def test_the_desk_lifts_any_camera(self):
+        """Also one that no pointer moved there, and one that looks at a place below the desk or zooms in close."""
+        page = self.offline("try")
+        frames = "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
+        for pitch, z, dist in ((-1.5, 50, 900), (-0.3, -200, 900), (0.2, -900, 300), (1.4, -900, 300), (0.2, 900, 100), (0.0, 400, 20)):
+            page.js(f"cam.pitch = {pitch}; cam.target[2] = {z}; cam.dist = {dist}; {frames}")
+            eye_z, finite = page.js("[getEye()[2], Number.isFinite(cam.pitch) && Number.isFinite(cam.target[2])]")
+            self.assertTrue(finite, (pitch, z, dist))
+            self.assertGreater(eye_z, 0, (pitch, z, dist))
+        # Zooming in hard and panning down must never produce NaN camera state.
+        page("click", sel="#btn-try-resetview")
+        for _ in range(15):
+            page.js("canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -120 }))")
+        self.stroke("right", [640, 200], (0, 400))
+        self.assertTrue(page.js("Number.isFinite(cam.pitch) && Number.isFinite(cam.target[2]) && getEye()[2] > 0"))
+        # The Editor has no desk, so there one may look from below.
+        page.js(f"switchTab('editor'); cam.pitch = -1.2; {frames}")
+        self.assertEqual(page.js("cam.pitch"), -1.2)
+
     def test_unbuilt_edit_notice(self):
         for size in (DESKTOP, PHONE):
             with self.subTest(size):
@@ -389,8 +459,14 @@ def build(d):
         self.open("editor")
         if not self.page.js("drawerOpen"):
             self.page("click", sel="#btn-drawer")
+            self.settled()
+            self.page.js(f"{self.SCROLL} = 0")
         time.sleep(0.4)
         return self.page
+
+    def settled(self):
+        """Waits until a smooth scroll has ended."""
+        self.page.js(f"new Promise(done => {{ let last = null, same = 0; const look = () => {{ const at = {self.SCROLL}; same = at === last ? same + 1 : 0; last = at; if (same > 15) done(); else requestAnimationFrame(look); }}; look(); }})")
 
     def middle(self, selector):
         return self.page.js(f"(() => {{ const r = document.querySelector({json.dumps(selector)}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()")
@@ -505,6 +581,51 @@ def build(d):
                 page("press", key="Escape")
                 self.assertEqual(page.js("[litPartId, document.querySelectorAll('.part-row.selected').length]"), [None, 0])
                 self.assertFalse(any(lit for _, lit, *_ in page.js(self.STYLES)))
+
+    def test_a_black_part_shines_when_it_is_chosen(self):
+        """Measured on the picture: the middle of the part, and its rim against what is around it."""
+        page = self.start()
+        page.wait("partMeshes[0].gpu.count > 0")
+        page.js("DATA.parts.forEach(p => { p.color = '#16191d'; }); packParts(); setView('top')")
+        bright = """new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => {
+          const w = canvas.clientWidth, h = canvas.clientHeight, k = canvas.width / w, p = DATA.parts[9], px = new Uint8Array(4), seen = [];
+          for (const x of [0, 1]) { const at = project2D(cameraVp(w, h), [x ? p.bounds[1][0] : p.com[0], p.com[1], p.bounds[1][2]], w, h);
+            gl.readPixels(Math.round((at[0] + x * 1.5) * k), Math.round((h - at[1]) * k), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); seen.push((px[0] + px[1] + px[2]) / 765); }
+          done(seen); })))"""
+        plain = page.js(bright)
+        self.assertLess(max(plain), 0.35)
+        page.js("lightPart('tile_09')")
+        middle, rim = page.js(bright)
+        self.assertGreater(middle, 0.5)
+        self.assertGreater(rim, 0.75)
+        dark, white = page.js("['#16191d', '#ffffff'].map(color => glowOf({ color })[3])")
+        self.assertGreater(dark, white + 0.3)
+        self.assertEqual(page.js("gl.getError()"), 0)
+
+    def test_the_parts_button_goes_to_the_list(self):
+        top = """(() => { const e = document.querySelector('.part-item').getBoundingClientRect(), box = document.querySelector('#drawer .drawer-scroll').getBoundingClientRect(); return e.top - box.top; })()"""
+        for size in ((1280, 800), (390, 844)):
+            with self.subTest(size):
+                page = self.start(size)  # open, with the sliders at the top
+                page.js("document.getElementById('drawer').style.maxHeight = '300px'")
+                time.sleep(0.4)  # it shrinks slowly
+                self.assertGreater(page.js(top), 200)
+                page("click", sel="#btn-drawer")
+                self.settled()
+                self.assertAlmostEqual(page.js(top), 6, delta=2)
+                self.assertTrue(page.js("drawerOpen"))
+                page("click", sel="#btn-drawer")  # the list is there, so now it closes
+                self.assertFalse(page.js("drawerOpen"))
+                page.js(f"{self.SCROLL} = 0")
+                page("click", sel="#btn-drawer")
+                self.settled()
+                self.assertAlmostEqual(page.js(top), 6, delta=2)
+                if size[0] < 560:
+                    page("click", sel=".sheet-handle")
+                    page("click", sel="#btn-drawer")
+                    self.settled()
+                    self.assertEqual(page.js("[drawerOpen, sheetCollapsed]"), [True, False])
+                    self.assertAlmostEqual(page.js(top), 6, delta=2)
 
     def test_a_part_chosen_on_the_model_shows_its_row(self):
         page = self.start()

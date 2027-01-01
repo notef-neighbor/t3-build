@@ -148,7 +148,7 @@ def examine(project, settings, recorder, asked=()):
         module["build"](d)
         known(d, asked)
         d.finish_preview()
-        warnings = printability(d, recorder)
+        warnings = printability(d, recorder) + d.density_warnings()
         if d.obstacle:
             warnings.append(f"build would stop here: {d.obstacle}")
     except (Exception, SystemExit) as exc:

@@ -251,6 +251,120 @@ class Strength(unittest.TestCase):
             self.assertIn("判定していません", result["ja"][result["reason"]])
 
 
+COIL = """import cadquery as cq
+import numpy as np
+
+def coil():
+    \"\"\"A closed bar of 7 x 7 mm with one long face per side, which the volume integral of the CAD kernel gets 2 % wrong.\"\"\"
+    def center(t):
+        r = 60 + 12 * np.cos(3 * t)
+        return np.stack([r * np.cos(t), r * np.sin(t), 12 * np.sin(3 * t)], -1)
+    t = np.linspace(0, 2 * np.pi, 41)
+    along = center(t + 1e-4) - center(t - 1e-4)
+    along /= np.linalg.norm(along, axis=1)[:, None]
+    out = center(t) * (1, 1, 0)
+    out -= (out * along).sum(1)[:, None] * along
+    out /= np.linalg.norm(out, axis=1)[:, None]
+    side = np.cross(along, out)
+    rails = [(center(t) + 3.5 * (u * out + v * side))[:-1] for u, v in ((1, 1), (-1, 1), (-1, -1), (1, -1))]
+    edges = [cq.Edge.makeSpline([cq.Vector(*map(float, p)) for p in rail], periodic=True) for rail in rails]
+    faces = [cq.Face.makeRuledSurface(edges[k], edges[(k + 1) % 4]) for k in range(4)]
+    solid = cq.Solid.makeSolid(cq.Shell.makeShell(faces))
+    return solid if solid.Volume() > 0 else cq.Solid(solid.wrapped.Reversed())
+
+def build(d):
+"""
+
+
+class Weight(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.project = Path(folder.name).resolve()
+
+    def write(self, *lines):
+        (self.project / "design.py").write_text(COIL + "".join(f"    {line}\n" for line in lines), encoding="utf-8")
+
+    def test_a_converged_mesh_outweighs_a_wrong_integral(self):
+        from open3dbuilds import pipeline, step
+
+        self.write('d.part("coil", coil(), mass=100)')
+        stepped = step.step(self.project)
+        self.assertNotIn("build would stop", str(stepped))
+        part, = pipeline.build(self.project)["parts"]
+        area_times_length = 49 * 440.5  # the section stays at right angles to the centre line, so this is the volume
+        self.assertAlmostEqual(part["volume"] / area_times_length, 1, 2)
+        self.assertLess(part["meshVolumeError"], .002)
+        self.assertAlmostEqual(part["solidGrams"], 100)
+        self.assertIn(f"{part['volume'] / 1000:.3g} cm³", stepped["sizes"]["coil"])
+
+    def test_a_coarse_mesh_stops_step_and_build_alike(self):
+        from open3dbuilds import pipeline, step
+
+        self.write("d.tolerance, d.angle = 1, 1", 'd.part("ball", cq.Workplane().sphere(3))')
+        warning, = [w for w in step.step(self.project)["warnings"] if "build would stop here" in w]
+        self.assertRegex(warning, "ball: mesh volume differs from B-rep by .*refine tessellation")
+        with self.assertRaisesRegex(ValueError, "ball: mesh volume differs from B-rep"):
+            pipeline.build(self.project)
+
+    def test_a_material_without_its_density_is_named(self):
+        from open3dbuilds import pipeline
+
+        self.write("d.lang = 'en'", "box = lambda i: cq.Workplane().box(10, 10, 10).translate((20 * i, 0, 0))",
+                   'd.part("rail", box(0), material="Aluminum 6061")', 'd.part("foot", box(1), material="Aluminum 6061", process="cut")',
+                   'd.part("odd", box(2), material="Unobtainium")', 'd.part("plain", box(3))',
+                   'd.part("petg", box(4), material="PETG-CF")', 'd.part("dense", box(5), material="steel", density=7.85)',
+                   'd.part("weighed", box(6), material="steel", mass=8)', 'd.part("desk", box(7), material="steel", process="reference")',
+                   'd.part("screw", box(8), material="steel", process="buy")')
+        report = pipeline.build(self.project)
+        found = [w for w in report["printWarnings"] if "density" in w]
+        self.assertEqual(len(found), 2, found)
+        self.assertRegex(found[0], r'^rail, foot: .*"Aluminum 6061".*1\.24 g/cm³.*about 2\.7\.')
+        self.assertRegex(found[1], r'^odd: .*"Unobtainium"')
+        grams = {p["id"]: p["solidGrams"] for p in report["parts"]}
+        self.assertAlmostEqual(grams["rail"], 1.24)  # only named, not changed
+        self.assertIsNone(grams["screw"])
+
+
+class Pins(unittest.TestCase):
+    def test_the_engine_folder_depends_on_the_core_alone(self):
+        from open3dbuilds import environment
+
+        self.assertEqual(environment.folder().name, f"engine-{environment.digest(environment.CORE)}")
+        locked = {name: environment.SCRIPTS.joinpath(name).read_text(encoding="utf-8") for name in
+                  ("requirements.txt", "requirements-physics.txt", "requirements-studies.txt")}
+        numpy = {re.search(r"^numpy==(\S+)", text, re.M)[1] for text in locked.values()}
+        self.assertEqual(len(numpy), 1)  # installed one after the other, they must not replace each other's packages
+        for name in ("mujoco", "websockets"):
+            self.assertRegex(locked["requirements-physics.txt"], rf"(?m)^{name}==")
+
+    def test_doctor_names_a_replaced_package(self):
+        from open3dbuilds import doctor
+
+        pins = doctor._pinned()
+        self.assertEqual(doctor._drift(pins), [])
+        self.assertEqual(doctor._drift({}), [])
+        self.assertEqual(doctor._drift({**pins, "numpy": "9.9", "other": "1"}),
+                         [{"package": "numpy", "installed": "9.9", "pinned": pins["numpy"]}])
+        probe = {"ok": True, "packages": {}, "drift": doctor._drift({"numpy": "9.9"})}
+        with mock.patch.object(doctor, "_engine_python", return_value=None), \
+             mock.patch.object(doctor, "_probe_engine_packages", return_value=probe):
+            health = doctor.doctor(offline=True)
+        self.assertFalse(health["checks"]["pins"]["ok"])
+        self.assertIn(f"numpy 9.9 is installed, but this release is locked to {pins['numpy']}", health["warnings"][0])
+        self.assertIn("t3build update mujoco", health["installHint"])
+
+    def test_an_update_keeps_to_the_locked_versions(self):
+        from open3dbuilds import doctor
+
+        with mock.patch.object(doctor.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+            doctor._install_mujoco(Path("python"))
+        command = run.call_args[0][0]
+        self.assertIn("--require-hashes", command)
+        self.assertNotIn("--upgrade", command)
+
+
 class Core(unittest.TestCase):
     def test_body(self):
         import trimesh

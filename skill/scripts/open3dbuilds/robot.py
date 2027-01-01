@@ -171,13 +171,16 @@ def joint_spec(name, kind="hinge", axis="z", at=(0, 0, 0), limits=None, motor=No
         low, high = limits = [_number(v, f"{name}: limits") for v in limits]
         if not low < high or not low <= 0 <= high:
             raise ValueError(f"{name}: limits ({low:g}, {high:g}) must rise and include 0, the assembled pose")
-    armature = _number(armature or 0, f"{name}: armature", low=0)
+    if armature is not None:
+        armature = _number(armature, f"{name}: armature", low=0)
+    elif motor is None:
+        armature = 0.  # only a motor has a rotor
     return dict(
         name=name, kind=kind, axis=(direction / np.linalg.norm(direction)).tolist(), at=_vector(at, f"{name}: at").tolist(),
         limits=limits, motor=None if motor is None else motor_spec(name, kind, motor),
         damping=_number(damping, f"{name}: damping", low=0), frictionloss=_number(frictionloss, f"{name}: frictionloss", low=0),
-        # A motor always has a rotor, so nothing means that nobody knows it. No step can solve a rotor without inertia.
-        armature=None if motor is not None and not armature else armature)
+        # None: nobody knows the rotor of this motor, so the graph estimates it. 0 states that the parts already contain it.
+        armature=armature)
 
 
 # --- the graph ----------------------------------------------------------------------------------------

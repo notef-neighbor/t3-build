@@ -28,8 +28,25 @@ function getEye() {
   return [cam.target[0]+cam.dist*cp*Math.cos(cam.yaw), cam.target[1]+cam.dist*cp*Math.sin(cam.yaw), cam.target[2]+cam.dist*sp];
 }
 const cameraVp = (w, h) => M4.mul(M4.persp(FOV, w / Math.max(h, 1), 0.5, Math.max(radius * 50, cam.dist * 4)), M4.lookAt(getEye(), cam.target, [0,0,1]));
+// What the view is about: the one part of a strength tab, otherwise the whole model.
+function subject() {
+  const st = activeStudy();
+  return st ? partSpan(st) : { center, radius };
+}
+// The desk of Try it is opaque, so an eye below it sees nothing of the model. Every change of the camera there ends here.
+// What the camera looks at goes no deeper than the desk, or than `lowest` if the page itself framed it deeper. Then the view
+// turns up until the eye is above the desk. Beyond the angle of the first view the place it looks at rises instead.
+const DESK_Z = 0, EYE_ABOVE = 0.05, TURN_UP_TO = 0.56; // EYE_ABOVE is a share of `radius`, 0.03 to 0.15 is sensible
+function stayAboveDesk(lowest = cam.target[2]) {
+  if (activeTab !== 'try') return;
+  const least = DESK_Z + radius * EYE_ABOVE;
+  cam.target[2] = Math.max(cam.target[2], Math.min(DESK_Z, lowest));
+  cam.pitch = Math.max(cam.pitch, Math.min(TURN_UP_TO, Math.asin(Math.max(-1, Math.min(1, (least - cam.target[2]) / cam.dist)))));
+  cam.target[2] = Math.max(cam.target[2], least - cam.dist * Math.sin(cam.pitch));
+}
 function setView(v, targetOverride = null, distOverride = null) {
   cam.goal = null;
+  const { center, radius } = subject();
   const cssW = canvas.clientWidth || window.innerWidth || 1000;
   const cssH = canvas.clientHeight || window.innerHeight || 640;
   const aspect = cssW / Math.max(cssH, 1);
@@ -202,6 +219,12 @@ function flyTo(pt, dist) {
   const fwd = V3.norm(V3.sub(cam.target, getEye())), rt = V3.norm(V3.cross(fwd, [0,0,1])), up = V3.cross(rt, fwd);
   const dx = (left + right - canvas.clientWidth) / 2 * unit, dy = (top + bottom - canvas.clientHeight) / 2 * unit;
   cam.goal = { target: V3.add(V3.add(pt, V3.scale(rt, -dx)), V3.scale(up, dy)), dist, t0: performance.now() };
+}
+// Travels from an earlier place to where the camera is now.
+function glideFrom({ target, dist }) {
+  if (REDUCED.matches) return;
+  cam.goal = { target: cam.target, dist: cam.dist, t0: performance.now() };
+  Object.assign(cam, { target: [...target], dist });
 }
 
 function pointerRay(e) {
@@ -526,12 +549,22 @@ const PINCH_WAIT_MS = 120, PINCH_SLOP_PX = 6;
 const left = e => e.button === 0;
 const canPull = e => activeTab === 'try' && !tryRotateMode && !e.shiftKey && left(e);
 const maxDistance = beds => Math.max(radius * 12, activeTab === 'build' ? bedSpan * beds : 0);
-const zoomTo = (dist, beds) => { cam.goal = null; cam.dist = Math.max(radius * 0.35, Math.min(maxDistance(beds), dist)); };
+function zoomTo(dist, beds) {
+  cam.goal = null;
+  cam.dist = Math.max(subject().radius * 0.35, Math.min(maxDistance(beds), dist));
+  stayAboveDesk();
+}
 function panBy(dx, dy) {
-  const s = cam.dist * 0.002;
+  const s = cam.dist * 0.002, before = cam.target[2];
   cam.target[0] += Math.sin(cam.yaw) * dx * s;
   cam.target[1] -= Math.cos(cam.yaw) * dx * s;
   cam.target[2] += dy * s;
+  stayAboveDesk(before);
+}
+function orbitBy(dx, dy) {
+  cam.yaw -= dx * 0.008;
+  cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + dy * 0.008));
+  stayAboveDesk();
 }
 // A tap or a stroke becomes a note.
 const noteHandle = {
@@ -661,9 +694,7 @@ const viewHandle = {
     const dx = e.clientX - g.x, dy = e.clientY - g.y;
     if (Math.abs(dx) + Math.abs(dy) > 2) g.moved = true;
     g.x = e.clientX; g.y = e.clientY;
-    if (g.pan) return panBy(dx, dy);
-    cam.yaw -= dx * 0.008;
-    cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + dy * 0.008));
+    if (g.pan) panBy(dx, dy); else orbitBy(dx, dy);
   },
   end(e, g) {
     const hit = !g.moved && activeTab === 'editor' && editorTool === 'select' && pickSurface(e);

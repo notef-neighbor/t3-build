@@ -12,8 +12,8 @@ CLI: `t3build COMMAND PROJECT [options]`. MCP: `t3build_COMMAND` with `-` writte
 
 | Command | Purpose | MCP |
 | --- | --- | --- |
-| `doctor` | Report core and optional engine availability, versions and installation hints | CLI only |
-| `update [COMPONENT ...]` | Install or update any subset of `mujoco`, `ngspice`, `easyeda`, `pcb`. Omit the list to update all four. | CLI only |
+| `doctor` | Report core and optional engine availability, versions and installation hints. `checks.pins.drift` and `warnings` list engine packages that differ from the locked `requirements*.txt` | CLI only |
+| `update [COMPONENT ...]` | Install or update any subset of `mujoco`, `ngspice`, `easyeda`, `pcb`. Omit the list to update all four. `mujoco` installs the locked core and physics packages, which also repairs a drift | CLI only |
 | `report [PROJECT]` | Draft a sanitized GitHub issue, see [below](#report) | `t3build_report` |
 
 #### Report
@@ -50,6 +50,7 @@ t3build report builds/gears --title "Gears slip at 600 rpm" --summary "The drive
 - `open` creates or continues the session. If there is a `design.py`, it answers like `studio`. Otherwise, and while the CAD engine is being installed, it answers with `"studio": "closed"` and `nextAction`.
 - `look` draws the model of the last `step` without Studio or browser: `{"image","view"}`, and `stale` if `design.py` changed since. `image` is a PNG of 1400 × 1000 in `.live/shots/`. `--view` is `iso` (default), `front`, `back`, `left`, `right`, `top` or `bottom`. `--plates` draws the print plates of the last build.
 - `step` lists under `pinned` the values set with a slider or `--set`.
+- `step` holds every part against the same mesh and volume checks as `build`. A warning `build would stop here: …` names the part. If the volume integral of the CAD kernel is more than 2 % off but two tessellations agree within 0.2 %, both commands use the volume of the mesh.
 
 ```sh
 t3build look builds/gears --view front
@@ -97,12 +98,12 @@ A design with `d.base` and `d.joint` is a robot. `t3build_robot_export` is one o
 | Word in `design.py` | Meaning |
 | --- | --- |
 | `d.base(part, free=False)` | The part that carries the rest, fixed in space or free on the floor |
-| `d.joint(name, parent, child, kind="hinge", axis="z", at=(0,0,0), limits=None, motor=None, damping=0, frictionloss=0, armature=0)` | `kind`: `hinge`, `slide`, `ball`, `fixed`. `child` is one part or a list. `at` is a point on the axis, `limits` count from the assembled pose. `motor`: a preset, `dict(volts, stall_nm, rpm)`, or for a slide `dict(volts, stall_n, mm_s)`. Joints may close a loop |
+| `d.joint(name, parent, child, kind="hinge", axis="z", at=(0,0,0), limits=None, motor=None, damping=0, frictionloss=0, armature=None)` | `kind`: `hinge`, `slide`, `ball`, `fixed`. `child` is one part or a list. `at` is a point on the axis, `limits` count from the assembled pose. `motor`: a preset, `dict(volts, stall_nm, rpm)`, or for a slide `dict(volts, stall_n, mm_s)`. `armature` is the rotor inertia at the output in kg·m² or kg: `None` estimates it for a motor, `0` adds none, for a rotor that is a part itself, such as a reaction wheel. Joints may close a loop |
 | `d.fix(a, b)` | One rigid piece |
 | `d.couple(child_joint, parent_joint, ratio=1)` | Gears one joint to another |
 | `d.pose(name, **joints)` | Named joint values. A robot starts in `stand`. `assembled` always exists |
 | `d.sensor(name, part, kind="imu", at=(0,0,0))` | `imu`, `force`, `torque`, `touch`, `encoder` |
-| `d.part(…, mass=GRAMS, collide="hull")` | `mass` wins over the density. `collide`: `hull`, `sdf`, `box`, `capsule`, `none` |
+| `d.part(…, density=None, mass=GRAMS, collide="hull")` | `mass` wins over the density. Without both, the part weighs as PLA (1.24 g/cm³), and for a printed or cut part `printWarnings` says so if its `material` is another one. `collide`: `hull`, `sdf`, `box`, `capsule`, `none` |
 
 | Command | Options | MCP |
 | --- | --- | --- |
@@ -270,6 +271,8 @@ t3build trajectory builds/hopper --file run.json --source "Planar contact solver
 | `circuit from-pcb PROJECT` | `--supply-v` `--load-duty` | `t3build_circuit_from_pcb` |
 | `circuit netlist PROJECT` | `--file FILE` (required), repeatable `--probe NAME` | CLI only |
 | `circuit gadget PROJECT` | `--supply-v` `--backlight-pct` `--led-on/--no-led-on` `--led-r-ohm` `--wifi-tx` `--speaker-pct` `--motor-duty-pct` `--btn-pressed` | CLI only |
+
+Every SPICE run has to reach its stop time with finite values. If ngspice gives up halfway, the command fails with the time it reached and the reason, and stores no result. The verdict `pass` of `circuit netlist` only means that the transient was solved to its end, not that the circuit does what it should.
 
 Use underscores in MCP option names, for example `spec_file` and `supply_v`. The CLI also accepts `--board-file` for the JSON spec. Generation writes `pcb_mfg/`. Use `--force` only to replace an existing enclosure design. Run `circuit from-pcb` after generating or importing a board in the same project.
 

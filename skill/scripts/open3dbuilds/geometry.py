@@ -11,6 +11,10 @@ from . import mesher
 
 BRIDGE = 10  # mm between two supports that a printer spans without trouble
 LEDGE = 1.2  # mm that may stick out over nothing, three lines of a common nozzle
+VOLUME_ERROR = .02  # how far the mesh volume may be from the volume integral of the CAD kernel
+# Two finenesses that agree this well have converged. An error of VOLUME_ERROR from coarse triangles would at least
+# double in a mesh twice as coarse, so .001 to .005 tells the two cases apart.
+CONVERGED = .002
 
 
 class Interference(ValueError):
@@ -53,36 +57,55 @@ def as_manifold(points, faces):
     return result
 
 
-def prepare(d):
-    for p in d.parts.values():
-        cad = not isinstance(p.shape, trimesh.Trimesh)
-        if cad:
-            if not p.shape.isValid() or p.shape.Volume() <= 1e-8:
-                raise ValueError(f"{p.id}: invalid CAD solid")
-            # The same triangles as in a step, so that a step already finds what would stop a build.
-            corners, _ = mesher.triangles(p.shape, d.tolerance, d.angle)
-            points, faces, _ = mesher.weld(corners)
-            mesh = trimesh.Trimesh(points, faces, process=False)
-            volume = p.shape.Volume()
-            center = p.shape.Center().toTuple()
-        else:
-            mesh = p.shape.copy()
-            volume = float(mesh.volume)
-            center = mesh.center_mass.tolist()
-        if not np.isfinite(mesh.vertices).all() or not mesh.is_volume or volume <= 1e-8:
-            raise ValueError(
-                f"{p.id}: mesh must be finite, watertight, consistently wound and have positive volume"
-            )
-        if mesh.body_count != 1:
-            raise ValueError(f"{p.id}: separate disconnected shells into individual parts")
-        if not mesh.nondegenerate_faces(height=1e-9).all():
-            raise ValueError(f"{p.id}: degenerate triangles, refine geometry or tessellation")
-        as_manifold(mesh.vertices, mesh.faces)
-        delta = abs(mesh.volume / volume - 1)
-        if delta > 0.02:
+def tessellated(shape, tolerance, angle):
+    points, faces, _ = mesher.weld(mesher.triangles(shape, tolerance, angle)[0])
+    return trimesh.Trimesh(points, faces, process=False)
+
+
+def measure(p, tolerance, angle, mesh=None):
+    """The mesh of a part with its volume, centre of mass and relative volume error, or why it cannot be built.
+
+    A step and a build both ask here, so that a step already finds what would stop a build. `mesh` is the
+    tessellation at this tolerance and angle, if the caller has it.
+    """
+    cad = not isinstance(p.shape, trimesh.Trimesh)
+    if cad:
+        volume = p.shape.Volume()
+        if not p.shape.isValid() or volume <= 1e-8:
+            raise ValueError(f"{p.id}: invalid CAD solid")
+        mesh = tessellated(p.shape, tolerance, angle) if mesh is None else mesh
+        center = p.shape.Center().toTuple()
+    else:
+        mesh = p.shape.copy()
+        volume = float(mesh.volume)
+        center = mesh.center_mass.tolist()
+    if not np.isfinite(mesh.vertices).all() or not mesh.is_volume or volume <= 1e-8:
+        raise ValueError(
+            f"{p.id}: mesh must be finite, watertight, consistently wound and have positive volume"
+        )
+    if mesh.body_count != 1:
+        raise ValueError(f"{p.id}: separate disconnected shells into individual parts")
+    if not mesh.nondegenerate_faces(height=1e-9).all():
+        raise ValueError(f"{p.id}: degenerate triangles, refine geometry or tessellation")
+    as_manifold(mesh.vertices, mesh.faces)
+    delta = abs(mesh.volume / volume - 1)
+    if delta > VOLUME_ERROR:
+        # The kernel integrates with few points per face, too few for a long face that closes on itself.
+        coarse = tessellated(p.shape, 2 * tolerance, 2 * angle)
+        change = abs(coarse.volume / mesh.volume - 1)
+        if not coarse.is_volume or len(coarse.faces) >= len(mesh.faces) or change > CONVERGED:
             raise ValueError(
                 f"{p.id}: mesh volume differs from B-rep by {delta:.2%}, refine tessellation"
             )
+        volume, center, delta = float(mesh.volume), mesh.center_mass.tolist(), change
+    return mesh, volume, center, delta
+
+
+def prepare(d):
+    for p in d.parts.values():
+        cad = not isinstance(p.shape, trimesh.Trimesh)
+        mesh, volume, center, delta = measure(p, d.tolerance, d.angle)
+        p.weigh(volume)
         p.mesh = mesh
         p.info = {
             "id": p.id,

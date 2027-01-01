@@ -91,46 +91,71 @@ function moveExplode(dt) {
   setText('val-exp', `${Math.round(explodeAmt * 100)}%`);
 }
 
-// Labels over the model. The first ones stay closest to their point, later ones make room above or below them.
+// Labels over the model. The first ones stay closest to their point, later ones take the nearest free place.
 const LABEL_GAP = 4, TOOLBAR_H = 52;
 const keepClear = [], CLEAR_PX = 13; // places that no label may cover, and how far around them, such as the ball of the force arrow
-const label = (cls, text, [x, y]) => `<div class="callout ${cls}" data-x="${x.toFixed(1)}" data-y="${y.toFixed(1)}" style="left:0;top:0;transform:none">${esc(text)}</div>`;
+// A label whose place itself has to be seen stands off: this far above it and to one side, -1 or 1, with a thin line between them.
+const OFF_PX = [22, 34], LINE_GAP = 7; // px. The line ends before the place, so that it covers nothing of it
+const label = (cls, text, [x, y], side = 0) => `<div class="callout ${cls}" data-x="${x.toFixed(1)}" data-y="${y.toFixed(1)}" data-side="${side}" style="left:0;top:0;transform:none">${esc(text)}</div>`;
+// From a place to the nearest edge of a box.
+const wayTo = ([x, y], box) => [Math.max(box.x, Math.min(x, box.x + box.w)) - x, Math.max(box.y, Math.min(y, box.y + box.h)) - y];
+function drawLead([x, y], box) {
+  const way = wayTo([x, y], box), long = Math.hypot(...way);
+  if (long <= LINE_GAP) return;
+  const line = document.createElement('i'), start = LINE_GAP / long;
+  line.className = 'lead';
+  Object.assign(line.style, { left: `${x + way[0] * start}px`, top: `${y + way[1] * start}px`, width: `${long - LINE_GAP}px`, transform: `rotate(${Math.atan2(way[1], way[0])}rad)` });
+  document.getElementById('callouts').prepend(line);
+}
 function placeLabels(cssW, cssH) {
   const els = [...document.querySelectorAll('#callouts [data-x]')];
   if (!els.length) return;
   const drawer = document.getElementById('drawer'), covers = drawerOpen, sheet = cssW <= 560;
   const right = (covers && !sheet ? drawer.offsetLeft : cssW) - 6;
   const bottom = (covers && sheet ? drawer.offsetTop : document.getElementById('dock-wrap').offsetTop) - 6;
-  const placed = keepClear.map(([x, y]) => ({ x: x - CLEAR_PX, y: y - CLEAR_PX, w: 2 * CLEAR_PX, h: 2 * CLEAR_PX }));
+  const placed = keepClear.map(([x, y, r = CLEAR_PX]) => ({ x: x - r, y: y - r, w: 2 * r, h: 2 * r }));
   for (const [el, w, h] of els.map(el => [el, el.offsetWidth, el.offsetHeight])) {
-    let x = Math.max(6, Math.min(Number(el.dataset.x) - w / 2, right - w));
-    let y = Math.max(TOOLBAR_H, Math.min(Number(el.dataset.y) - h * 1.25, bottom - h)), way = 0;
-    for (let k = 0; k <= placed.length; k++) {
-      const hit = placed.find(p => x < p.x + p.w + LABEL_GAP && p.x < x + w + LABEL_GAP && y < p.y + p.h + LABEL_GAP && p.y < y + h + LABEL_GAP);
-      if (!hit) break;
-      const up = hit.y - h - LABEL_GAP, down = hit.y + hit.h + LABEL_GAP;
-      way = way || (up < TOOLBAR_H || (y > hit.y && down + h <= bottom) ? 1 : -1);
-      y = way > 0 ? down : up;
-    }
-    // A full column: go beside it, on the side with more room.
-    if (placed.length > keepClear.length && (y < TOOLBAR_H || y + h > bottom)) {
-      const left = placed.reduce((a, b) => b.x < a.x ? b : a), last = placed.reduce((a, b) => b.x + b.w > a.x + a.w ? b : a);
-      const onLeft = left.x >= right - last.x - last.w, at = onLeft ? left : last;
-      x = onLeft ? Math.max(6, left.x - w - LABEL_GAP) : Math.min(right - w, last.x + last.w + LABEL_GAP);
-      y = at.y;
-    }
+    const at = [Number(el.dataset.x), Number(el.dataset.y)], side = Number(el.dataset.side);
+    const wanted = [Math.max(6, Math.min(at[0] - w / 2 + side * (w / 2 + OFF_PX[0]), right - w)),
+      Math.max(TOOLBAR_H, Math.min(at[1] - (side ? h + OFF_PX[1] : h * 1.25), bottom - h))];
+    const fits = ([x, y]) => x >= 6 && x <= right - w && y >= TOOLBAR_H && y <= bottom - h
+      && !placed.some(p => x < p.x + p.w + LABEL_GAP && p.x < x + w + LABEL_GAP && y < p.y + p.h + LABEL_GAP && p.y < y + h + LABEL_GAP);
+    // Otherwise just beside what is there already, as near to its point as it gets. Rounding must not make the two touch.
+    const gap = LABEL_GAP + 0.01, xs = [wanted[0], ...placed.flatMap(p => [p.x - w - gap, p.x + p.w + gap])], ys = [wanted[1], ...placed.flatMap(p => [p.y - h - gap, p.y + p.h + gap])];
+    const away = ([x, y]) => Math.hypot(...wayTo(at, { x, y, w, h })) + 0.1 * Math.hypot(x - wanted[0], y - wanted[1]);
+    const beside = () => xs.flatMap(x => ys.map(y => [x, y])).filter(fits).sort((a, b) => away(a) - away(b))[0];
+    const [x, y] = (fits(wanted) ? wanted : beside()) || wanted;
     placed.push({ x, y, w, h });
     el.style.left = x + 'px'; el.style.top = y + 'px';
+    if (side) drawLead(at, { x, y, w, h });
   }
 }
 
+// What stands out is tinted, the darker its own color the more, because black would stay black with any light on it.
+const GLOW = [1.0, 0.56, 0.28], GLOW_SHARE = [0.25, 0.8]; // share of GLOW in a white and in a black part. Below 0.6 a black one is lost
+const RIM = [1.0, 0.86, 0.62], RIM_PX = 2.5; // the bright line around the chosen part. 2 to 4 is sensible
+const RIM_WAYS = Array.from({ length: 8 }, (_, i) => [Math.cos(i * Math.PI / 4), Math.sin(i * Math.PI / 4)]);
+function glowOf(p) {
+  const light = V3.dot(hexRgb(p.color), [0.2126, 0.7152, 0.0722]);
+  return [...GLOW, GLOW_SHARE[1] + (GLOW_SHARE[0] - GLOW_SHARE[1]) * Math.sqrt(light)];
+}
+// The chosen part in one bright color, a little shifted to every side. The part itself is drawn over it afterwards.
+function drawRim(item, mvp, cssW, cssH) {
+  gl.uniform1i(U.mode, 0); gl.uniform1f(U.alpha, 1); gl.uniform1f(U.boost, 0.5); gl.uniform4f(U.tint, ...RIM, 1);
+  gl.bindVertexArray(item.gpu.vao);
+  for (const [x, y] of RIM_WAYS) {
+    gl.uniformMatrix4fv(U.mvp, false, M4.mul(M4.translate(2 * RIM_PX * x / cssW, 2 * RIM_PX * y / cssH, 0), mvp));
+    gl.drawArrays(gl.TRIANGLES, 0, item.gpu.count);
+  }
+  gl.uniformMatrix4fv(U.mvp, false, mvp); gl.uniform4f(U.tint, 0, 0, 0, 0);
+}
 // While a joint or a part is chosen, it stands out and all others fade, so that one sees what moves together or where it is.
 const JOINT_DIM = 0.42;
 function jointStyle(p, style) {
   const lit = activeTab === 'editor' && litPartId;
   if (!style || !(lit || selectedJointName) || (activeTab !== 'editor' && activeTab !== 'try')) return style;
-  if (lit === p.id) return { ...style, terra: true, alpha: Math.max(style.alpha, 0.9), ghost: false, boost: style.boost + 0.2, edge: 1 };
-  if (highlightedPartIds.has(p.id)) return { ...style, terra: true, boost: style.boost + 0.14, edge: 0.95 };
+  if (lit === p.id) return { ...style, terra: true, alpha: 1, ghost: false, boost: style.boost + 0.16, edge: 1, tint: glowOf(p), rim: true };
+  if (highlightedPartIds.has(p.id)) return { ...style, terra: true, boost: style.boost + 0.14, edge: 0.95, tint: glowOf(p) };
   return { ...style, alpha: Math.min(style.alpha, JOINT_DIM), ghost: true, boost: style.boost - 0.06, edge: 0.2 };
 }
 
@@ -152,7 +177,7 @@ function drawFrame(now) {
     const e = 1 - Math.pow(1 - u, 3);
     for (let k=0;k<3;k++) cam.target[k] += (cam.goal.target[k] - cam.target[k]) * e * 0.28;
     cam.dist += (cam.goal.dist - cam.dist) * e * 0.28;
-    if (u >= 1) cam.goal = null;
+    if (u >= 1) { Object.assign(cam, { target: [...cam.goal.target], dist: cam.goal.dist, goal: null }); }
   }
 
   // Advance mechanism or 6-DOF live physics
@@ -190,6 +215,7 @@ function drawFrame(now) {
   }
 
   if (activeTab === 'try' && !extReplay.on) keepInSight(dt);
+  stayAboveDesk();
 
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const cssW = canvas.clientWidth, cssH = canvas.clientHeight;
@@ -300,11 +326,17 @@ function drawFrame(now) {
   keepClear.length = 0;
   const st = activeStudy();
   if (st) {
-    calloutHtml.push(...drawStudy(vp, st, (cls, text, pt) => { const at = project2D(vp, pt, cssW, cssH); return at ? label(cls, text, at) : ''; }));
+    calloutHtml.push(...drawStudy(vp, st, (cls, text, pt, middle) => {
+      const at = project2D(vp, pt, cssW, cssH), from = middle && project2D(vp, middle, cssW, cssH);
+      if (!at) return '';
+      if (from) keepClear.push([...at, OFF_PX[0]]);
+      return label(cls, text, at, from ? (at[0] < from[0] ? -1 : 1) : 0);
+    }));
   } else {
-    // Solid parts first, so that they show through the translucent ones.
+    // Solid parts first, so that they show through the translucent ones. The chosen part comes last, so that nothing veils it.
     const shown = partMeshes.map(item => ({ item, style: jointStyle(item.part, partStyle(item.part)) })).filter(x => x.style);
-    shown.sort((a, b) => Number(a.style.ghost) - Number(b.style.ghost));
+    const turn = style => style.rim ? 2 : Number(style.ghost);
+    shown.sort((a, b) => turn(a.style) - turn(b.style));
     gl.uniform1f(U.clip, clipHeight());
     for (const { item, style } of shown) {
       const p = item.part;
@@ -321,14 +353,15 @@ function drawFrame(now) {
       gl.uniformMatrix4fv(U.model, false, model);
       gl.uniformMatrix4fv(U.mvp, false, mvp);
       if (shadeMode !== 'wire' || activeTab === 'try') {
+        if (style.rim) { gl.depthMask(false); drawRim(item, mvp, cssW, cssH); gl.depthMask(true); }
         gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.0, 1.0);
         gl.uniform1i(U.mode, 0);
         gl.uniform1f(U.alpha, style.alpha);
         gl.uniform1f(U.boost, boost);
         if (isLed && ledMax > 0.04) gl.uniform4f(U.tint, fwLive.ledRgb[0], fwLive.ledRgb[1], fwLive.ledRgb[2], 0.92);
-        else gl.uniform4f(U.tint, 0, 0, 0, 0);
+        else gl.uniform4f(U.tint, ...(style.tint || [0, 0, 0, 0]));
         gl.bindVertexArray(item.gpu.vao); gl.drawArrays(gl.TRIANGLES, 0, item.gpu.count);
-        if (isLed && ledMax > 0.04) gl.uniform4f(U.tint, 0, 0, 0, 0);
+        gl.uniform4f(U.tint, 0, 0, 0, 0);
         gl.disable(gl.POLYGON_OFFSET_FILL);
       }
       // Crisp CAD crease edges!

@@ -79,29 +79,44 @@ def _engine_python(install: bool = True) -> Path | None:
         return None
 
 
+def _plain(name: str) -> str:
+    """One spelling per package, as the index compares them."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _pinned() -> dict[str, str]:
+    """The versions that the engine is made of, from the locked requirements."""
+    pins = {}
+    for file in (environment.CORE, environment.PHYSICS, environment.STUDIES):
+        found = re.findall(r"^([A-Za-z0-9_.-]+)==([^\s;\\]+)", file.read_text(encoding="utf-8"), re.M)
+        pins.update((_plain(name), version) for name, version in found)
+    return pins
+
+
+def _drift(installed: dict[str, str]) -> list[dict]:
+    """Packages that something replaced after the setup. What is not installed is no drift."""
+    return [{"package": name, "installed": installed[name], "pinned": version}
+            for name, version in _pinned().items() if installed.get(name, version) != version]
+
+
 def _probe_engine_packages(py: Path | None) -> dict:
     if not py:
-        return {"ok": False, "packages": {}}
+        return {"ok": False, "packages": {}, "drift": []}
     code = (
         "import json\n"
-        "from importlib.metadata import PackageNotFoundError, version\n"
-        "mods = ['cadquery', 'manifold3d', 'trimesh', 'gmsh', 'scikit-fem', 'mujoco', 'websockets']\n"
-        "out = {}\n"
-        "for dist in mods:\n"
-        "    m = 'skfem' if dist == 'scikit-fem' else dist\n"
-        "    try:\n"
-        "        out[m] = version(dist)\n"
-        "    except PackageNotFoundError:\n"
-        "        out[m] = None\n"
-        "print(json.dumps(out))\n"
+        "from importlib.metadata import distributions\n"
+        "print(json.dumps([[d.metadata['Name'], d.version] for d in distributions() if d.metadata['Name']]))\n"
     )
     try:
         proc = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=15, check=False)
         if proc.returncode == 0 and proc.stdout.strip():
-            return {"ok": True, "python": str(py), "packages": json.loads(proc.stdout.strip())}
+            installed = {_plain(name): version for name, version in reversed(json.loads(proc.stdout))}  # the first one is imported
+            names = ("cadquery", "manifold3d", "trimesh", "gmsh", "scikit-fem", "mujoco", "websockets")
+            packages = {"skfem" if name == "scikit-fem" else name: installed.get(name) for name in names}
+            return {"ok": True, "python": str(py), "packages": packages, "drift": _drift(installed)}
     except Exception:
         pass
-    return {"ok": False, "python": str(py), "packages": {}}
+    return {"ok": False, "python": str(py), "packages": {}, "drift": []}
 
 
 def _find_rustc() -> str | None:
@@ -136,14 +151,17 @@ def doctor(*, offline: bool = False) -> dict:
         pcb = pool.submit(pcb_gen.status)
         ee = easyeda.status()
         eng, sc, sp, pg = packages.result(), sculta.result(), spice.result(), pcb.result()
-    pkgs = eng.get("packages") or {}
+    pkgs, drift = eng.get("packages") or {}, eng.get("drift") or []
 
     t3_bin = shutil.which("t3build") or (str(Path.home() / ".local/bin/t3build") if (Path.home() / ".local/bin/t3build").is_file() else None)
     uv_bin = shutil.which("uv")
 
     rustc_bin = _find_rustc()
     c_bin = shutil.which("clang") or shutil.which("gcc")
+    warnings = [f"{d['package']} {d['installed']} is installed, but this release is locked to {d['pinned']}. "
+                "Something replaced it after the setup, and packages that depend on it may fail." for d in drift]
     checks = {
+        "pins": {"ok": bool(eng.get("ok")) and not drift, "drift": drift},
         "cli": {"ok": bool(t3_bin), "path": t3_bin, "inPath": bool(shutil.which("t3build"))},
         "uv": {"ok": bool(uv_bin), "path": uv_bin},
         "cad": {"ok": bool(pkgs.get("cadquery") and pkgs.get("manifold3d")), "cadquery": pkgs.get("cadquery"), "manifold3d": pkgs.get("manifold3d"), "trimesh": pkgs.get("trimesh")},
@@ -175,6 +193,8 @@ def doctor(*, offline: bool = False) -> dict:
         hint_parts.append("For Pure-Rust PCB generation: install Rust (`https://rustup.rs`) then run `t3build update pcb`.")
     if "sculta" in optional_missing:
         hint_parts.append("For Sculta renders/blueprints: re-run `install.sh` or install from `https://github.com/wrong-nebula/sculta/releases`.")
+    if drift:
+        hint_parts.append("To restore the locked engine packages: `t3build update mujoco`.")
     return {
         "ok": len(missing) == 0,
         "version": __version__,
@@ -186,15 +206,20 @@ def doctor(*, offline: bool = False) -> dict:
         "coreMissing": core_missing,
         "optionalMissing": optional_missing,
         "checks": checks,
+        "warnings": warnings,
         "update": None if offline else check_update(),
         "installHint": " ".join(hint_parts) if hint_parts else "All engines ready!",
     }
 
 
 def _install_mujoco(py: Path) -> dict:
+    """The locked physics packages, and the locked core (plus studies if installed) again. An `--upgrade` here would also replace NumPy and break numba."""
     uv = shutil.which("uv")
-    cmd = [uv, "pip", "install", "--python", str(py), "--upgrade", "mujoco>=4.2.0", "websockets"] if uv else [str(py), "-m", "pip", "install", "--upgrade", "mujoco>=4.2.0", "websockets"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+    cmd = [uv, "pip", "install", "--python", str(py)] if uv else [str(py), "-m", "pip", "install"]
+    cmd += ["--require-hashes", "-r", str(environment.CORE), "-r", str(environment.PHYSICS)]
+    if environment.ready(studies=True):
+        cmd += ["-r", str(environment.STUDIES)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
     return {"ok": proc.returncode == 0, "summary": (proc.stdout or proc.stderr).strip().splitlines()[-1:] or ["done"]}
 
 

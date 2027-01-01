@@ -203,7 +203,7 @@ if ! INITIAL_REPORT="$("$BIN_DIR/t3build" doctor)"; then
 fi
 ENGINE_PY="$(python3 -c 'import sys,json; print(json.load(sys.stdin).get("enginePython") or "")' <<< "$INITIAL_REPORT" 2>/dev/null || true)"
 if [[ -n "$ENGINE_PY" && -x "$ENGINE_PY" ]]; then
-  uv pip install --python "$ENGINE_PY" --quiet "mujoco>=4.2.0" "websockets>=14.0"
+  "$BIN_DIR/t3build" update mujoco >/dev/null
   ok "Installed CadQuery + Manifold3D + gmsh + scikit-fem + MuJoCo 4.2"
 else
   warn "Could not detect engine venv path; run 't3build setup --studies' manually."

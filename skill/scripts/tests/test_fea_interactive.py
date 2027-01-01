@@ -63,7 +63,12 @@ class HookCase(BrowserCase):
         file = Path(t3_preview.export_preview(self.project)["html"])
         self.page("goto", url=file.as_uri())
         self.page.js(f"switchTab('{tab}')")
+        self.page.wait("!cam.goal")
         return self.page
+
+    def open(self, tab):
+        super().open(tab)
+        self.page.wait("!cam.goal")
 
     def case(self):
         return self.page.js(CASE)
@@ -422,6 +427,92 @@ class OfflinePageTest(HookCase):
         page.js("setLoad(activeStudy(), [0, 0, -100])")
         self.assertAlmostEqual(self.case()["peak"], 80, places=1)
         self.assertEqual(page.js("['st-section', 'btn-weak-dir'].map(id => Boolean(document.getElementById(id)))"), [False, False])
+
+
+class SmallPartTest(HookCase):
+    """The hook of 40 mm is one part of a model that is half a meter high."""
+
+    # The box around the part on the screen, as shares of the free stage. `arrow`: both ends of it are there too.
+    LOOK = """(() => { const st = activeStudy(), { left, top, right, bottom } = freeArea(), w = canvas.clientWidth, h = canvas.clientHeight, vp = cameraVp(w, h);
+      const at = pts => pts.map(p => project2D(vp, p, w, h)), v = studyPart(st).v, all = at(Array.from({ length: v.length / 3 }, (_, i) => [...v.slice(3 * i, 3 * i + 3)]));
+      const arrow = arrowNow(st), xs = all.map(p => p[0]), ys = all.map(p => p[1]);
+      const inside = p => p[0] >= left - 1 && p[0] <= right + 1 && p[1] >= top - 1 && p[1] <= bottom + 1;
+      return { share: Math.max((Math.max(...xs) - Math.min(...xs)) / (right - left), (Math.max(...ys) - Math.min(...ys)) / (bottom - top)),
+        inside: all.every(inside), arrow: at([arrow.at, arrow.tail]).every(inside) }; })()"""
+
+    def prepare(self):
+        super().prepare()
+        files = self.project / "versions/v001/files"
+        box = trimesh.creation.box((120, 90, 500))
+        box.apply_translation((0, 150, 250))
+        box.export(str(files / "parts/tower.stl"))
+        report = json.loads((files / "report.json").read_text("utf-8"))
+        report["parts"].append({**report["parts"][0], "id": "tower", "label": "Tower"})
+        write_json(files, "report.json", report)
+
+    def test_the_view_goes_to_the_part(self):
+        for size in ((1280, 800), (390, 844)):
+            with self.subTest(size):
+                page = self.offline("editor", size)
+                whole = page.js("cam.dist")
+                page.js("switchTab('study-1')")
+                self.assertAlmostEqual(page.js("cam.goal ? cam.dist : 0") / whole, 1, delta=0.35, msg="it travels there from the old view")
+                page.wait("!cam.goal")
+                self.assertLess(page.js("cam.dist"), whole / 3)
+                near = page.js("[cam.dist, ...cam.target]")
+                seen = page.js(self.LOOK)
+                self.assertTrue(seen["inside"] and seen["arrow"], seen)
+                self.assertGreater(seen["share"], 0.4)
+                time.sleep(0.3)
+                np.testing.assert_allclose(page.js("[cam.dist, ...cam.target]"), near, atol=0.01, err_msg="and rests there")
+                # The same from a strength tab to another one, and for the presets of the camera.
+                page.js("switchTab('study-2')")
+                page.wait("!cam.goal")
+                page.js("switchTab('study-1')")
+                page.wait("!cam.goal")
+                np.testing.assert_allclose(page.js("[cam.dist, ...cam.target]"), near, atol=0.01)
+                self.view("front")
+                self.assertGreater(page.js(self.LOOK)["share"], 0.4)
+                # And back: the whole model again.
+                page.js("switchTab('editor')")
+                self.assertAlmostEqual(page.js("cam.dist") / whole, 1, delta=0.05)
+
+    def test_the_arrow_has_the_size_of_the_part(self):
+        page = self.offline()
+        self.assertLess(page.js("arrowNow(activeStudy()).length"), 30)
+        ball, shaft, tip = self.places()
+        self.assertEqual([self.grip(p) for p in (ball, shaft, tip)], ["tilt", "size", "site"])
+        self.drag(ball, (40, 20))
+        self.check_exact(self.case())
+        # The wheel goes closer to a small part than to the whole model.
+        page.js("canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -9000 }))")
+        self.assertLess(page.js("cam.dist"), 15)
+
+    def test_nothing_covers_the_peak(self):
+        """The label stands off with a line to the peak, from every side, and is gone when a section cuts the peak away."""
+        covers = """new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => {
+          const r = canvas.getBoundingClientRect(), p = project2D(cameraVp(r.width, r.height), getStressGpu(activeStudy()).peakAt, r.width, r.height), at = [p[0] + r.left, p[1] + r.top];
+          const gaps = [...document.querySelectorAll('#callouts [data-x]')].map(e => { const b = e.getBoundingClientRect(); return Math.hypot(Math.max(b.left - at[0], at[0] - b.right, 0), Math.max(b.top - at[1], at[1] - b.bottom, 0)); });
+          const boxes = [...document.querySelectorAll('#callouts [data-x]')].map(e => e.getBoundingClientRect());
+          const overlap = boxes.some((a, i) => boxes.some((b, j) => i < j && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom));
+          done({ gap: Math.min(...gaps), lines: document.querySelectorAll('#callouts .lead').length, labels: boxes.length, overlap }); })))"""
+        for size in ((1280, 800), (390, 844)):
+            page = self.offline(size=size)
+            for yaw in (-2.6, -1.4, -0.78, 0.4, 1.9):
+                with self.subTest(size=size, yaw=yaw):
+                    page.js(f"cam.yaw = {yaw}")
+                    seen = page.js(covers)
+                    self.assertEqual((seen["labels"], seen["lines"], seen["overlap"]), (3, 1, False))
+                    self.assertGreaterEqual(seen["gap"], 21)
+        page("click", sel="#st-section")
+        kept = set()
+        for share in (2, 98):
+            page.js(f"section.share = {share / 100}; new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+            there = page.js("Boolean(document.querySelector('.callout.peak'))")
+            self.assertEqual(there, page.js("V3.dot(section.normal, getStressGpu(activeStudy()).peakAt) <= section.d"))
+            kept.add(there)
+        self.assertEqual(kept, {True, False})
+        page.js("section.on = false")
 
 
 class UnknownMaterialTest(HookCase):

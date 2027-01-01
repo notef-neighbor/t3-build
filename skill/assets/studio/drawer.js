@@ -326,7 +326,7 @@ function switchTab(id) {
   buildTabs();
 
   // Top-right toolbar adapts per tab (Claude 3D Builds exact behavior)
-  const tr = document.getElementById('stage-tr');
+  const tr = document.getElementById('stage-tr'), before = { target: [...cam.target], dist: cam.dist };
   if (id === 'try') {
     tr.innerHTML = (DATA.liveServer ? '<button class="icbtn" id="try-engine"></button>'
       : robotTree ? `<span class="engine-pill" id="try-offline" title="${T('姿勢だけを表示します。Studio（t3build studio）では MuJoCo で動きます', 'Shows poses only. Studio (t3build studio) runs MuJoCo')}">${OFFLINE}</span>`
@@ -376,9 +376,24 @@ function switchTab(id) {
   renderDock();
   renderMobStepStrip();
   frameAroundPanel();
+  if (activeStudy()) glideFrom(before);
   if (id === 'try' && mj.want) startPhysics();
 }
 
+// Sliders and joints stand above the parts, so `Parts` goes to the list. False when it is there already or the panel has none.
+const LIST_GAP = 6; // px above the first part
+function showPartList() {
+  const el = document.getElementById('drawer'), first = el.querySelector('.part-item');
+  if (!first) return false;
+  // On a phone the sheet of a robot scrolls as a whole, under its handle.
+  const whole = getComputedStyle(el).overflowY === 'auto', box = whole ? el : el.querySelector('.drawer-scroll');
+  const head = LIST_GAP + (whole ? el.querySelector('.sheet-handle').offsetHeight : 0);
+  const top = box.scrollTop + first.getBoundingClientRect().top - box.getBoundingClientRect().top - head;
+  const wanted = Math.min(top, box.scrollHeight - box.clientHeight);
+  if (wanted - box.scrollTop < 2) return false;
+  box.scrollTo({ top: wanted, behavior: REDUCED.matches ? 'auto' : 'smooth' });
+  return true;
+}
 function bindTopRight() {
   document.getElementById('btn-reset-view')?.addEventListener('click', e => {
     const show = !menuOpen('view-menu');
@@ -393,11 +408,15 @@ function bindTopRight() {
     });
   }
   document.getElementById('btn-drawer')?.addEventListener('click', e => {
+    const folded = drawerOpen && sheetCollapsed && document.querySelector('#drawer .part-item');
+    if (folded) foldSheet(false);
+    if ((drawerOpen && showPartList()) || folded) return;
     drawerOpen = !drawerOpen;
     sheetCollapsed = false;
     e.currentTarget.classList.toggle('active', drawerOpen);
     hideDrawer(!drawerOpen);
     document.getElementById('drawer').classList.remove('sheet-collapsed');
+    if (drawerOpen) showPartList();
     setTimeout(followPanel, SHEET_MS, true);
   });
 }

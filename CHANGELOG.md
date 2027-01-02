@@ -14,6 +14,8 @@ Fast, zero-dependency photorealistic studio rendering via **Bob** (`~1.5 MB` sin
   - Auto-discovers `bob` (`T3_BOB_BIN`, `PATH`, `~/.local/bin/bob`) and prefers `bob` → `blender` → `sculta` in `--backend auto`, giving ~1 s Metal GPU / ~6 s CPU path-traced studio renders (refraction, Beer-Lambert `depth=` absorption for 8001 clear resin, brushed/anodized metal `aniso=`, matte TPU `rough_var=`, AgX tone mapping, denoising, straight-alpha `--transparent` RGBA PNG) with zero Blender installation required.
   - Pure-stdlib host execution: exports 32°-crease smooth-normal Wavefront `.obj` meshes and the same 20-segment curved studio cyclorama (`studio` / `white` / `dark`), sharing `ANGLES`, `STUDIO_LIGHTS`, `BG_COLORS`, and `_resolve_optical` with Blender Cycles (zero duplicate tables or constants).
   - Full shot parity (`iso`, `front`, `rear`, `closeup --focus`, `exploded`, `lineup` multi-material colorways and 3-angle sheets), atomic temp PNG writes, timeout handling, and OS-specific 1-line `bob` install advice in `t3build doctor` & Sculta fallback.
+- **Thermal Properties in Unified Material Table (`open3dbuilds/materials.py`)**:
+  - Added `thermal_conductivity_w_mk`, `thermal_expansion_1e6_k`, and `specific_heat_j_kgk` to the single `Material` table with strict B1 honesty (`None` → `notEvaluated` for generic/anisotropic materials such as `RESIN`, `FR4`, `CONCRETE`, `WOOD`, grade-sensitive `TITANIUM` conductivity, and any modified/filled grade such as `PETG-CF` or `Aluminum 7075`).
 
 ---
 
